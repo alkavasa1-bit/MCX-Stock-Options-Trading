@@ -1,0 +1,3625 @@
+{
+  "python_files": [
+    "trading_params.py",
+    "daemon.py",
+    "core/config.py",
+    "core/models.py",
+    "core/clock.py",
+    "core/__init__.py",
+    "shadow/shadow_lab.py",
+    "shadow/__init__.py",
+    "shadow/shadow_evaluator.py",
+    "checkpoints/params_history/trading_params_20261213_active.py",
+    "checkpoints/2026-12-11_pre_security_hardening/trading_params.py",
+    "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+    "checkpoints/2026-12-11_pre_security_hardening/core/config.py",
+    "checkpoints/2026-12-11_pre_security_hardening/core/models.py",
+    "checkpoints/2026-12-11_pre_security_hardening/core/clock.py",
+    "checkpoints/2026-12-11_pre_security_hardening/core/__init__.py",
+    "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_lab.py",
+    "checkpoints/2026-12-11_pre_security_hardening/shadow/__init__.py",
+    "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_evaluator.py",
+    "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+    "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+    "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+    "checkpoints/2026-12-11_pre_security_hardening/tests/test_feed_execution_audit.py",
+    "checkpoints/2026-12-11_pre_security_hardening/tests/test_filter_governance.py",
+    "checkpoints/2026-12-11_pre_security_hardening/tests/test_stage1_contracts.py",
+    "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+    "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+    "checkpoints/2026-12-11_pre_security_hardening/dashboard/__init__.py",
+    "checkpoints/2026-12-11_pre_security_hardening/dashboard/analytics.py",
+    "checkpoints/2026-12-11_pre_security_hardening/dashboard/filter_governance.py",
+    "checkpoints/2026-12-11_pre_security_hardening/execution/execution_engine.py",
+    "checkpoints/2026-12-11_pre_security_hardening/execution/__init__.py",
+    "checkpoints/2026-12-11_pre_security_hardening/execution/position_manager.py",
+    "checkpoints/2026-12-11_pre_security_hardening/execution/risk_manager.py",
+    "checkpoints/2026-12-11_pre_security_hardening/feed/v3_feed.py",
+    "checkpoints/2026-12-11_pre_security_hardening/feed/__init__.py",
+    "checkpoints/2026-12-11_pre_security_hardening/feed/MarketDataFeed_pb2.py",
+    "checkpoints/2026-12-11_pre_security_hardening/feed/market_data.py",
+    "checkpoints/2026-12-11_pre_security_hardening/feed/instrument_resolver.py",
+    "checkpoints/2026-12-11_pre_security_hardening/scripts/mcx_monitor.py",
+    "checkpoints/2026-12-11_pre_security_hardening/strategy/__init__.py",
+    "checkpoints/2026-12-11_pre_security_hardening/strategy/strategy_engine.py",
+    "checkpoints/2026-12-11_pre_security_hardening/strategy/exits.py",
+    "tests/test_full_pipeline.py",
+    "tests/test_v4_elevation.py",
+    "tests/test_ops_hardening.py",
+    "tests/test_titanium_parity.py",
+    "tests/test_feed_execution_audit.py",
+    "tests/test_filter_governance.py",
+    "tests/test_stage1_contracts.py",
+    "tests/test_audit_fixes.py",
+    "dashboard/paper_dashboard.py",
+    "dashboard/__init__.py",
+    "dashboard/analytics.py",
+    "dashboard/filter_governance.py",
+    "execution/execution_engine.py",
+    "execution/__init__.py",
+    "execution/position_manager.py",
+    "execution/risk_manager.py",
+    "feed/v3_feed.py",
+    "feed/__init__.py",
+    "feed/MarketDataFeed_pb2.py",
+    "feed/market_data.py",
+    "feed/instrument_resolver.py",
+    "strategy/__init__.py",
+    "strategy/strategy_engine.py",
+    "strategy/exits.py"
+  ],
+  "ast_imports": [
+    {
+      "source": "trading_params.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "trading_params.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "asyncio",
+      "type": "import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "concurrent.futures",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "fcntl",
+      "type": "import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "logging",
+      "type": "import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "os",
+      "type": "import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "random",
+      "type": "import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "shlex",
+      "type": "import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "signal",
+      "type": "import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "subprocess",
+      "type": "import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "sys",
+      "type": "import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "threading",
+      "type": "import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "time",
+      "type": "import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "urllib.error",
+      "type": "import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "urllib.parse",
+      "type": "import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "urllib.request",
+      "type": "import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "dashboard.analytics",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "dashboard.paper_dashboard",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "execution.position_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "execution.risk_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "feed.instrument_resolver",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "feed.market_data",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "feed.v3_feed",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "shadow.shadow_evaluator",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "shadow.shadow_lab",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "daemon.py",
+      "target": "strategy.strategy_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "core/config.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "core/config.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "core/config.py",
+      "target": "importlib",
+      "type": "import"
+    },
+    {
+      "source": "core/config.py",
+      "target": "os",
+      "type": "import"
+    },
+    {
+      "source": "core/config.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "core/config.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "core/config.py",
+      "target": "trading_params",
+      "type": "import"
+    },
+    {
+      "source": "core/models.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "core/models.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "core/models.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "core/models.py",
+      "target": "enum",
+      "type": "from_import"
+    },
+    {
+      "source": "core/models.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "core/clock.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "core/clock.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "core/clock.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "core/clock.py",
+      "target": "zoneinfo",
+      "type": "from_import"
+    },
+    {
+      "source": "core/clock.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_lab.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_lab.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_lab.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_lab.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "shadow/shadow_lab.py",
+      "target": "os",
+      "type": "import"
+    },
+    {
+      "source": "shadow/shadow_lab.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_lab.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_lab.py",
+      "target": "uuid",
+      "type": "import"
+    },
+    {
+      "source": "shadow/shadow_lab.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_lab.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_lab.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_lab.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_lab.py",
+      "target": "feed.instrument_resolver",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_lab.py",
+      "target": "feed.market_data",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_lab.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_evaluator.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_evaluator.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_evaluator.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_evaluator.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "shadow/shadow_evaluator.py",
+      "target": "logging",
+      "type": "import"
+    },
+    {
+      "source": "shadow/shadow_evaluator.py",
+      "target": "os",
+      "type": "import"
+    },
+    {
+      "source": "shadow/shadow_evaluator.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_evaluator.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_evaluator.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_evaluator.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_evaluator.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_evaluator.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "shadow/shadow_evaluator.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/params_history/trading_params_20261213_active.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/params_history/trading_params_20261213_active.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/trading_params.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/trading_params.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "asyncio",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "concurrent.futures",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "fcntl",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "logging",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "os",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "random",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "shlex",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "signal",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "subprocess",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "sys",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "threading",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "time",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "urllib.error",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "urllib.parse",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "urllib.request",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "dashboard.analytics",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "dashboard.paper_dashboard",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "execution.position_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "execution.risk_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "feed.instrument_resolver",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "feed.market_data",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "feed.v3_feed",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "shadow.shadow_evaluator",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "shadow.shadow_lab",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/daemon.py",
+      "target": "strategy.strategy_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/core/config.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/core/config.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/core/config.py",
+      "target": "importlib",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/core/config.py",
+      "target": "os",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/core/config.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/core/config.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/core/config.py",
+      "target": "trading_params",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/core/models.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/core/models.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/core/models.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/core/models.py",
+      "target": "enum",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/core/models.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/core/clock.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/core/clock.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/core/clock.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/core/clock.py",
+      "target": "zoneinfo",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/core/clock.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_lab.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_lab.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_lab.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_lab.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_lab.py",
+      "target": "os",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_lab.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_lab.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_lab.py",
+      "target": "uuid",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_lab.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_lab.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_lab.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_lab.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_lab.py",
+      "target": "feed.instrument_resolver",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_lab.py",
+      "target": "feed.market_data",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_lab.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_evaluator.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_evaluator.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_evaluator.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_evaluator.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_evaluator.py",
+      "target": "logging",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_evaluator.py",
+      "target": "os",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_evaluator.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_evaluator.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_evaluator.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_evaluator.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_evaluator.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_evaluator.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/shadow/shadow_evaluator.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "sys",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "tempfile",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "unittest",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "execution.position_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "execution.risk_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "feed.instrument_resolver",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "feed.market_data",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "shadow.shadow_evaluator",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "strategy.strategy_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "types",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "unittest",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "shadow.shadow_lab",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "unittest.mock",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_full_pipeline.py",
+      "target": "daemon",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "asyncio",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "io",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "sys",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "tempfile",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "unittest",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "unittest.mock",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "urllib.error",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "daemon",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "dashboard.paper_dashboard",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "execution.position_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "execution.risk_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "feed.instrument_resolver",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "feed.market_data",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "feed.v3_feed",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_v4_elevation.py",
+      "target": "shadow.shadow_lab",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "ast",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "sys",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "tempfile",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "unittest",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "unittest.mock",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "daemon",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "dashboard.analytics",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "dashboard.paper_dashboard",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "execution.position_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "execution.risk_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "feed.instrument_resolver",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "feed.market_data",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "shadow.shadow_evaluator",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "shadow.shadow_lab",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "core.clock",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_titanium_parity.py",
+      "target": "shadow.shadow_lab",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_feed_execution_audit.py",
+      "target": "asyncio",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_feed_execution_audit.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_feed_execution_audit.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_feed_execution_audit.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_feed_execution_audit.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_feed_execution_audit.py",
+      "target": "tempfile",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_feed_execution_audit.py",
+      "target": "unittest",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_feed_execution_audit.py",
+      "target": "unittest.mock",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_feed_execution_audit.py",
+      "target": "daemon",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_feed_execution_audit.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_feed_execution_audit.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_feed_execution_audit.py",
+      "target": "core.clock",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_feed_execution_audit.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_feed_execution_audit.py",
+      "target": "feed.market_data",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_feed_execution_audit.py",
+      "target": "feed.v3_feed",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_feed_execution_audit.py",
+      "target": "shadow.shadow_lab",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_filter_governance.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_filter_governance.py",
+      "target": "ast",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_filter_governance.py",
+      "target": "tempfile",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_filter_governance.py",
+      "target": "unittest",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_filter_governance.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_filter_governance.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_filter_governance.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_filter_governance.py",
+      "target": "dashboard.filter_governance",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_filter_governance.py",
+      "target": "dashboard.paper_dashboard",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_stage1_contracts.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_stage1_contracts.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_stage1_contracts.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_stage1_contracts.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_stage1_contracts.py",
+      "target": "sys",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_stage1_contracts.py",
+      "target": "unittest",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_stage1_contracts.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_stage1_contracts.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "sys",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "tempfile",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "unittest",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "unittest.mock",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "daemon",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "dashboard.paper_dashboard",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "execution.position_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "execution.risk_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "feed.instrument_resolver",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "feed.market_data",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "shadow.shadow_evaluator",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "shadow.shadow_lab",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "strategy.strategy_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "dashboard.analytics",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "dashboard.paper_dashboard",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "dashboard.paper_dashboard",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/tests/test_audit_fixes.py",
+      "target": "dashboard.analytics",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "ast",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "csv",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "difflib",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "io",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "logging",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "math",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "os",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "re",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "shlex",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "shutil",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "subprocess",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "sys",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "threading",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "time",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "flask",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "dashboard.analytics",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "dashboard.filter_governance",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "execution.risk_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "shadow.shadow_lab",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/paper_dashboard.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/analytics.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/analytics.py",
+      "target": "collections",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/analytics.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/analytics.py",
+      "target": "math",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/analytics.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/analytics.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/analytics.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/filter_governance.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/filter_governance.py",
+      "target": "collections",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/filter_governance.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/filter_governance.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/filter_governance.py",
+      "target": "os",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/filter_governance.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/filter_governance.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/filter_governance.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/dashboard/filter_governance.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/execution_engine.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/execution_engine.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/execution_engine.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/execution_engine.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/execution_engine.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/execution_engine.py",
+      "target": "uuid",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/execution_engine.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/execution_engine.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/execution_engine.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/position_manager.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/position_manager.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/position_manager.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/position_manager.py",
+      "target": "os",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/position_manager.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/position_manager.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/position_manager.py",
+      "target": "uuid",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/position_manager.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/position_manager.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/position_manager.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/position_manager.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/position_manager.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/risk_manager.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/risk_manager.py",
+      "target": "collections",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/risk_manager.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/risk_manager.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/risk_manager.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/risk_manager.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/risk_manager.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/risk_manager.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/execution/risk_manager.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/v3_feed.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/v3_feed.py",
+      "target": "asyncio",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/v3_feed.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/v3_feed.py",
+      "target": "importlib.util",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/v3_feed.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/v3_feed.py",
+      "target": "logging",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/v3_feed.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/v3_feed.py",
+      "target": "random",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/v3_feed.py",
+      "target": "socket",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/v3_feed.py",
+      "target": "time",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/v3_feed.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/v3_feed.py",
+      "target": "urllib.error",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/v3_feed.py",
+      "target": "urllib.request",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/v3_feed.py",
+      "target": "core.clock",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/v3_feed.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/v3_feed.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/v3_feed.py",
+      "target": "websockets",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/MarketDataFeed_pb2.py",
+      "target": "google.protobuf",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/MarketDataFeed_pb2.py",
+      "target": "google.protobuf",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/MarketDataFeed_pb2.py",
+      "target": "google.protobuf",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/MarketDataFeed_pb2.py",
+      "target": "google.protobuf",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/MarketDataFeed_pb2.py",
+      "target": "google.protobuf.internal",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/market_data.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/market_data.py",
+      "target": "collections",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/market_data.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/market_data.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/market_data.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/market_data.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/market_data.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/instrument_resolver.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/instrument_resolver.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/instrument_resolver.py",
+      "target": "gzip",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/instrument_resolver.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/instrument_resolver.py",
+      "target": "logging",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/instrument_resolver.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/instrument_resolver.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/instrument_resolver.py",
+      "target": "urllib.request",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/instrument_resolver.py",
+      "target": "core.clock",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/instrument_resolver.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/feed/instrument_resolver.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/scripts/mcx_monitor.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/scripts/mcx_monitor.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/scripts/mcx_monitor.py",
+      "target": "os",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/scripts/mcx_monitor.py",
+      "target": "time",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/scripts/mcx_monitor.py",
+      "target": "urllib.request",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/scripts/mcx_monitor.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/scripts/mcx_monitor.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/strategy/strategy_engine.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/strategy/strategy_engine.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/strategy/strategy_engine.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/strategy/strategy_engine.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/strategy/strategy_engine.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/strategy/strategy_engine.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/strategy/strategy_engine.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/strategy/strategy_engine.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/strategy/strategy_engine.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/strategy/strategy_engine.py",
+      "target": "execution.risk_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/strategy/strategy_engine.py",
+      "target": "feed.instrument_resolver",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/strategy/strategy_engine.py",
+      "target": "feed.market_data",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/strategy/strategy_engine.py",
+      "target": "shadow.shadow_lab",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/strategy/exits.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/strategy/exits.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/strategy/exits.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/strategy/exits.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "checkpoints/2026-12-11_pre_security_hardening/strategy/exits.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "sys",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "tempfile",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "unittest",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "execution.position_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "execution.risk_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "feed.instrument_resolver",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "feed.market_data",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "shadow.shadow_evaluator",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "strategy.strategy_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "types",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "unittest",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "shadow.shadow_lab",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "unittest.mock",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_full_pipeline.py",
+      "target": "daemon",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "asyncio",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "io",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "re",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "sys",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "tempfile",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "unittest",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "unittest.mock",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "urllib.error",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "daemon",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "dashboard.paper_dashboard",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "execution.position_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "execution.risk_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "feed.instrument_resolver",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "feed.market_data",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "feed.v3_feed",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_v4_elevation.py",
+      "target": "shadow.shadow_lab",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_ops_hardening.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_ops_hardening.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_ops_hardening.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_ops_hardening.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_ops_hardening.py",
+      "target": "sys",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_ops_hardening.py",
+      "target": "tempfile",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_ops_hardening.py",
+      "target": "unittest",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_ops_hardening.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_ops_hardening.py",
+      "target": "dashboard.paper_dashboard",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "ast",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "sys",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "tempfile",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "unittest",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "unittest.mock",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "daemon",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "dashboard.analytics",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "dashboard.paper_dashboard",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "execution.position_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "execution.risk_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "feed.instrument_resolver",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "feed.market_data",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "shadow.shadow_evaluator",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "shadow.shadow_lab",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "core.clock",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_titanium_parity.py",
+      "target": "shadow.shadow_lab",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_feed_execution_audit.py",
+      "target": "asyncio",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_feed_execution_audit.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_feed_execution_audit.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_feed_execution_audit.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_feed_execution_audit.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_feed_execution_audit.py",
+      "target": "tempfile",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_feed_execution_audit.py",
+      "target": "unittest",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_feed_execution_audit.py",
+      "target": "unittest.mock",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_feed_execution_audit.py",
+      "target": "daemon",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_feed_execution_audit.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_feed_execution_audit.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_feed_execution_audit.py",
+      "target": "core.clock",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_feed_execution_audit.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_feed_execution_audit.py",
+      "target": "feed.market_data",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_feed_execution_audit.py",
+      "target": "feed.v3_feed",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_feed_execution_audit.py",
+      "target": "shadow.shadow_lab",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_filter_governance.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_filter_governance.py",
+      "target": "ast",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_filter_governance.py",
+      "target": "tempfile",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_filter_governance.py",
+      "target": "unittest",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_filter_governance.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_filter_governance.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_filter_governance.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_filter_governance.py",
+      "target": "dashboard.filter_governance",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_filter_governance.py",
+      "target": "dashboard.paper_dashboard",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_stage1_contracts.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_stage1_contracts.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_stage1_contracts.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_stage1_contracts.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_stage1_contracts.py",
+      "target": "sys",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_stage1_contracts.py",
+      "target": "unittest",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_stage1_contracts.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_stage1_contracts.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "re",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "sys",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "tempfile",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "unittest",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "unittest.mock",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "daemon",
+      "type": "import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "dashboard.paper_dashboard",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "execution.position_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "execution.risk_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "feed.instrument_resolver",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "feed.market_data",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "shadow.shadow_evaluator",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "shadow.shadow_lab",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "strategy.strategy_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "dashboard.analytics",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "dashboard.paper_dashboard",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "dashboard.paper_dashboard",
+      "type": "from_import"
+    },
+    {
+      "source": "tests/test_audit_fixes.py",
+      "target": "dashboard.analytics",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "ast",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "csv",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "difflib",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "hmac",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "io",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "logging",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "math",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "os",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "re",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "secrets",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "shlex",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "shutil",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "subprocess",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "sys",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "threading",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "time",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "flask",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "dashboard.analytics",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "dashboard.filter_governance",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "execution.risk_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "shadow.shadow_lab",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/paper_dashboard.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/analytics.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/analytics.py",
+      "target": "collections",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/analytics.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/analytics.py",
+      "target": "math",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/analytics.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/analytics.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/analytics.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/filter_governance.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/filter_governance.py",
+      "target": "collections",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/filter_governance.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/filter_governance.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/filter_governance.py",
+      "target": "os",
+      "type": "import"
+    },
+    {
+      "source": "dashboard/filter_governance.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/filter_governance.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/filter_governance.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "dashboard/filter_governance.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/execution_engine.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/execution_engine.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/execution_engine.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "execution/execution_engine.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/execution_engine.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/execution_engine.py",
+      "target": "uuid",
+      "type": "import"
+    },
+    {
+      "source": "execution/execution_engine.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/execution_engine.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/execution_engine.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/position_manager.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/position_manager.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/position_manager.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "execution/position_manager.py",
+      "target": "os",
+      "type": "import"
+    },
+    {
+      "source": "execution/position_manager.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/position_manager.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/position_manager.py",
+      "target": "uuid",
+      "type": "import"
+    },
+    {
+      "source": "execution/position_manager.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/position_manager.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/position_manager.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/position_manager.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/position_manager.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/risk_manager.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/risk_manager.py",
+      "target": "collections",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/risk_manager.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/risk_manager.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/risk_manager.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/risk_manager.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/risk_manager.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/risk_manager.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "execution/risk_manager.py",
+      "target": "strategy",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/v3_feed.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/v3_feed.py",
+      "target": "asyncio",
+      "type": "import"
+    },
+    {
+      "source": "feed/v3_feed.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/v3_feed.py",
+      "target": "importlib.util",
+      "type": "import"
+    },
+    {
+      "source": "feed/v3_feed.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "feed/v3_feed.py",
+      "target": "logging",
+      "type": "import"
+    },
+    {
+      "source": "feed/v3_feed.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/v3_feed.py",
+      "target": "random",
+      "type": "import"
+    },
+    {
+      "source": "feed/v3_feed.py",
+      "target": "socket",
+      "type": "import"
+    },
+    {
+      "source": "feed/v3_feed.py",
+      "target": "time",
+      "type": "import"
+    },
+    {
+      "source": "feed/v3_feed.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/v3_feed.py",
+      "target": "urllib.error",
+      "type": "import"
+    },
+    {
+      "source": "feed/v3_feed.py",
+      "target": "urllib.request",
+      "type": "import"
+    },
+    {
+      "source": "feed/v3_feed.py",
+      "target": "core.clock",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/v3_feed.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/v3_feed.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/v3_feed.py",
+      "target": "websockets",
+      "type": "import"
+    },
+    {
+      "source": "feed/MarketDataFeed_pb2.py",
+      "target": "google.protobuf",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/MarketDataFeed_pb2.py",
+      "target": "google.protobuf",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/MarketDataFeed_pb2.py",
+      "target": "google.protobuf",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/MarketDataFeed_pb2.py",
+      "target": "google.protobuf",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/MarketDataFeed_pb2.py",
+      "target": "google.protobuf.internal",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/market_data.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/market_data.py",
+      "target": "collections",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/market_data.py",
+      "target": "dataclasses",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/market_data.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/market_data.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/market_data.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/market_data.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/instrument_resolver.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/instrument_resolver.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/instrument_resolver.py",
+      "target": "gzip",
+      "type": "import"
+    },
+    {
+      "source": "feed/instrument_resolver.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "feed/instrument_resolver.py",
+      "target": "logging",
+      "type": "import"
+    },
+    {
+      "source": "feed/instrument_resolver.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/instrument_resolver.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/instrument_resolver.py",
+      "target": "urllib.request",
+      "type": "import"
+    },
+    {
+      "source": "feed/instrument_resolver.py",
+      "target": "core.clock",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/instrument_resolver.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "feed/instrument_resolver.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "strategy/strategy_engine.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "strategy/strategy_engine.py",
+      "target": "datetime",
+      "type": "from_import"
+    },
+    {
+      "source": "strategy/strategy_engine.py",
+      "target": "json",
+      "type": "import"
+    },
+    {
+      "source": "strategy/strategy_engine.py",
+      "target": "pathlib",
+      "type": "from_import"
+    },
+    {
+      "source": "strategy/strategy_engine.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "strategy/strategy_engine.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "strategy/strategy_engine.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "strategy/strategy_engine.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "strategy/strategy_engine.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    },
+    {
+      "source": "strategy/strategy_engine.py",
+      "target": "execution.risk_manager",
+      "type": "from_import"
+    },
+    {
+      "source": "strategy/strategy_engine.py",
+      "target": "feed.instrument_resolver",
+      "type": "from_import"
+    },
+    {
+      "source": "strategy/strategy_engine.py",
+      "target": "feed.market_data",
+      "type": "from_import"
+    },
+    {
+      "source": "strategy/strategy_engine.py",
+      "target": "shadow.shadow_lab",
+      "type": "from_import"
+    },
+    {
+      "source": "strategy/exits.py",
+      "target": "__future__",
+      "type": "from_import"
+    },
+    {
+      "source": "strategy/exits.py",
+      "target": "typing",
+      "type": "from_import"
+    },
+    {
+      "source": "strategy/exits.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "strategy/exits.py",
+      "target": "core",
+      "type": "from_import"
+    },
+    {
+      "source": "strategy/exits.py",
+      "target": "execution.execution_engine",
+      "type": "from_import"
+    }
+  ],
+  "sqlite_schemas_no_rows": {},
+  "json_structure_shapes_no_values": {}
+}

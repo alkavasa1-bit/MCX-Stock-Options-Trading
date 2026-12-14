@@ -1,0 +1,836 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MCX v4.0 — Master Node Blueprint &amp; Security Cockpit</title>
+  <script src="https://unpkg.com/cytoscape@3.29.2/dist/cytoscape.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #121a30;
+      --panel2: #18223d;
+      --border: #263459;
+      --text: #e6edf7;
+      --muted: #93a4c3;
+      --accent: #38bdf8;
+      --up: #f59e0b;
+      --down: #34d399;
+      --risk: #ef4444;
+      --high: #f97316;
+      --med: #eab308;
+      --low: #60a5fa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 18px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: 0.2px;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .tabs { display: flex; gap: 6px; }
+    .tab-btn {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      padding: 7px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+      transition: all 0.15s ease;
+    }
+    .tab-btn:hover { color: var(--text); border-color: var(--accent); }
+    .tab-btn.active {
+      background: rgba(56, 189, 248, 0.16);
+      color: #fff;
+      border-color: var(--accent);
+    }
+    main { flex: 1; overflow: hidden; position: relative; }
+    .tab-pane { display: none; height: 100%; width: 100%; }
+    .tab-pane.active { display: flex; }
+
+    /* Tab 1: Graph */
+    #tab-graph { flex-direction: column; }
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 16px;
+      background: var(--panel2);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+      font-size: 12px;
+    }
+    select, input[type="text"], button.ctrl {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+    }
+    button.ctrl { cursor: pointer; font-weight: 600; }
+    button.ctrl:hover { border-color: var(--accent); color: var(--accent); }
+    .legend {
+      display: flex;
+      gap: 10px;
+      margin-left: auto;
+      flex-wrap: wrap;
+      align-items: center;
+      color: var(--muted);
+    }
+    .dot {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      margin-right: 4px;
+    }
+    .graph-body { flex: 1; display: flex; overflow: hidden; min-height: 0; }
+    #cy {
+      flex: 1;
+      height: 100%;
+      background: radial-gradient(circle at 30% 20%, #111b36 0%, #090e1c 100%);
+    }
+    aside#side-panel {
+      width: 360px;
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      padding: 14px 16px;
+      overflow-y: auto;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    aside h3 { margin: 0 0 6px; font-size: 15px; color: #fff; word-break: break-word; }
+    .meta-tag {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 5px;
+      margin-right: 6px;
+      text-transform: uppercase;
+    }
+    .section-label {
+      margin: 14px 0 6px;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.7px;
+      color: var(--muted);
+      font-weight: 700;
+    }
+    .pill-list { display: flex; flex-wrap: wrap; gap: 5px; }
+    .pill {
+      font-size: 11px;
+      padding: 3px 7px;
+      border-radius: 5px;
+      background: var(--panel2);
+      border: 1px solid var(--border);
+      cursor: pointer;
+    }
+    .pill:hover { border-color: var(--accent); }
+    .pill.up { border-color: rgba(245,158,11,0.5); color: #fcd34d; }
+    .pill.down { border-color: rgba(52,211,153,0.5); color: #6ee7b7; }
+    .risk-box {
+      background: rgba(239, 68, 68, 0.12);
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      border-radius: 6px;
+      padding: 8px 10px;
+      margin-bottom: 6px;
+      font-size: 12px;
+      color: #fecaca;
+    }
+
+    /* Tab 2 & 3 */
+    .scroll-pane {
+      flex-direction: column;
+      overflow-y: auto;
+      padding: 20px 26px 40px;
+      gap: 20px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px 18px;
+    }
+    .card h2 { margin: 0 0 12px; font-size: 16px; color: #fff; }
+    .mermaid-wrap {
+      background: #0d1428;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+      overflow-x: auto;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td {
+      text-align: left;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      color: var(--muted);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      background: var(--panel2);
+    }
+    code {
+      background: rgba(148, 163, 184, 0.14);
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+    }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 12px;
+    }
+    .stat-card {
+      background: var(--panel2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    .stat-num { font-size: 24px; font-weight: 800; }
+    .stat-lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+    .finding {
+      background: var(--panel2);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: 8px;
+      padding: 14px 16px;
+      margin-bottom: 12px;
+    }
+    .finding.HIGH { border-left-color: var(--risk); }
+    .finding.MEDIUM { border-left-color: var(--med); }
+    .finding.LOW { border-left-color: var(--low); }
+    .finding-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 6px;
+      flex-wrap: wrap;
+    }
+    .sev { font-size: 11px; font-weight: 800; padding: 2px 7px; border-radius: 4px; }
+    .sev.HIGH { background: rgba(239,68,68,0.2); color: #fca5a5; }
+    .sev.MEDIUM { background: rgba(234,179,8,0.2); color: #fde047; }
+    .sev.LOW { background: rgba(96,165,250,0.2); color: #93c5fd; }
+    .fix-box {
+      margin-top: 8px;
+      padding: 8px 10px;
+      background: rgba(52,211,153,0.09);
+      border: 1px solid rgba(52,211,153,0.3);
+      border-radius: 6px;
+      font-size: 12.5px;
+      color: #d1fae5;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>MCX v4.0 Master Node &amp; Security Cockpit</span>
+      <span class="badge">33 Active Files · 0 Cycles · 32 Routes</span>
+    </div>
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="tab-graph">1. Interactive Node Map</button>
+      <button class="tab-btn" data-tab="tab-wiring">2. Wiring &amp; Schema Map</button>
+      <button class="tab-btn" data-tab="tab-audit">3. Diagnostics &amp; Security Audit</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- TAB 1: INTERACTIVE CYTOSCAPE NODE MAP -->
+    <section id="tab-graph" class="tab-pane active">
+      <div class="toolbar">
+        <label for="node-select"><strong>Execution Path:</strong></label>
+        <select id="node-select">
+          <option value="">-- Select any script, route, or store --</option>
+        </select>
+        <select id="layout-select">
+          <option value="breadthfirst">Layout: Layered Hierarchy</option>
+          <option value="cose">Layout: Force-Directed</option>
+          <option value="concentric">Layout: Concentric</option>
+        </select>
+        <button class="ctrl" id="btn-reset">Reset View</button>
+        <button class="ctrl" id="btn-risks">Highlight Risk Nodes</button>
+        <div class="legend">
+          <span><i class="dot" style="background:#38bdf8"></i>Flask</span>
+          <span><i class="dot" style="background:#a78bfa"></i>Core</span>
+          <span><i class="dot" style="background:#34d399"></i>Feed</span>
+          <span><i class="dot" style="background:#fbbf24"></i>Strategy/Shadow</span>
+          <span><i class="dot" style="background:#f472b6"></i>Execution</span>
+          <span><i class="dot" style="background:#2dd4bf"></i>Data Store</span>
+          <span><i class="dot" style="background:#fb923c"></i>External API</span>
+          <span><i class="dot" style="background:#ef4444"></i>Red Ring = Risk</span>
+        </div>
+      </div>
+      <div class="graph-body">
+        <div id="cy"></div>
+        <aside id="side-panel">
+          <h3>Click a Node to Trace Execution</h3>
+          <p style="color:var(--muted)">
+            Select any module from the canvas or dropdown above to highlight its full
+            <strong style="color:#fcd34d">upstream callers</strong> and
+            <strong style="color:#6ee7b7">downstream execution chain</strong> while dimming unrelated nodes.
+          </p>
+          <div class="section-label">System Snapshot</div>
+          <ul style="padding-left:18px;color:var(--muted);margin:0;">
+            <li><strong>0</strong> circular imports (verified DAG)</li>
+            <li><strong>0</strong> SQLite databases (JSONL + JSON stores)</li>
+            <li><strong>32</strong> Flask endpoints on <code>127.0.0.1:8501</code></li>
+            <li><strong>9</strong> ranked findings (3 High, 4 Medium, 2 Low)</li>
+          </ul>
+        </aside>
+      </div>
+    </section>
+
+    <!-- TAB 2: WIRING & SCHEMA MAP -->
+    <section id="tab-wiring" class="tab-pane scroll-pane">
+      <div class="card">
+        <h2>End-to-End Wiring &amp; Data-Flow Diagram (Mermaid.js)</h2>
+        <div class="mermaid-wrap">
+          <pre class="mermaid">flowchart LR
+  subgraph UI["Browser &amp; Monitoring"]
+    Browser["mcx_dashboard.html / JS&lt;br/&gt;(6-Tab Cockpit)"]
+    Monitor["scripts/mcx_monitor.py&lt;br/&gt;(LaunchAgent Poller)"]
+  end
+
+  subgraph FLASK["Flask Dashboard (127.0.0.1:8501)"]
+    Dash["dashboard/paper_dashboard.py&lt;br/&gt;32 Routes (23 GET, 9 POST, SSE)"]
+    Analytics["dashboard/analytics.py"]
+    Gov["dashboard/filter_governance.py"]
+  end
+
+  subgraph CORE["Core Orchestration &amp; SSOT"]
+    Daemon["daemon.py&lt;br/&gt;(24x7 Orchestrator + flock)"]
+    Config["core/config.py"]
+    Params["trading_params.py&lt;br/&gt;(SSOT Control Plane)"]
+    Clock["core/clock.py + core/models.py"]
+  end
+
+  subgraph FEED["Market Data &amp; Feed"]
+    V3["feed/v3_feed.py + pb2"]
+    Resolver["feed/instrument_resolver.py"]
+    Mkt["feed/market_data.py"]
+  end
+
+  subgraph STRAT["Strategy &amp; Shadow Lab"]
+    Strat["strategy/strategy_engine.py"]
+    Exits["strategy/exits.py"]
+    ShLab["shadow/shadow_lab.py"]
+    ShEval["shadow/shadow_evaluator.py"]
+  end
+
+  subgraph EXEC["Execution &amp; Risk"]
+    Risk["execution/risk_manager.py"]
+    Exec["execution/execution_engine.py"]
+    Pos["execution/position_manager.py"]
+  end
+
+  subgraph STORES["File-Backed Stores (Zero SQLite)"]
+    JSONL[("reports/*.jsonl&lt;br/&gt;trades, orders, decisions, shadow")]
+    JSONS[("reports/*.json&lt;br/&gt;open_positions, open_shadows, experiments")]
+    Cache[("cache/*&lt;br/&gt;BOD, F&amp;O ban, holidays")]
+  end
+
+  subgraph EXT["External APIs"]
+    UpWS(("Upstox V3 WS"))
+    UpREST(("Upstox REST / BOD"))
+    NSEBan(("NSE F&amp;O Ban CSV"))
+    TG(("Telegram Bot API"))
+  end
+
+  Browser --&gt;|SSE + REST/POST| Dash
+  Monitor --&gt;|GET /api/state| Dash
+  Dash --&gt; Analytics
+  Dash --&gt; Gov
+  Dash --&gt;|reload / apply / rollback| Params
+  Dash --&gt; Config
+  Config --&gt; Params
+  Daemon --&gt; Config
+  Daemon --&gt; Clock
+  Daemon --&gt;|spawns thread| Dash
+  Daemon --&gt; V3
+  Daemon --&gt; Resolver
+  Daemon --&gt; Mkt
+  Daemon --&gt; Strat
+  Daemon --&gt; Risk
+  Daemon --&gt; Exec
+  Daemon --&gt; Pos
+  Daemon --&gt; ShLab
+  Daemon --&gt; ShEval
+  V3 --&gt; UpWS
+  Resolver --&gt; UpREST
+  Resolver --&gt; NSEBan
+  Resolver --&gt; Cache
+  Daemon --&gt; UpREST
+  Daemon --&gt; TG
+  Strat --&gt; Mkt
+  Strat --&gt; Risk
+  Strat --&gt; ShLab
+  Pos --&gt; Exits
+  Pos --&gt; Exec
+  ShLab --&gt; Exits
+  ShEval --&gt; Exits
+  Strat --&gt; JSONL
+  Exec --&gt; JSONL
+  Pos --&gt; JSONL
+  Pos --&gt; JSONS
+  ShLab --&gt; JSONL
+  ShLab --&gt; JSONS
+  ShEval --&gt; JSONL
+  ShEval --&gt; JSONS
+  Dash --&gt; JSONL
+  Dash --&gt; JSONS
+  Analytics --&gt; JSONL
+  Gov --&gt; JSONS</pre>
+        </div>
+      </div>
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+          <h2 style="margin:0;">File-to-Node Manifest</h2>
+          <input type="text" id="manifest-filter" placeholder="Filter by file, layer, store, or env..." style="width:280px;" />
+        </div>
+        <div style="overflow-x:auto;">
+          <table id="manifest-table">
+            <thead>
+              <tr>
+                <th>Node / File</th>
+                <th>Layer</th>
+                <th>Lines</th>
+                <th>Role</th>
+                <th>Data Stores (R/W)</th>
+                <th>Env Vars</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Flask Route Surface (<code>dashboard/paper_dashboard.py</code>)</h2>
+        <div style="overflow-x:auto;">
+          <table id="routes-table">
+            <thead>
+              <tr><th>Method</th><th>Route</th><th>Location</th><th>Purpose</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: DIAGNOSTICS & SECURITY AUDIT -->
+    <section id="tab-audit" class="tab-pane scroll-pane">
+      <div class="stats-grid">
+        <div class="stat-card"><div class="stat-num" style="color:#ef4444">0</div><div class="stat-lbl">Critical</div></div>
+        <div class="stat-card"><div class="stat-num" style="color:#f97316">3</div><div class="stat-lbl">High</div></div>
+        <div class="stat-card"><div class="stat-num" style="color:#eab308">4</div><div class="stat-lbl">Medium</div></div>
+        <div class="stat-card"><div class="stat-num" style="color:#60a5fa">2</div><div class="stat-lbl">Low</div></div>
+        <div class="stat-card"><div class="stat-num" style="color:#34d399">0</div><div class="stat-lbl">Circular Imports</div></div>
+      </div>
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+          <h2 style="margin:0;">Ranked Diagnostics, Co-Dependencies &amp; Security Findings</h2>
+          <select id="sev-filter">
+            <option value="ALL">All Severities (9)</option>
+            <option value="HIGH">High Only (3)</option>
+            <option value="MEDIUM">Medium Only (4)</option>
+            <option value="LOW">Low Only (2)</option>
+          </select>
+        </div>
+        <div id="findings-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const DATA = {
+      nodes: [
+        {id:"daemon.py",label:"daemon.py",layer:"core",lines:1552,role:"Primary 24x7 orchestrator: single-instance flock, Upstox V3 WS + REST watchdog, 6-worker candle warmup, strategy/execution/shadow loop, Flask cockpit thread, Telegram alerts, caffeinate.",stores:["W: .daemon.lock","W: reports/daemon_alerts.jsonl","W: reports/daily_summary_*.json","R: reports/trades.jsonl"],envs:["TELEGRAM_BOT_TOKEN","TELEGRAM_CHAT_ID","XPC_SERVICE_NAME"],risks:["MED-4: Sync urllib calls (15s timeout) & broad exception handling","LOW-1: Subprocess Popen & fixed /tmp/mcx_daemon.log"]},
+        {id:"scripts/mcx_monitor.py",label:"scripts/mcx_monitor.py",layer:"core",lines:95,role:"Standalone LaunchAgent health poller querying /api/state and writing daily status snapshots.",stores:["W: reports/monitor/monitor_*.txt"],envs:["MCX_STATE_URL"],risks:[]},
+        {id:"trading_params.py",label:"trading_params.py",layer:"core",lines:481,role:"Single Source of Truth (SSOT) control plane for capital, risk, 15-instrument universe, session/EIA windows, filter actions, exit rules, and shadow configs.",stores:["R/W: updated atomically by dashboard /api/params/apply"],envs:[],risks:["HIGH-2: Overwritten & reloaded dynamically by /api/checkpoints/rollback"]},
+        {id:"core/config.py",label:"core/config.py",layer:"core",lines:236,role:"Dynamic SSOT config loader (__getattr__ proxy to trading_params.py), .env resolver, and startup validator.",stores:["R: .env (read-only)","R: trading_params.py"],envs:["TITANIUM_CORE_DIR","TITANIUM_ENV_FILE","TITANIUM_LOCK_FILE","EXPANSION_EXECUTION_MODE"],risks:[]},
+        {id:"core/clock.py",label:"core/clock.py",layer:"core",lines:149,role:"IST timezone clock, MCX summer/winter DST shift calculation, NSE/MCX session & 03:30 IST token-expiry helpers.",stores:[],envs:[],risks:[]},
+        {id:"core/models.py",label:"core/models.py",layer:"core",lines:334,role:"Shared typed dataclasses for ticks, bars, signals, positions, orders, trades, and shadow records.",stores:[],envs:[],risks:[]},
+        {id:"dashboard/paper_dashboard.py",label:"dashboard/paper_dashboard.py",layer:"flask",lines:1856,role:"Flask 6-tab Decision-Cockpit server (127.0.0.1:8501) exposing 32 routes (23 GET, 9 POST), 1.5s SSE /api/stream, control workbench, and rollback handler.",stores:["R: reports/*.jsonl & open_*.json","R: /tmp/mcx_daemon.log","R/W: trading_params.py","W: checkpoints/params_history/*","W: reports/checkpoints.jsonl"],envs:[],risks:["HIGH-1: Predictable static CSRF header bypass & no auth on POST mutations","HIGH-2: Missing path-containment check on rollback backup_file","MED-1: Flask dev server serving infinite SSE streams","MED-2: Full-file JSONL reads & unsynchronized appends"]},
+        {id:"dashboard/analytics.py",label:"dashboard/analytics.py",layer:"flask",lines:875,role:"Performance metrics, equity curve, per-lane/per-symbol attribution, and daily portfolio analytics.",stores:["R: reports/trades.jsonl"],envs:[],risks:[]},
+        {id:"dashboard/filter_governance.py",label:"dashboard/filter_governance.py",layer:"flask",lines:1074,role:"Filter experiment lock, promotion/graduation governance, and shadow-vs-live gate analytics.",stores:["R/W: reports/filter_experiments.json"],envs:[],risks:[]},
+        {id:"dashboard/templates/mcx_dashboard.html",label:"mcx_dashboard.html + static JS/CSS",layer:"flask",lines:0,role:"6-tab browser UI (mcx_dashboard.html, mcx_dashboard.js, mcx_dashboard.css) consuming /api/stream SSE and POST control endpoints.",stores:[],envs:[],risks:["HIGH-3: Unbounded innerHTML rendering without CSP header"]},
+        {id:"feed/v3_feed.py",label:"feed/v3_feed.py",layer:"feed",lines:487,role:"Upstox V3 authorized WebSocket client, protobuf frame decoder, reconnect backoff, and tick queue producer.",stores:[],envs:[],risks:[]},
+        {id:"feed/MarketDataFeed_pb2.py",label:"feed/MarketDataFeed_pb2.py",layer:"feed",lines:71,role:"Generated Protobuf schema bindings for Upstox V3 binary market data frames.",stores:[],envs:[],risks:[]},
+        {id:"feed/instrument_resolver.py",label:"feed/instrument_resolver.py",layer:"feed",lines:423,role:"Downloads & caches Upstox BOD instrument master, holiday calendar, NSE F&O ban list, and resolves active option strikes.",stores:["R/W: cache/bod_complete_*.json.gz","R/W: cache/nse_fo_ban_*.txt","R/W: cache/upstox_holidays.json","R: earnings_blackout.json"],envs:[],risks:["MED-4: Synchronous urllib calls with 15-30s timeouts"]},
+        {id:"feed/market_data.py",label:"feed/market_data.py",layer:"feed",lines:714,role:"In-memory OHLCV bar builder (5m/15m), VWAP/ATP, EMA, ADX/ATR, OFI-Z, micro-skew, and OI-delta indicators.",stores:[],envs:[],risks:[]},
+        {id:"strategy/strategy_engine.py",label:"strategy/strategy_engine.py",layer:"strategy",lines:788,role:"Evaluates entry setups across CRUDEOIL, NATGASMINI, and 13 NSE stocks; runs filter gates and logs every decision.",stores:["W: reports/decisions_*.jsonl"],envs:[],risks:["MED-2: Unsynchronized JSONL appends"]},
+        {id:"strategy/exits.py",label:"strategy/exits.py",layer:"strategy",lines:474,role:"Unified & classic 3-rung exit logic, trailing stops, hard profit targets, SL confirmation ticks, and EOD/EIA flatten rules.",stores:[],envs:[],risks:[]},
+        {id:"shadow/shadow_lab.py",label:"shadow/shadow_lab.py",layer:"strategy",lines:979,role:"Tracks parallel shadow strategies and blocked-gate ghost trades in real time without placing paper/live orders.",stores:["R/W: reports/open_shadows.json","W: reports/shadow_entries.jsonl","W: reports/shadow_ghosts.jsonl"],envs:[],risks:["MED-2: Unsynchronized JSONL appends"]},
+        {id:"shadow/shadow_evaluator.py",label:"shadow/shadow_evaluator.py",layer:"strategy",lines:518,role:"Evaluates counterfactual exit variants on completed and open trades for parameter calibration.",stores:["R/W: reports/pending_exit_variants.json","W: reports/shadow_trades.jsonl"],envs:[],risks:[]},
+        {id:"execution/execution_engine.py",label:"execution/execution_engine.py",layer:"execution",lines:172,role:"Paper/live order fill simulator with 2026 statutory charges (STT/CTT, exchange txn, stamp, SEBI, GST, brokerage).",stores:["W: reports/orders_*.jsonl"],envs:[],risks:[]},
+        {id:"execution/position_manager.py",label:"execution/position_manager.py",layer:"execution",lines:497,role:"Manages open position lifecycle, tick-level MTM/exit updates, manual/EOD flattens, and closed trade logging.",stores:["R/W: reports/open_positions.json","W: reports/trades.jsonl"],envs:[],risks:["MED-2: Concurrent read/write contention with dashboard"]},
+        {id:"execution/risk_manager.py",label:"execution/risk_manager.py",layer:"execution",lines:382,role:"Enforces per-trade risk caps, daily loss locks, max concurrent positions, lot caps, and lane pause rules.",stores:[],envs:[],risks:[]},
+        {id:"store:reports_jsonl",label:"reports/*.jsonl (Event Logs)",layer:"store",lines:0,role:"Append-only JSONL logs: trades.jsonl, orders_*.jsonl, decisions_*.jsonl, checkpoints.jsonl, daemon_alerts.jsonl, shadow_*.jsonl.",stores:["Append-only JSONL (no SQLite DB in codebase)"],envs:[],risks:["MED-2: Full-file scans in dashboard & no cross-thread file lock"]},
+        {id:"store:reports_json",label:"reports/*.json (State Snapshots)",layer:"store",lines:0,role:"Mutable JSON state: open_positions.json, open_shadows.json, pending_exit_variants.json, filter_experiments.json, daily_summary_*.json.",stores:["JSON state snapshots"],envs:[],risks:[]},
+        {id:"store:cache",label:"cache/* (BOD, Ban, Holidays)",layer:"store",lines:0,role:"Daily cached instrument master (bod_complete_*.json.gz), NSE F&O ban list (nse_fo_ban_*.txt), and upstox_holidays.json.",stores:["Local daily cache"],envs:[],risks:[]},
+        {id:"ext:upstox_v3_ws",label:"Upstox V3 Feed WS",layer:"external",lines:0,role:"https://api.upstox.com/v3/feed/market-data-feed/authorize + binary Protobuf WebSocket stream.",stores:[],envs:["UPSTOX_ACCESS_TOKEN (via .env)"],risks:[]},
+        {id:"ext:upstox_rest",label:"Upstox REST & BOD Assets",layer:"external",lines:0,role:"Upstox V3 historical/intraday candles, V2 market holidays, and complete.json.gz instrument master.",stores:[],envs:["UPSTOX_ACCESS_TOKEN (via .env)"],risks:[]},
+        {id:"ext:nse_ban",label:"NSE F&O Ban CSV",layer:"external",lines:0,role:"https://nsearchives.nseindia.com/content/fo/fo_secban.csv daily F&O ban list.",stores:[],envs:[],risks:[]},
+        {id:"ext:telegram",label:"Telegram Bot API",layer:"external",lines:0,role:"https://api.telegram.org/bot.../sendMessage daemon alerts & crash notifications.",stores:[],envs:["TELEGRAM_BOT_TOKEN","TELEGRAM_CHAT_ID"],risks:[]}
+      ],
+      edges: [
+        ["core/config.py","trading_params.py","loads SSOT"],
+        ["daemon.py","core/config.py","config"],
+        ["daemon.py","core/clock.py","clock"],
+        ["daemon.py","core/models.py","models"],
+        ["daemon.py","feed/v3_feed.py","WS ticks"],
+        ["daemon.py","feed/instrument_resolver.py","resolve contracts"],
+        ["daemon.py","feed/market_data.py","update bars"],
+        ["daemon.py","strategy/strategy_engine.py","eval signals"],
+        ["daemon.py","execution/risk_manager.py","risk check"],
+        ["daemon.py","execution/execution_engine.py","fill orders"],
+        ["daemon.py","execution/position_manager.py","manage positions"],
+        ["daemon.py","shadow/shadow_lab.py","shadow signals"],
+        ["daemon.py","shadow/shadow_evaluator.py","exit variants"],
+        ["daemon.py","dashboard/paper_dashboard.py","starts Flask thread"],
+        ["daemon.py","dashboard/analytics.py","EOD metrics"],
+        ["feed/v3_feed.py","feed/MarketDataFeed_pb2.py","decode protobuf"],
+        ["feed/v3_feed.py","core/clock.py","timestamps"],
+        ["feed/v3_feed.py","ext:upstox_v3_ws","WSS + auth"],
+        ["feed/instrument_resolver.py","core/clock.py","expiry/holidays"],
+        ["feed/instrument_resolver.py","ext:upstox_rest","BOD + holidays"],
+        ["feed/instrument_resolver.py","ext:nse_ban","ban CSV"],
+        ["feed/instrument_resolver.py","store:cache","R/W cache"],
+        ["daemon.py","ext:upstox_rest","candle warmup"],
+        ["daemon.py","ext:telegram","alerts"],
+        ["strategy/strategy_engine.py","feed/market_data.py","indicators"],
+        ["strategy/strategy_engine.py","feed/instrument_resolver.py","option lookup"],
+        ["strategy/strategy_engine.py","execution/risk_manager.py","sizing"],
+        ["strategy/strategy_engine.py","execution/execution_engine.py","charges"],
+        ["strategy/strategy_engine.py","shadow/shadow_lab.py","ghost gates"],
+        ["strategy/exits.py","execution/execution_engine.py","net PnL"],
+        ["execution/position_manager.py","strategy/exits.py","exit rules"],
+        ["execution/position_manager.py","execution/execution_engine.py","fills"],
+        ["execution/risk_manager.py","execution/execution_engine.py","cost model"],
+        ["shadow/shadow_lab.py","feed/market_data.py","LTP/bars"],
+        ["shadow/shadow_lab.py","feed/instrument_resolver.py","contracts"],
+        ["shadow/shadow_lab.py","strategy/exits.py","shadow exits"],
+        ["shadow/shadow_lab.py","execution/execution_engine.py","sim fills"],
+        ["shadow/shadow_evaluator.py","strategy/exits.py","variant exits"],
+        ["shadow/shadow_evaluator.py","execution/execution_engine.py","sim fills"],
+        ["dashboard/templates/mcx_dashboard.html","dashboard/paper_dashboard.py","SSE + REST/POST"],
+        ["scripts/mcx_monitor.py","dashboard/paper_dashboard.py","GET /api/state"],
+        ["dashboard/paper_dashboard.py","dashboard/analytics.py","metrics"],
+        ["dashboard/paper_dashboard.py","dashboard/filter_governance.py","experiments"],
+        ["dashboard/paper_dashboard.py","core/config.py","reload_params"],
+        ["dashboard/paper_dashboard.py","trading_params.py","W: apply/rollback"],
+        ["dashboard/paper_dashboard.py","shadow/shadow_lab.py","shadow views"],
+        ["dashboard/paper_dashboard.py","execution/risk_manager.py","risk views"],
+        ["dashboard/paper_dashboard.py","execution/execution_engine.py","cost helpers"],
+        ["daemon.py","store:reports_jsonl","W: alerts"],
+        ["daemon.py","store:reports_json","W: daily_summary"],
+        ["strategy/strategy_engine.py","store:reports_jsonl","W: decisions"],
+        ["execution/execution_engine.py","store:reports_jsonl","W: orders"],
+        ["execution/position_manager.py","store:reports_jsonl","W: trades"],
+        ["execution/position_manager.py","store:reports_json","R/W: open_positions"],
+        ["shadow/shadow_lab.py","store:reports_jsonl","W: shadow_entries/ghosts"],
+        ["shadow/shadow_lab.py","store:reports_json","R/W: open_shadows"],
+        ["shadow/shadow_evaluator.py","store:reports_jsonl","W: shadow_trades"],
+        ["shadow/shadow_evaluator.py","store:reports_json","R/W: pending_exit_variants"],
+        ["dashboard/paper_dashboard.py","store:reports_jsonl","R/W: logs/checkpoints"],
+        ["dashboard/paper_dashboard.py","store:reports_json","R: state snapshots"],
+        ["dashboard/analytics.py","store:reports_jsonl","R: trades.jsonl"],
+        ["dashboard/filter_governance.py","store:reports_json","R/W: filter_experiments"]
+      ],
+      routes: [
+        ["GET","/","dashboard/paper_dashboard.py:1273","Renders 6-tab mcx_dashboard.html"],
+        ["GET","/health","dashboard/paper_dashboard.py:1282","Liveness, feed state, open position/shadow counts"],
+        ["GET","/api/state","dashboard/paper_dashboard.py:1299","Full live desk state snapshot (force refresh)"],
+        ["GET","/api/stream","dashboard/paper_dashboard.py:1303","1.5s Server-Sent Events (SSE) live state stream"],
+        ["POST","/api/restart","dashboard/paper_dashboard.py:1332","Triggers delayed daemon/dashboard restart (CSRF)"],
+        ["POST","/api/lane/pause","dashboard/paper_dashboard.py:1347","Pauses/resumes trading lane (CSRF)"],
+        ["POST","/api/position/flatten","dashboard/paper_dashboard.py:1360","Manually flattens a single open position (CSRF)"],
+        ["POST","/api/positions/flatten_all","dashboard/paper_dashboard.py:1373","Manually flattens all open positions (CSRF)"],
+        ["GET","/api/orders","dashboard/paper_dashboard.py:1385","Reads orders_*.jsonl"],
+        ["GET","/api/trades","dashboard/paper_dashboard.py:1389","Reads trades.jsonl"],
+        ["GET","/api/trade/<trade_id>","dashboard/paper_dashboard.py:1403","Single trade detail & attribution"],
+        ["GET","/api/trades.csv","dashboard/paper_dashboard.py:1415","CSV export of closed trades"],
+        ["GET","/api/day","dashboard/paper_dashboard.py:1435","Intraday summary & decisions"],
+        ["GET","/api/portfolio","dashboard/paper_dashboard.py:1451","Portfolio equity & drawdown analytics"],
+        ["GET","/api/advisor","dashboard/paper_dashboard.py:1467","Filter/parameter calibration advisor"],
+        ["GET","/api/gates","dashboard/paper_dashboard.py:1503","Entry filter gate pass/block statistics"],
+        ["GET","/api/params","dashboard/paper_dashboard.py:1520","Current trading_params.py values & freeze state"],
+        ["POST","/api/params/preview","dashboard/paper_dashboard.py:1524","Dry-run diff preview of parameter edits"],
+        ["POST","/api/params/apply","dashboard/paper_dashboard.py:1552","Atomic write + reload of trading_params.py (CSRF + freeze lock)"],
+        ["POST","/api/experiments/graduate","dashboard/paper_dashboard.py:1640","Closes/graduates active filter experiment (CSRF)"],
+        ["GET","/api/checkpoints","dashboard/paper_dashboard.py:1657","Lists saved param checkpoints"],
+        ["POST","/api/checkpoints/rollback","dashboard/paper_dashboard.py:1661","Restores prior trading_params.py backup (CSRF + freeze lock)"],
+        ["GET","/api/logs","dashboard/paper_dashboard.py:1690","Tails /tmp/mcx_daemon.log + daemon_alerts.jsonl"],
+        ["GET","/api/shadow*","dashboard/paper_dashboard.py:1705-1737","7 shadow lab endpoints (exit/ghost/strategy trades & sessions)"],
+        ["GET","/api/decisions","dashboard/paper_dashboard.py:1742","Latest decisions_*.jsonl tail"],
+        ["GET","/api/performance","dashboard/paper_dashboard.py:1746","Performance attribution report"],
+        ["GET","/api/config","dashboard/paper_dashboard.py:1750","Sanitized runtime configuration summary"]
+      ],
+      findings: [
+        {id:"HIGH-1",severity:"HIGH",title:"Predictable Static CSRF Header & No Session Authentication on Destructive POST Endpoints",location:"dashboard/paper_dashboard.py:73-86, 1332-1384, 1552-1689",details:"_check_csrf() authorizes state-mutating POST endpoints (/api/restart, /api/lane/pause, /api/position/flatten, /api/positions/flatten_all, /api/params/apply, /api/experiments/graduate, /api/checkpoints/rollback) if EITHER a static predictable header (X-Titanium-Action) OR a matching Origin/Referer is present.",fix:"Generate a random per-boot token via secrets.token_urlsafe(32), render it into mcx_dashboard.html, and require hmac.compare_digest validation on X-Titanium-Token AND same-origin check on all POST routes."},
+        {id:"HIGH-2",severity:"HIGH",title:"Unvalidated Backup Path in Checkpoint Rollback Before Dynamic Python Reload",location:"dashboard/paper_dashboard.py:1680-1685",details:"api_checkpoints_rollback() computes bpath = ROOT_DIR / str(target.get('backup_file', '')) and copies it over trading_params.py before calling cfg.reload_params() without verifying that bpath stays inside checkpoints/params_history/.",fix:"Resolve allowed_dir = (ROOT_DIR / 'checkpoints' / 'params_history').resolve() and bpath = (ROOT_DIR / str(target.get('backup_file', ''))).resolve(); enforce bpath.is_relative_to(allowed_dir) and ast.parse() syntax validation before copying and reloading."},
+        {id:"HIGH-3",severity:"HIGH",title:"Broad innerHTML Usage in Dashboard Frontend Without Content-Security-Policy",location:"dashboard/static/mcx_dashboard.js & dashboard/paper_dashboard.py:1148-1152",details:"mcx_dashboard.js renders dynamic state, logs (/api/logs), and notes via innerHTML, and Flask does not attach Content-Security-Policy or X-Content-Type-Options headers.",fix:"Route every interpolated value through a strict escHtml() helper (or use textContent/DOM nodes) and add an @app.after_request hook setting Content-Security-Policy: default-src 'self'; object-src 'none' and X-Content-Type-Options: nosniff."},
+        {id:"MED-1",severity:"MEDIUM",title:"Flask Development Server Serving Infinite SSE Streams",location:"dashboard/paper_dashboard.py:1303-1330, 1856",details:"The dashboard runs on Werkzeug's built-in development server (app.run(..., threaded=True)) while /api/stream holds an infinite while True: time.sleep(1.5) generator open per connected tab.",fix:"Serve create_app() with waitress or gunicorn --worker-class gthread, cap active SSE subscribers (e.g., max 10), and build state snapshots on a single background publisher thread."},
+        {id:"MED-2",severity:"MEDIUM",title:"Full-File JSONL Scans & Unsynchronized Cross-Thread File Appends",location:"dashboard/paper_dashboard.py:88-112, 1630-1631; execution/position_manager.py; strategy/strategy_engine.py; shadow/shadow_lab.py",details:"Zero SQLite databases exist; all events live in JSONL logs and JSON snapshots. _read_jsonl_all()/_read_jsonl_tail() read entire files into memory on dashboard requests while concurrent threads append without a shared lock.",fix:"Use reverse-seek tailing for _read_jsonl_tail(), protect JSONL appends with per-path threading.Lock, use atomic temp-file + os.replace() for JSON snapshots, or migrate high-volume event tables to SQLite in WAL mode."},
+        {id:"MED-3",severity:"MEDIUM",title:"Unpinned Dependency Ranges Prevent Trivy CVE Detection",location:"requirements.txt:1-4 & mcx-neon-bundle/mcx-security.json",details:"requirements.txt specifies loose ranges without a pinned lockfile, causing Trivy 0.77.0 to return zero audited packages.",fix:"Generate a pinned lockfile (pip freeze > requirements.lock or pip-compile --generate-hashes) so Trivy and pip-audit can audit exact installed versions."},
+        {id:"MED-4",severity:"MEDIUM",title:"Blocking Synchronous urllib Calls (15-30s) & Silent Exception Swallowing",location:"daemon.py:140, 220; feed/instrument_resolver.py:170, 299, 323; dashboard/paper_dashboard.py:97, 110, 1697",details:"Synchronous urllib.request.urlopen calls with 15-30s timeouts can stall caller loops if Upstox or NSE archives hang, and JSONL readers silently swallow parse errors.",fix:"Execute REST calls outside self._state_lock with bounded retry/backoff and expose a parse_errors counter in /health."},
+        {id:"LOW-1",severity:"LOW",title:"Fixed /tmp Log Paths & Shell-String Subprocess Relaunch",location:"dashboard/paper_dashboard.py:1692, 1833-1851; daemon.py:115, 749, 1447, 1539",details:"Logs write to world-readable /tmp/mcx_daemon.log and /tmp/mcx_dashboard.log, and _standalone_restart() uses a /bin/bash -c relaunch string.",fix:"Store runtime logs in ~/Library/Logs/mcx-desk/ (chmod 700) and delegate restarts to launchctl kickstart -k when running under launchd."},
+        {id:"LOW-2",severity:"LOW",title:"52 Historical Python Snapshots Stored Inside checkpoints/ Inflate Scans",location:"checkpoints/2026-12-09_pre_v3.4 through pre_v4.0",details:"52 archived .py files reside in checkpoints/, inflating AST and repomix scans to 85 files when only 33 are active v4.0 code/tests.",fix:"Add checkpoints to EXTRA_IGNORES in ~/.local/bin/mcx-map and use Git tags/branches for historical snapshots."}
+      ]
+    };
+
+    const LAYER_COLORS = {
+      flask: "#38bdf8",
+      core: "#a78bfa",
+      feed: "#34d399",
+      strategy: "#fbbf24",
+      execution: "#f472b6",
+      store: "#2dd4bf",
+      external: "#fb923c"
+    };
+
+    function esc(str) {
+      return String(str ?? "").replace(/[&<>"']/g, m => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
+    }
+
+    // Tabs
+    let mermaidReady = false;
+    mermaid.initialize({ startOnLoad: false, theme: "dark", securityLevel: "strict" });
+    document.querySelectorAll(".tab-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+        document.querySelectorAll(".tab-pane").forEach(p => p.classList.remove("active"));
+        btn.classList.add("active");
+        document.getElementById(btn.dataset.tab).classList.add("active");
+        if (btn.dataset.tab === "tab-graph") { setTimeout(() => cy.resize(), 40); }
+        if (btn.dataset.tab === "tab-wiring" && !mermaidReady) {
+          mermaidReady = true;
+          mermaid.run({ querySelector: ".mermaid" });
+        }
+      });
+    });
+
+    // Cytoscape
+    const nodeById = Object.fromEntries(DATA.nodes.map(n => [n.id, n]));
+    const elements = [
+      ...DATA.nodes.map(n => ({
+        data: {
+          id: n.id,
+          label: n.label,
+          layer: n.layer,
+          color: LAYER_COLORS[n.layer] || "#94a3b8",
+          hasRisk: (n.risks && n.risks.length > 0) ? "yes" : "no"
+        }
+      })),
+      ...DATA.edges.map((e, i) => ({
+        data: { id: "e" + i, source: e[0], target: e[1], label: e[2] }
+      }))
+    ];
+
+    const cy = cytoscape({
+      container: document.getElementById("cy"),
+      elements,
+      style: [
+        {
+          selector: "node",
+          style: {
+            "background-color": "data(color)",
+            "label": "data(label)",
+            "color": "#e6edf7",
+            "font-size": "11px",
+            "font-weight": "600",
+            "text-valign": "bottom",
+            "text-margin-y": 6,
+            "width": 32,
+            "height": 32,
+            "border-width": 2,
+            "border-color": "#0b1020",
+            "text-outline-color": "#0b1020",
+            "text-outline-width": 2
+          }
+        },
+        { selector: 'node[hasRisk = "yes"]', style: { "border-color": "#ef4444", "border-width": 4 } },
+        {
+          selector: "edge",
+          style: {
+            "width": 1.6,
+            "line-color": "#334155",
+            "target-arrow-color": "#475569",
+            "target-arrow-shape": "triangle",
+            "curve-style": "bezier",
+            "arrow-scale": 0.9
+          }
+        },
+        { selector: ".dimmed", style: { "opacity": 0.14 } },
+        { selector: ".selected-node", style: { "width": 42, "height": 42, "border-color": "#ffffff", "border-width": 4 } },
+        { selector: ".upstream-node", style: { "border-color": "#f59e0b", "border-width": 4 } },
+        { selector: ".downstream-node", style: { "border-color": "#34d399", "border-width": 4 } },
+        { selector: ".upstream-edge", style: { "line-color": "#f59e0b", "target-arrow-color": "#f59e0b", "width": 3 } },
+        { selector: ".downstream-edge", style: { "line-color": "#34d399", "target-arrow-color": "#34d399", "width": 3 } }
+      ],
+      layout: { name: "breadthfirst", directed: true, padding: 28, spacingFactor: 1.35 }
+    });
+
+    const sel = document.getElementById("node-select");
+    DATA.nodes.forEach(n => {
+      const opt = document.createElement("option");
+      opt.value = n.id;
+      opt.textContent = `[${n.layer.toUpperCase()}] ${n.id}`;
+      sel.appendChild(opt);
+    });
+
+    function renderSidePanel(id) {
+      const n = nodeById[id];
+      if (!n) return;
+      const node = cy.getElementById(id);
+      const upNodes = node.predecessors("node").map(x => x.id());
+      const downNodes = node.successors("node").map(x => x.id());
+      const panel = document.getElementById("side-panel");
+      panel.innerHTML = `
+        <h3>${esc(n.id)}</h3>
+        <div style="margin-bottom:10px;">
+          <span class="meta-tag" style="background:${LAYER_COLORS[n.layer]}22;color:${LAYER_COLORS[n.layer]};border:1px solid ${LAYER_COLORS[n.layer]}55">${esc(n.layer)}</span>
+          ${n.lines ? `<span class="meta-tag" style="background:#1e293b;color:#cbd5e1">${n.lines} lines</span>` : ""}
+        </div>
+        <p style="margin:0 0 10px;color:#dbe4f3;">${esc(n.role)}</p>
+        ${n.risks.length ? `<div class="section-label" style="color:#fca5a5">Flagged Risks (${n.risks.length})</div>` + n.risks.map(r => `<div class="risk-box">${esc(r)}</div>`).join("") : ""}
+        <div class="section-label">Data Stores Touched</div>
+        <div class="pill-list">${n.stores.length ? n.stores.map(s => `<span class="pill">${esc(s)}</span>`).join("") : '<span style="color:var(--muted)">None</span>'}</div>
+        <div class="section-label">Required Env Vars</div>
+        <div class="pill-list">${n.envs.length ? n.envs.map(e => `<span class="pill">${esc(e)}</span>`).join("") : '<span style="color:var(--muted)">None</span>'}</div>
+        <div class="section-label">Upstream Callers (${upNodes.length})</div>
+        <div class="pill-list">${upNodes.length ? upNodes.map(u => `<span class="pill up" data-jump="${esc(u)}">${esc(u)}</span>`).join("") : '<span style="color:var(--muted)">Entry / Root node</span>'}</div>
+        <div class="section-label">Downstream Execution Chain (${downNodes.length})</div>
+        <div class="pill-list">${downNodes.length ? downNodes.map(d => `<span class="pill down" data-jump="${esc(d)}">${esc(d)}</span>`).join("") : '<span style="color:var(--muted)">Terminal / Leaf node</span>'}</div>
+      `;
+      panel.querySelectorAll("[data-jump]").forEach(el => {
+        el.addEventListener("click", () => highlightNode(el.dataset.jump));
+      });
+    }
+
+    function resetView() {
+      cy.elements().removeClass("dimmed selected-node upstream-node downstream-node upstream-edge downstream-edge");
+      sel.value = "";
+      cy.fit(undefined, 28);
+    }
+
+    function highlightNode(id) {
+      if (!id) { resetView(); return; }
+      const node = cy.getElementById(id);
+      if (!node || !node.length) return;
+      sel.value = id;
+      cy.elements().removeClass("dimmed selected-node upstream-node downstream-node upstream-edge downstream-edge");
+      const up = node.predecessors();
+      const down = node.successors();
+      cy.elements().addClass("dimmed");
+      node.removeClass("dimmed").addClass("selected-node");
+      up.removeClass("dimmed");
+      down.removeClass("dimmed");
+      up.nodes().addClass("upstream-node");
+      up.edges().addClass("upstream-edge");
+      down.nodes().addClass("downstream-node");
+      down.edges().addClass("downstream-edge");
+      renderSidePanel(id);
+    }
+
+    cy.on("tap", "node", evt => highlightNode(evt.target.id()));
+    sel.addEventListener("change", () => highlightNode(sel.value));
+    document.getElementById("btn-reset").addEventListener("click", resetView);
+    document.getElementById("btn-risks").addEventListener("click", () => {
+      cy.elements().removeClass("dimmed selected-node upstream-node downstream-node upstream-edge downstream-edge");
+      cy.elements().addClass("dimmed");
+      cy.nodes('[hasRisk = "yes"]').removeClass("dimmed");
+    });
+    document.getElementById("layout-select").addEventListener("change", evt => {
+      const name = evt.target.value;
+      const opts = name === "breadthfirst"
+        ? { name, directed: true, padding: 28, spacingFactor: 1.35 }
+        : { name, padding: 28, animate: true };
+      cy.layout(opts).run();
+    });
+
+    // Tab 2: Manifest & Routes
+    const mBody = document.querySelector("#manifest-table tbody");
+    function renderManifest(q = "") {
+      const ql = q.trim().toLowerCase();
+      mBody.innerHTML = DATA.nodes
+        .filter(n => !ql || JSON.stringify(n).toLowerCase().includes(ql))
+        .map(n => `<tr>
+          <td><code>${esc(n.id)}</code></td>
+          <td><span class="meta-tag" style="background:${LAYER_COLORS[n.layer]}22;color:${LAYER_COLORS[n.layer]}">${esc(n.layer)}</span></td>
+          <td>${n.lines || "—"}</td>
+          <td>${esc(n.role)}</td>
+          <td>${n.stores.length ? n.stores.map(s => `<div>${esc(s)}</div>`).join("") : "—"}</td>
+          <td>${n.envs.length ? n.envs.map(e => `<code>${esc(e)}</code>`).join(" ") : "—"}</td>
+        </tr>`).join("");
+    }
+    renderManifest();
+    document.getElementById("manifest-filter").addEventListener("input", e => renderManifest(e.target.value));
+
+    document.querySelector("#routes-table tbody").innerHTML = DATA.routes
+      .map(r => `<tr>
+        <td><strong>${esc(r[0])}</strong></td>
+        <td><code>${esc(r[1])}</code></td>
+        <td><code>${esc(r[2])}</code></td>
+        <td>${esc(r[3])}</td>
+      </tr>`).join("");
+
+    // Tab 3: Findings
+    const fList = document.getElementById("findings-list");
+    function renderFindings(sev = "ALL") {
+      fList.innerHTML = DATA.findings
+        .filter(f => sev === "ALL" || f.severity === sev)
+        .map(f => `<div class="finding ${esc(f.severity)}">
+          <div class="finding-head">
+            <span class="sev ${esc(f.severity)}">${esc(f.id)} · ${esc(f.severity)}</span>
+            <strong>${esc(f.title)}</strong>
+          </div>
+          <div style="margin-bottom:6px;color:var(--muted);font-size:12px;">Location: <code>${esc(f.location)}</code></div>
+          <div style="font-size:13px;color:#dbe4f3;">${esc(f.details)}</div>
+          <div class="fix-box"><strong>Defensive Fix:</strong> ${esc(f.fix)}</div>
+        </div>`).join("");
+    }
+    renderFindings();
+    document.getElementById("sev-filter").addEventListener("change", e => renderFindings(e.target.value));
+  </script>
+</body>
+</html>

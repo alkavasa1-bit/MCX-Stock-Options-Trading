@@ -1,0 +1,36 @@
+{
+  "date": "2026-12-13",
+  "generated_at": "2026-12-13T23:58:01.045089+05:30",
+  "strategy_version": "v4.0",
+  "checkpoint": "2026-12-09_v4.0_5day_freeze_until_2026-12-14",
+  "execution_mode": "PAPER",
+  "paper_only_lock": true,
+  "performance": {
+    "overall": {
+      "trades": 0,
+      "wins": 0,
+      "losses": 0,
+      "win_rate_pct": 0.0,
+      "gross_pnl_inr": 0.0,
+      "charges_inr": 0.0,
+      "net_pnl_inr": 0.0,
+      "fee_drag_pct": 0.0,
+      "profit_factor": 0.0,
+      "expectancy_inr": 0.0,
+      "expectancy_r": 0.0,
+      "avg_win_r": 0.0,
+      "avg_loss_r": 0.0,
+      "max_dd_inr": 0.0,
+      "calmar": 0.0,
+      "sharpe": 0.0,
+      "sortino": 0.0,
+      "avg_capture_pct": 0.0,
+      "total_giveback_inr": 0.0
+    },
+    "by_lane": {},
+    "by_symbol": {}
+  },
+  "shadow_strategies": {},
+  "shadow_sessions": {},
+  "shadow_ghosts": {}
+}

@@ -1,0 +1,19 @@
+# Virtual environments & Python caches
+.venv/
+.venv.*/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS & Editor files
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*.swo
+
+# Runtime locks, logs & environment secrets
+.daemon.lock
+.env
+.env.*
+*.log

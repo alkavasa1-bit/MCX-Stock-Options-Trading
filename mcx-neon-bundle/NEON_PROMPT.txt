@@ -1,0 +1,19 @@
+You are acting as Principal Python/Flask Systems Architect and Security Auditor for project MCX. I have attached:
+1. mcx-runtime.xml (all runtime-essential Python scripts, Flask routes/templates/static configs—stripped of logs, git, reports, backups, archive, venv, raw DB files, and secrets)
+2. mcx-ast-and-schemas.json (exact Python AST import wiring + SQLite DDL table/foreign-key schemas + JSON structure shapes with zero raw data rows)
+3. mcx-security.json (dependency & misconfig scan)
+
+Build a complete, lightweight Master Node Connection & Plumbing Blueprint for MCX. Output three deliverables:
+
+1. End-to-End Wiring, Flask Plumbing & Data Schema Map (Mermaid.js + Manifest):
+- Map every Python entry point, standalone script, Flask route/blueprint, template/HTML asset, background worker, SQLite table/foreign-key relationship, JSON data store, and external API call.
+- Provide a clean file-to-node table showing each file's role, upstream callers, downstream dependencies, DB tables/JSON files touched (Read/Write), and required env variable names (names only).
+
+2. Diagnostics, Co-Dependencies & Vulnerability Audit:
+- Flag circular imports, tight coupling, shared mutable state, SQLite write-lock contention or missing indexes/foreign keys, blocking calls inside Flask routes, and single points of failure.
+- Cross-reference mcx-security.json and mcx-runtime.xml to rank active vulnerabilities, Flask misconfigurations (debug mode, missing CSRF/CORS, SQL injection, unsafe subprocess/eval), and unhandled exceptions from Critical to Low with exact file/line fixes.
+
+3. Interactive Visual Node Map with Execution-Path Highlighting (mcx-graph.html):
+- Generate a standalone, single-file mcx-graph.html using Cytoscape.js (via CDN) containing all MCX nodes and directional edges.
+- Color-code nodes by layer (Flask Routes, Core Python Scripts, Helpers/Utils, SQLite Tables & JSON Stores, External APIs) and outline/highlight in red where vulnerabilities, circular dependencies, or DB contention risks exist.
+- Include interactive Execution-Path Highlighting: clicking any script or Flask route (or picking it from a top dropdown) must highlight its full upstream callers and downstream execution chain (scripts -> helpers -> DB tables/APIs) in bright accent color while dimming all unrelated nodes, plus a Reset View button and a side panel showing file details, schemas, and flagged issues.

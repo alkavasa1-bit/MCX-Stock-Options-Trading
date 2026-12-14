@@ -1,0 +1,334 @@
+"""Shared immutable dataclasses and active state enums (v4.0)."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from enum import Enum
+from typing import List, Optional, Tuple
+
+
+class Lane(str, Enum):
+    MCX_CRUDE = "MCX_CRUDE"
+    MCX_NATGAS = "MCX_NATGAS"
+    NSE_STOCKS = "NSE_STOCKS"
+
+
+class Side(str, Enum):
+    CE = "CE"
+    PE = "PE"
+
+
+class OrderSide(str, Enum):
+    BUY = "BUY"
+    SELL = "SELL"
+
+
+class OrderState(str, Enum):
+    NEW = "NEW"
+    FILLED = "FILLED"
+    REJECTED = "REJECTED"
+
+
+class PositionState(str, Enum):
+    OPEN_ACTIVE = "OPEN_ACTIVE"
+    OPEN_LOCKED = "OPEN_LOCKED"
+
+
+class DecisionStatus(str, Enum):
+    NO_SIGNAL = "NO_SIGNAL"
+    REJECTED_ELIGIBILITY = "REJECTED_ELIGIBILITY"
+    REJECTED_RISK = "REJECTED_RISK"
+    SIGNAL_QUEUED = "SIGNAL_QUEUED"
+    INVALIDATED_PRE_EXEC = "INVALIDATED_PRE_EXEC"
+
+
+@dataclass(frozen=True)
+class DepthLevel:
+    price: float
+    qty: int
+    orders: int = 0
+
+
+@dataclass(frozen=True)
+class Quote:
+    instrument_key: str
+    ts: datetime
+    ltp: float
+    bid: float
+    ask: float
+    bid_depth: Tuple[DepthLevel, ...] = ()
+    ask_depth: Tuple[DepthLevel, ...] = ()
+    vtt: int = 0
+    oi: int = 0
+    delta: Optional[float] = None
+    ltt_ms: int = 0
+    ltq: int = 0
+    cp: float = 0.0
+    atp: float = 0.0
+    iv: Optional[float] = None
+    tbq: int = 0
+    tsq: int = 0
+    gamma: Optional[float] = None
+    theta: Optional[float] = None
+    vega: Optional[float] = None
+    is_snapshot: bool = False
+    session_open: float = 0.0
+
+    @property
+    def trade_ts(self) -> datetime:
+        return datetime.fromtimestamp(self.ltt_ms / 1000, self.ts.tzinfo) if self.ltt_ms else self.ts
+
+    def is_fresh(self, now: datetime, max_age: float) -> bool:
+        return not self.is_snapshot and 0 <= (now - self.ts).total_seconds() <= max_age
+
+    @property
+    def mid(self) -> float:
+        if self.bid > 0 and self.ask > 0:
+            return (self.bid + self.ask) / 2.0
+        return self.ltp
+
+    @property
+    def micro_price(self) -> float:
+        """Volume-weighted L1 micro-price (Stoikov/DeepLOB zero-lag fair price)."""
+        if self.bid > 0 and self.ask > 0 and self.bid_depth and self.ask_depth:
+            bq = self.bid_depth[0].qty
+            aq = self.ask_depth[0].qty
+            tot = bq + aq
+            if tot > 0:
+                return (self.bid * aq + self.ask * bq) / float(tot)
+        return self.mid
+
+    @property
+    def micro_skew(self) -> float:
+        """Normalized micro-price skew in [-0.5, +0.5]; positive = immediate upward queue pressure."""
+        sp = self.abs_spread
+        if sp <= 0 or sp == float("inf"):
+            return 0.0
+        return max(-0.5, min(0.5, (self.micro_price - self.mid) / sp))
+
+    @property
+    def abs_spread(self) -> float:
+        if 0 < self.bid <= self.ask:
+            return self.ask - self.bid
+        return float("inf")
+
+    @property
+    def rel_spread(self) -> float:
+        m = self.mid
+        if m <= 0 or self.bid <= 0 or self.ask <= 0:
+            return float("inf")
+        return self.abs_spread / m
+
+    @property
+    def top5_ask_qty(self) -> int:
+        return sum(lvl.qty for lvl in self.ask_depth[:5])
+
+    @property
+    def top5_bid_qty(self) -> int:
+        return sum(lvl.qty for lvl in self.bid_depth[:5])
+
+    @property
+    def top3_ask_qty(self) -> int:
+        return sum(lvl.qty for lvl in self.ask_depth[:3])
+
+    @property
+    def top3_bid_qty(self) -> int:
+        return sum(lvl.qty for lvl in self.bid_depth[:3])
+
+
+@dataclass(frozen=True)
+class Bar:
+    instrument_key: str
+    timeframe_min: int
+    ts: datetime
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+    oi: float = 0.0
+
+    @property
+    def bar_range(self) -> float:
+        return max(0.0, self.high - self.low)
+
+    @property
+    def body_ratio(self) -> float:
+        r = self.bar_range
+        return abs(self.close - self.open) / r if r > 0 else 0.0
+
+    @property
+    def close_location(self) -> float:
+        r = self.bar_range
+        if r <= 0:
+            return 1.0
+        return max(0.0, min(1.0, (self.close - self.low) / r))
+
+
+@dataclass(frozen=True)
+class Contract:
+    symbol: str
+    exchange: str
+    instrument_key: str
+    trading_symbol: str
+    side: Side
+    strike: float
+    expiry: date
+    lot_size: int
+    tick_size: float
+    freeze_qty: int = 0
+
+
+@dataclass(frozen=True)
+class Signal:
+    signal_id: str
+    lane: Lane
+    profile_key: str
+    symbol: str
+    side: Side
+    bar_ts: datetime
+    underlying_price: float
+    atr_value: float
+    setup_reason: str
+    contract: Contract
+    signal_ask: float
+    delta_used: float
+    opt_risk_pts: float
+    underlying_sl: float
+    shadow_tags: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DecisionEvent:
+    ts: datetime
+    lane: Lane
+    symbol: str
+    bar_ts: datetime
+    status: DecisionStatus
+    reason_code: str
+    detail: str = ""
+    signal_id: Optional[str] = None
+    shadow_tags: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RiskVerdict:
+    approved: bool
+    lots: int
+    reason_code: str
+    est_risk_rs: float = 0.0
+    est_charges_rs: float = 0.0
+
+
+@dataclass
+class Order:
+    order_id: str
+    client_tag: str
+    lane: Lane
+    symbol: str
+    contract: Contract
+    order_side: OrderSide
+    lots: int
+    limit_price: float
+    state: OrderState = OrderState.NEW
+    created_ts: Optional[datetime] = None
+    filled_ts: Optional[datetime] = None
+    filled_lots: int = 0
+    avg_fill_price: float = 0.0
+    charges_inr: float = 0.0
+
+
+@dataclass(frozen=True)
+class FillEvent:
+    order_id: str
+    client_tag: str
+    lane: Lane
+    symbol: str
+    contract: Contract
+    order_side: OrderSide
+    filled_lots: int
+    fill_price: float
+    charges_inr: float
+    fill_ts: datetime
+    is_exit: bool = False
+    exit_reason: str = ""
+
+
+@dataclass
+class Position:
+    trade_id: str
+    lane: Lane
+    profile_key: str
+    symbol: str
+    contract: Contract
+    lots: int
+    entry_ts: datetime
+    entry_fill: float
+    initial_opt_sl: float
+    current_opt_sl: float
+    opt_risk_pts: float
+    underlying_entry: float
+    underlying_sl: float
+    underlying_sl_active: bool = True
+    state: PositionState = PositionState.OPEN_ACTIVE
+    peak_bid: float = 0.0
+    last_live_bid: Optional[float] = None
+    exit_stage: str = "OPEN_RISK"
+    active_rung: int = 0
+    bars_held: int = 0
+    bars_since_peak: int = 0
+    mfe_r: float = 0.0
+    mae_r: float = 0.0
+    sl_breach_ticks: int = 0
+    u_sl_breach_ticks: int = 0
+    entry_charges_inr: float = 0.0
+    entry_iv: Optional[float] = None
+    setup_reason: str = ""
+    shadow_tags: Tuple[str, ...] = ()
+    tick_trail: List[Tuple[str, float, float]] = field(default_factory=list)
+    pending_exit_reason: str = ""
+    tick_trail_complete: bool = True
+
+    @property
+    def tick_size(self) -> float:
+        return self.contract.tick_size
+
+    @property
+    def total_units(self) -> int:
+        return self.lots * self.contract.lot_size
+
+    @property
+    def position_1r_inr(self) -> float:
+        return self.opt_risk_pts * self.total_units
+
+
+@dataclass(frozen=True)
+class ClosedTrade:
+    trade_id: str
+    lane: Lane
+    profile_key: str
+    symbol: str
+    contract_key: str
+    trading_symbol: str
+    side: Side
+    lot_size: int
+    lots: int
+    entry_ts: datetime
+    exit_ts: datetime
+    entry_fill: float
+    exit_fill: float
+    initial_opt_risk_pts: float
+    exit_reason: str
+    gross_pnl_inr: float
+    charges_inr: float
+    net_pnl_inr: float
+    net_r: float
+    mfe_r: float
+    mae_r: float
+    bars_held: int
+    active_rung_reached: int
+    exit_stage: str = "OPEN_RISK"
+    setup_reason: str = ""
+    shadow_tags: Tuple[str, ...] = ()
+    tick_trail: Tuple[Tuple[str, float, float], ...] = ()
+    tick_size: Optional[float] = None

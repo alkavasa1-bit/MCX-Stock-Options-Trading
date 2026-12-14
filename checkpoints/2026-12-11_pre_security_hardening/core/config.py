@@ -1,0 +1,236 @@
+"""Dynamic SSOT Config Loader & Startup Validator for MCX & NSE Stock Options Desk (v4.0).
+
+All editable trading parameters live strictly in root `trading_params.py`.
+This module dynamically exposes every constant from `trading_params.py` via `__getattr__`
+so adding or changing any parameter is always a 1-file edit with zero duplicate re-exports.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import importlib
+import os
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+import trading_params as tp
+
+PKG_DIR = Path(__file__).resolve().parent.parent
+_DEFAULT_CORE_DIR = (
+    PKG_DIR.parent
+    if (PKG_DIR.parent / "Core Files").is_dir()
+    else Path.home() / "Desktop" / "Intraday Automated Trading"
+)
+TITANIUM_CORE_DIR = Path(os.getenv("TITANIUM_CORE_DIR", str(_DEFAULT_CORE_DIR)))
+ROOT_DIR = TITANIUM_CORE_DIR
+def _resolve_env_file() -> Path:
+    explicit = os.getenv("TITANIUM_ENV_FILE", "").strip()
+    if explicit:
+        return Path(explicit)
+    for cand in (
+        PKG_DIR / ".env",
+        TITANIUM_CORE_DIR / "Core Files" / ".env",
+        TITANIUM_CORE_DIR / ".env",
+    ):
+        if cand.is_file():
+            return cand
+    return TITANIUM_CORE_DIR / "Core Files" / ".env"
+
+
+ENV_FILE_PATH = _resolve_env_file()
+CACHE_DIR = PKG_DIR / "cache"
+REPORTS_DIR = PKG_DIR / "reports"
+CHECKPOINTS_DIR = PKG_DIR / "checkpoints"
+LOCK_FILE = Path(os.getenv("TITANIUM_LOCK_FILE", str(PKG_DIR / ".daemon.lock")))
+
+
+@dataclass(frozen=True)
+class AssetProfile:
+    lane: str
+    exchange: str                                          # "MCX_FO" or "NSE_FO"
+    entry_start_hhmm: int
+    entry_end_hhmm: int
+    eod_flatten_hhmm_summer: int
+    eod_flatten_hhmm_winter: int
+    min_dte_trading_days: int
+    signal_timeframe_min: int                              # 5 or 15
+    setup_mode: str                                        # "PDHL" | "PDHL_15M" | "DONCHIAN_5M"
+    ema_fast: int
+    ema_slow: int
+    adx_min: float
+    adx_lunch_min: float
+    breakout_lookback: int
+    require_daily_trend: bool
+    require_nifty_15m_ema: bool
+    require_opt_vwap_confirm: bool
+    min_opt_vol_ratio: float
+    max_trades_per_symbol_day: int
+    min_body_ratio: float
+    min_vol_ratio: float
+    max_break_ext_atr: float
+    max_vwap_ext_atr: float
+    min_premium: float
+    max_rel_spread: float
+    max_abs_spread: float
+    min_depth_lots_mult: int
+    min_day_vol_lots: int
+    delta_bounds: Tuple[float, float]
+    sl_atr_mult: float
+    max_opt_risk_pct: float
+    opt_stop_confirm_ticks: int
+    entry_slip_ticks: int
+    exit_slip_ticks: int
+    rung1_arm_r: float
+    rung1_floor_r: float
+    rung2_arm_r: float
+    rung2_floor_r: float
+    rung3_target_r: float
+    stagnation_tighten_bars: int
+    paper_only: bool
+    stall_max_bars: int
+    stall_min_mfe_r: float
+    capital_rs: float
+    min_trade_risk_rs: float
+    max_trade_risk_rs: float
+    max_daily_loss_rs: float
+    max_lots_cap: int
+    max_concurrent: int
+    max_daily_trades: int
+    consec_loss_limit: int
+    consec_loss_cooldown_min: int
+    post_loss_cooldown_bars: int
+    post_win_cooldown_bars: int
+    day_lock_start_rs: float = 6_000.0
+    day_lock_keep_pct: float = 0.65
+    daily_profit_halt_rs: float = 15_000.0
+    use_unified_exit: bool = True
+    unified_stage1_trigger_r: float = 0.65
+    unified_stage1_cap_inr_per_lot: float = 1_500.0
+    unified_stage2_start_r: float = 0.95
+    unified_stage2_cap_inr_per_lot: float = 2_500.0
+    unified_trail_base_keep: float = 0.42
+    unified_trail_slope: float = 0.12
+    unified_trail_max_keep: float = 0.82
+    unified_hard_target_r: float = 0.0
+    unified_hard_target_cap_inr_per_lot: float = 0.0
+    unified_hard_target_min_r: float = 1.50
+    dead_trade_max_bars: int = 4
+    min_opt_risk_pct: float = 0.08
+
+
+def _build_profiles(params_mod: Any = tp) -> Dict[str, AssetProfile]:
+    return {name: AssetProfile(**vals) for name, vals in params_mod.PROFILE_CONFIGS.items()}
+
+
+PROFILES: Dict[str, AssetProfile] = _build_profiles(tp)
+_RAW_MODE = os.getenv("EXPANSION_EXECUTION_MODE", "PAPER").strip().upper()
+EXECUTION_MODE = "PAPER" if tp.PAPER_ONLY_LOCK else _RAW_MODE
+
+
+def __getattr__(name: str) -> Any:
+    """Dynamically expose every uppercase parameter from trading_params.py (zero double-wiring)."""
+    if hasattr(tp, name):
+        return getattr(tp, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def reload_params() -> None:
+    """Reload trading_params.py and rebuild PROFILES / EXECUTION_MODE."""
+    global PROFILES, EXECUTION_MODE
+    importlib.reload(tp)
+    PROFILES = _build_profiles(tp)
+    raw_mode = os.getenv("EXPANSION_EXECUTION_MODE", "PAPER").strip().upper()
+    EXECUTION_MODE = "PAPER" if tp.PAPER_ONLY_LOCK else raw_mode
+
+
+def filter_action(name: str, profile_key: str = "") -> str:
+    """Resolve effective filter action ('LIVE' | 'SHADOW' | 'OFF') with per-profile override support."""
+    pkey = str(profile_key or "").upper()
+    if pkey:
+        override = tp.FILTER_ACTION_BY_PROFILE.get(pkey, {}).get(name)
+        if override is not None:
+            return str(override).upper()
+    return str(tp.FILTER_ACTION.get(name, "OFF")).upper()
+
+
+class ConfigValidationError(ValueError):
+    """Raised when any configuration parameter violates safety or monotonicity invariants."""
+
+
+def validate_config(
+    profiles: Optional[Dict[str, AssetProfile]] = None,
+    execution_mode: Optional[str] = None,
+    dashboard_port: Optional[int] = None,
+    shadow_variants: Optional[Dict[str, Dict[str, object]]] = None,
+    check_env_exists: bool = False,
+    params_mod: Any = None,
+) -> None:
+    """Fail-fast startup and workbench validation for all configuration invariants."""
+    pm = tp if params_mod is None else params_mod
+    mode = ("PAPER" if pm.PAPER_ONLY_LOCK else _RAW_MODE) if execution_mode is None else execution_mode
+    port = pm.DASHBOARD_PORT if dashboard_port is None else dashboard_port
+    profs = (_build_profiles(pm) if params_mod is not None else PROFILES) if profiles is None else profiles
+    variants = pm.SHADOW_VARIANTS if shadow_variants is None else shadow_variants
+
+    if mode not in ("PAPER", "LIVE"):
+        raise ConfigValidationError(f"Invalid EXECUTION_MODE: {mode}")
+    if port == 8500 or not (8501 <= port <= 8999):
+        raise ConfigValidationError(f"DASHBOARD_PORT must be 8501..8999 (never 8500), got {port}")
+    if len(variants) == 0 or len(variants) > 8:
+        raise ConfigValidationError(f"Shadow variants must be 1..8, got {len(variants)}")
+    if "V0_BASELINE" not in variants:
+        raise ConfigValidationError("SHADOW_VARIANTS must include V0_BASELINE")
+    if check_env_exists and not ENV_FILE_PATH.is_file():
+        raise ConfigValidationError(f"Read-only .env file missing: {ENV_FILE_PATH}")
+
+    for fname, act in pm.FILTER_ACTION.items():
+        if str(act).upper() not in ("LIVE", "SHADOW", "OFF"):
+            raise ConfigValidationError(f"Invalid FILTER_ACTION[{fname}]={act}")
+    for pkey, overrides in pm.FILTER_ACTION_BY_PROFILE.items():
+        for fname, act in overrides.items():
+            if str(act).upper() not in ("LIVE", "SHADOW", "OFF"):
+                raise ConfigValidationError(f"Invalid FILTER_ACTION_BY_PROFILE[{pkey}][{fname}]={act}")
+    if pm.OPT_STOP_DEEP_BREACH_R < 0.0:
+        raise ConfigValidationError(f"Invalid OPT_STOP_DEEP_BREACH_R={pm.OPT_STOP_DEEP_BREACH_R}")
+    if pm.PROFIT_LOCK_CONFIRM_TICKS < 1:
+        raise ConfigValidationError(f"Invalid PROFIT_LOCK_CONFIRM_TICKS={pm.PROFIT_LOCK_CONFIRM_TICKS}")
+    if pm.ACCOUNT_CAPITAL_RS <= 0.0 or pm.ACCOUNT_MAX_DAILY_LOSS_RS <= 0.0:
+        raise ConfigValidationError("Account capital and daily loss limit must be > 0")
+    for sym, pts in pm.SYMBOL_HARD_TARGET_PTS.items():
+        if float(pts) <= 0.0:
+            raise ConfigValidationError(f"Invalid SYMBOL_HARD_TARGET_PTS[{sym}]={pts}")
+
+    for name, p in profs.items():
+        if p.exchange not in ("MCX_FO", "NSE_FO"):
+            raise ConfigValidationError(f"{name}: invalid exchange {p.exchange}")
+        if p.entry_start_hhmm >= p.entry_end_hhmm:
+            raise ConfigValidationError(f"{name}: entry_start must be < entry_end")
+        if p.signal_timeframe_min not in (5, 15):
+            raise ConfigValidationError(f"{name}: signal_timeframe_min must be 5 or 15")
+        if p.setup_mode not in ("PDHL", "PDHL_15M", "DONCHIAN_5M"):
+            raise ConfigValidationError(f"{name}: invalid setup_mode {p.setup_mode}")
+        if p.ema_fast >= p.ema_slow:
+            raise ConfigValidationError(f"{name}: ema_fast must be < ema_slow")
+        if not (0.0 < p.min_trade_risk_rs < p.max_trade_risk_rs <= p.max_daily_loss_rs):
+            raise ConfigValidationError(f"{name}: invalid min/max/daily risk bounds")
+        if not (0.0 < p.rung1_floor_r < p.rung1_arm_r < p.rung2_arm_r < p.rung3_target_r):
+            raise ConfigValidationError(f"{name}: invalid 3-rung ordering")
+        if not (p.rung1_floor_r < p.rung2_floor_r < p.rung2_arm_r):
+            raise ConfigValidationError(f"{name}: invalid rung floor ordering")
+        if not (0.0 < p.unified_stage1_trigger_r < p.unified_stage2_start_r):
+            raise ConfigValidationError(f"{name}: invalid unified stage trigger ordering")
+        if not (0.0 < p.unified_trail_base_keep <= p.unified_trail_max_keep < 1.0):
+            raise ConfigValidationError(f"{name}: invalid unified trail keep bounds")
+        if p.unified_hard_target_r < 0.0 or (p.unified_hard_target_r > 0.0 and p.unified_hard_target_r <= p.unified_stage2_start_r):
+            raise ConfigValidationError(f"{name}: unified_hard_target_r must be 0 or > unified_stage2_start_r")
+        if p.unified_hard_target_cap_inr_per_lot < 0.0 or p.unified_hard_target_min_r < 0.0:
+            raise ConfigValidationError(f"{name}: invalid unified hard target cap/min_r")
+        if p.day_lock_start_rs < 0.0 or not (0.0 <= p.day_lock_keep_pct < 1.0):
+            raise ConfigValidationError(f"{name}: invalid day lock parameters")
+        if p.stagnation_tighten_bars < 0 or p.stagnation_tighten_bars > 10:
+            raise ConfigValidationError(f"{name}: stagnation_tighten_bars must be 0..10")
+        if p.max_trades_per_symbol_day < 1 or p.max_lots_cap < 1:
+            raise ConfigValidationError(f"{name}: max_trades_per_symbol_day and max_lots_cap must be >= 1")
+        if not (0.0 < p.min_opt_risk_pct < p.max_opt_risk_pct <= 1.0):
+            raise ConfigValidationError(f"{name}: invalid min/max opt_risk_pct ({p.min_opt_risk_pct}, {p.max_opt_risk_pct})")
+        if not (0.0 < p.delta_bounds[0] < p.delta_bounds[1] <= 1.0):
+            raise ConfigValidationError(f"{name}: invalid delta_bounds {p.delta_bounds}")

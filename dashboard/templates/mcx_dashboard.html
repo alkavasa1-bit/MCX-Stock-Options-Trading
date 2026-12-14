@@ -1,0 +1,1056 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="mcx-csrf-token" content="{{ csrf_token }}" />
+  <meta name="mcx-boot-ts" content="{{ boot_ts }}" />
+  <title>MCX &amp; NSE Options — Paper Desk</title>
+  <link rel="stylesheet" href="/static/mcx_dashboard.css?v={{ boot_ts }}" />
+</head>
+<body>
+  <!-- Persistent Top Command Bar (Zero Sidebar, Zero Charts, Zero Bars, Zero Emojis) -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <span class="brand-dot" id="brandDot"></span>
+        <span class="brand-title">Options Paper Desk</span>
+        <span class="pill pill-blue" id="versionBadge">v4.0</span>
+        <span class="pill pill-muted" id="sessionPhasePill">Standby</span>
+      </div>
+
+      <div class="ticker-strip" id="tickerStrip">
+        <div class="ticker-item"><span class="t-lbl">CRUDE</span><span class="t-val">—</span></div>
+        <div class="ticker-item"><span class="t-lbl">NATGAS</span><span class="t-val">—</span></div>
+        <div class="ticker-item"><span class="t-lbl">NIFTY</span><span class="t-val">—</span></div>
+      </div>
+
+      <div class="topbar-right">
+        <button class="cmd-trigger" id="btnCmdPalette" title="Quick jump, filter presets, or search trades (Cmd+K)">
+          <span class="cmd-trigger-text">Quick Command…</span>
+          <kbd class="kbd">⌘K</kbd>
+        </button>
+        <div class="status-pills">
+          <span class="pill pill-muted" id="lossCapPill" title="Daily Account Loss Cap Usage">Loss Cap: ₹0 / ₹9,000</span>
+          <span class="pill pill-muted" id="feedPill">Feed: Standby</span>
+          <span class="pill pill-red hidden" id="feedHealthAlertPill" style="cursor:pointer" title="Click to inspect System Health &amp; Daemon Logs"></span>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn btn-ghost" id="btnRestart" title="Restart background daemon cleanly">Restart</button>
+          <button class="btn btn-danger-subtle" id="btnFlattenAll" title="Paper-close all open positions">Flatten All</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 6 Crisp Zero-Overlap Tabs -->
+    <nav class="tabbar" role="tablist">
+      <div class="tabbar-inner">
+        <button class="tab-btn active" data-tab="live" role="tab">Live Desk <span class="tab-badge hidden" id="badgeLive">0</span></button>
+        <button class="tab-btn" data-tab="trades" role="tab">Trades</button>
+        <button class="tab-btn" data-tab="analytics" role="tab">Analytics</button>
+        <button class="tab-btn" data-tab="shadow" role="tab">Shadow Lab <span class="tab-badge hidden" id="badgeShadow">0</span></button>
+        <button class="tab-btn" data-tab="actions" role="tab">Action Plan <span class="tab-badge tab-badge-alert hidden" id="badgeActions">0</span></button>
+        <button class="tab-btn" data-tab="settings" role="tab">Settings &amp; Logs</button>
+        <div class="tabbar-spacer"></div>
+        <button type="button" class="qb-tab-btn" id="btnOpenQuantBrief" title="Open Nightly Quant Brief (Shortcut: B)">
+          <span class="qb-tab-dot hidden" id="qbTabDot"></span>
+          <span>Quant Brief</span>
+        </button>
+        <span class="clock-label" id="clockText">--:--:-- IST</span>
+      </div>
+    </nav>
+  </header>
+
+  <div class="banner-warn hidden" id="codeChangedBanner">
+    <span>Changes detected on disk (<strong id="changedFilesText"></strong>). Restart the daemon to load the latest parameters.</span>
+    <button class="btn btn-amber" id="btnBannerRestart">Restart Now</button>
+  </div>
+
+  <div class="filter-alert-bar hidden" id="filterAlertBanner" role="button" tabindex="0" title="Click to jump directly to this filter card">
+    <span class="filter-alert-dot" id="filterAlertDot"></span>
+    <span class="filter-alert-pill" id="filterAlertPill">FILTER</span>
+    <span class="filter-alert-text" id="filterAlertText"></span>
+    <span class="filter-alert-cta" id="filterAlertCta">Jump to Card &rarr;</span>
+  </div>
+
+  <div class="quant-brief-bar hidden" id="quantBriefBanner" role="button" tabindex="0" title="Click to read the nightly Quant Brief">
+    <span class="quant-brief-dot"></span>
+    <span class="quant-brief-pill" id="quantBriefPill">QUANT BRIEF</span>
+    <span class="quant-brief-text" id="quantBriefBannerText"></span>
+    <span class="quant-brief-cta">Read Brief &rarr;</span>
+    <button type="button" class="quant-brief-close" id="btnQuantBriefBannerClose" aria-label="Dismiss Quant Brief" title="Dismiss until next brief">&times;</button>
+  </div>
+
+  <main class="container">
+    <!-- =================================================================== -->
+    <!-- TAB 1: LIVE DESK                                                    -->
+    <!-- =================================================================== -->
+    <section class="tab-panel active" id="tab-live">
+      <!-- Spatial Glass & Split-Card Portfolio Hero (2026) -->
+      <div class="spatial-hero-split">
+        <!-- Left Zone: Frosted, Ambient-Lit Primary Equity Card -->
+        <div class="card hero-glass-primary" id="kpiTodayCard">
+          <div class="hero-glass-top">
+            <div class="kpi-label">Portfolio Equity</div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="pill pill-amber hidden" id="heroGivebackPill"></span>
+            </div>
+          </div>
+          <div class="hero-equity-row">
+            <div>
+              <div class="hero-equity-val" id="kpiCapital">₹1,50,000</div>
+              <div class="kpi-sub" id="kpiCapitalSub">Start today: ₹1,50,000</div>
+            </div>
+            <div class="hero-pnl-block">
+              <div class="kpi-label">Today's Net P&amp;L</div>
+              <div class="hero-pnl-val" id="kpiTodayPnl">₹0</div>
+            </div>
+          </div>
+          <div class="hero-metrics-strip">
+            <div class="hero-strip-item">
+              <span>Session Record</span>
+              <strong id="kpiTodaySub">0 closed · 0W / 0L · 0.0% win</strong>
+            </div>
+            <div class="hero-strip-item">
+              <span>Intraday Max DD</span>
+              <strong id="kpiTodayDd">₹0</strong>
+            </div>
+            <div class="hero-strip-item">
+              <span>Monthly Start</span>
+              <strong id="kpiMonthStart">₹1,50,000</strong>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Zone: High-Contrast Tactile Numeric & Risk Control Rail -->
+        <div class="hero-control-rail">
+          <div class="rail-tile">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+              <div class="kpi-label">Margin Deployed</div>
+              <span class="pill pill-amber hidden" id="marginTightPill"></span>
+            </div>
+            <div class="rail-val" id="kpiMargin">₹0</div>
+            <div class="rail-sub" id="kpiMarginSub">Free: ₹1,50,000 · Peak: 0.0%</div>
+          </div>
+          <div class="rail-tile rail-tile-active">
+            <div class="kpi-label">Active Positions</div>
+            <div class="rail-val-row">
+              <span class="rail-pnl-big muted" id="kpiOpenPnl">₹0</span>
+              <span class="rail-count-pill" id="kpiOpenCount">0 Open</span>
+            </div>
+            <div class="rail-sub" id="kpiOpenSub">Shadow: 0</div>
+          </div>
+          <div class="rail-tile">
+            <div class="kpi-label">Daily Loss Buffer</div>
+            <div class="rail-val pos" id="kpiLossBuf">₹9,000</div>
+            <div class="rail-sub" id="kpiLossBufSub">0% of ₹9,000 cap used</div>
+          </div>
+          <div class="rail-tile">
+            <div class="kpi-label">Session Pool Split</div>
+            <div class="rail-val" id="kpiPoolSplit">—</div>
+            <div class="rail-sub" id="kpiPoolSplitSub">Crude · NatGas · NSE</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 3 Symmetrical Lane Control Cards -->
+      <div class="lane-grid-3" id="laneCardsGrid"></div>
+
+      <!-- Open Paper Positions (Full Telemetry) -->
+      <div class="card section-card">
+        <div class="card-head">
+          <div>
+            <h2>Open Paper Positions</h2>
+            <p class="card-desc">Live bid, active stop floor, peak MFE / adverse MAE, 1R risk, bars held, and next profit-lock milestone.</p>
+          </div>
+          <span class="pill pill-muted" id="openPosBadge">0 open</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Contract</th>
+                <th>Lane</th>
+                <th>Setup</th>
+                <th class="num">Entry</th>
+                <th class="num">Live Bid</th>
+                <th class="num">Stop Floor</th>
+                <th class="num">Peak / Low</th>
+                <th class="num">1R Risk</th>
+                <th class="num">Bars</th>
+                <th class="num">Unrealized</th>
+                <th>Stage &amp; Next Target</th>
+                <th class="num">Action</th>
+              </tr>
+            </thead>
+            <tbody id="openPosBody">
+              <tr><td colspan="12" class="empty-cell">No open positions right now.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Today's Trades (1 Consolidated Row Per Trade — Entry to Exit, Gross/Fees/Net, Net R, Peak/Low, Giveback, Capture & Exit) -->
+      <div class="card section-card">
+        <div class="card-head">
+          <div>
+            <h2>Today's Trades</h2>
+            <p class="card-desc">Entry-to-exit fills, Gross/Fees/Net P&amp;L, Net R, Peak/Low (R &amp; ₹), Giveback (R &amp; ₹), Capture %, and exit reason. Click any row for full breakdown.</p>
+          </div>
+          <div class="filter-actions">
+            <div class="seg-group" id="orderLaneFilter">
+              <button class="seg-btn active" data-olane="ALL">All Lanes</button>
+              <button class="seg-btn" data-olane="MCX_CRUDE">Crude</button>
+              <button class="seg-btn" data-olane="MCX_NATGAS">NatGas</button>
+              <button class="seg-btn" data-olane="NSE_STOCKS">NSE</button>
+            </div>
+            <div class="seg-group" id="orderTapeFilter">
+              <button class="seg-btn active" data-ofilt="ALL">All</button>
+              <button class="seg-btn" data-ofilt="WINS">Winners</button>
+              <button class="seg-btn" data-ofilt="LOSSES">Losers</button>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="btnRefreshOrders">Refresh</button>
+          </div>
+        </div>
+        <div class="table-wrap scroll-y">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Time (In → Out)</th>
+                <th>Contract</th>
+                <th class="num">Lots</th>
+                <th class="num">Entry → Exit</th>
+                <th class="num">Gross</th>
+                <th class="num">Fees</th>
+                <th class="num">Net P&amp;L</th>
+                <th class="num">Net R</th>
+                <th class="num">Peak / Low</th>
+                <th class="num">Giveback</th>
+                <th class="num">Capture</th>
+                <th>Exit / Status</th>
+              </tr>
+            </thead>
+            <tbody id="ordersBody">
+              <tr><td colspan="12" class="empty-cell">No trades logged today.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Market Radar (Full Microstructure Telemetry with Layman Tooltips) -->
+      <div class="card section-card">
+        <div class="card-head">
+          <div>
+            <h2>Market Radar</h2>
+            <p class="card-desc">Hover any column header for a plain-English explanation. Symbols outside their active market window dim automatically. Click any row to view its trades.</p>
+          </div>
+          <span class="pill pill-muted" id="radarCountPill">15 symbols</span>
+        </div>
+        <div class="table-wrap scroll-y radar-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Symbol</th>
+                <th>Lane</th>
+                <th class="num">Price</th>
+                <th class="num">Chg %</th>
+                <th><span class="th-tip" tabindex="0">EMA<span class="th-tip-box"><strong>Trend Direction</strong>Short-term price direction. Bullish means price is trending up; Bearish means trending down.</span></span></th>
+                <th><span class="th-tip" tabindex="0">VWAP<span class="th-tip-box"><strong>Fair Average Price</strong>Today's volume-weighted average price. Above = buyers in control; Below = sellers in control.</span></span></th>
+                <th class="num"><span class="th-tip th-tip-right" tabindex="0">OFI Z<span class="th-tip-box"><strong>Live Buying vs. Selling Push</strong>Measures real-time order-book pressure. Above +1.5 = strong buyer push; below -1.5 = strong seller push.</span></span></th>
+                <th class="num"><span class="th-tip th-tip-right" tabindex="0">ER<span class="th-tip-box"><strong>Move Cleanliness (0 to 1)</strong>Shows if price is moving smoothly or chopping sideways. Above 0.28 = clean trend; near 0 = noisy chop.</span></span></th>
+                <th class="num"><span class="th-tip th-tip-right" tabindex="0">RS %<span class="th-tip-box"><strong>Strength vs. Nifty 50</strong>How much stronger (+) or weaker (-) a stock is compared to Nifty today. Positive = market leader.</span></span></th>
+                <th class="num"><span class="th-tip th-tip-right" tabindex="0">ADX<span class="th-tip-box"><strong>Trend Strength</strong>How strong the current move is (not direction). Below 15 = flat; above 20 = strong move; above 38 = stretched.</span></span></th>
+                <th class="num"><span class="th-tip th-tip-right" tabindex="0">ATR<span class="th-tip-box"><strong>5-Min Price Swing</strong>Average price movement per 5-minute candle in rupees. Higher = faster moving instrument.</span></span></th>
+                <th><span class="th-tip th-tip-right" tabindex="0">Status<span class="th-tip-box"><strong>Entry Readiness</strong>Whether the symbol is lined up for an entry, waiting on a filter, or outside its trading window.</span></span></th>
+              </tr>
+            </thead>
+            <tbody id="radarBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 2: TRADES (MODERN COMMAND FILTER BAR, EQUITY & FORENSICS)       -->
+    <!-- =================================================================== -->
+    <section class="tab-panel" id="tab-trades">
+      <!-- Zero-Friction Linear/Stripe Command Filter Bar -->
+      <div class="card cmd-filter-shell">
+        <div class="cmd-filter-row">
+          <!-- Instant Time Range Presets -->
+          <div class="filter-cluster filter-cluster-left">
+            <span class="cluster-lbl">Period</span>
+            <div class="seg-group" id="tradeRangePills">
+              <button class="seg-btn active" data-range="ALL">All</button>
+              <button class="seg-btn" data-range="TODAY">Today</button>
+              <button class="seg-btn" data-range="7D">7D</button>
+              <button class="seg-btn" data-range="30D">30D</button>
+              <button class="seg-btn" data-range="CUSTOM">Custom</button>
+            </div>
+          </div>
+
+          <!-- Instant Winners, Targets & R-Milestones -->
+          <div class="filter-cluster">
+            <span class="cluster-lbl">Outcomes &amp; R</span>
+            <div class="chip-row" id="tradeQuickViews">
+              <button class="chip-btn" data-qview="WIN" title="Net P&amp;L &gt; ₹0">Winners</button>
+              <button class="chip-btn" data-qview="LOSS" title="Net P&amp;L &le; ₹0">Losers</button>
+              <button class="chip-btn" data-qview="TARGET" title="Closed at hard profit target (EXIT_PROFIT_TARGET)">Target Hit</button>
+              <button class="chip-btn" data-qview="NET_1R" title="Closed Net R &ge; +1.0R">1R+ Net</button>
+              <button class="chip-btn" data-qview="NET_2R" title="Closed Net R &ge; +2.0R">2R+ Net</button>
+              <button class="chip-btn" data-qview="MFE_1R" title="Reached Peak MFE &ge; +1.0R intraday">MFE 1R+</button>
+            </div>
+          </div>
+
+          <div class="cmd-filter-right">
+            <a class="btn btn-ghost btn-sm" id="btnExportCsv" href="/api/trades.csv" target="_blank">Export CSV</a>
+          </div>
+        </div>
+
+        <!-- Optional Custom Date Popover Row (Hidden unless Custom is clicked) -->
+        <div class="custom-date-drawer hidden" id="customDateDrawer">
+          <span class="cluster-lbl">Custom Range</span>
+          <input type="date" id="fltFrom" class="input input-sm" aria-label="From date" />
+          <span class="muted">to</span>
+          <input type="date" id="fltTo" class="input input-sm" aria-label="To date" />
+          <button class="btn btn-ghost btn-sm" id="btnCloseCustomDate">Done</button>
+        </div>
+
+        <!-- Row 2: Faceted Lane Pills + Mutually Exclusive Stop & Giveback Diagnostics -->
+        <div class="cmd-filter-row cmd-filter-row-sub">
+          <div class="filter-cluster filter-cluster-left">
+            <span class="cluster-lbl">Lane</span>
+            <div class="seg-group" id="tradeLanePills">
+              <button class="seg-btn active" data-lane="ALL">All</button>
+              <button class="seg-btn" data-lane="MCX_CRUDE">Crude</button>
+              <button class="seg-btn" data-lane="MCX_NATGAS">NatGas</button>
+              <button class="seg-btn" data-lane="NSE_STOCKS">NSE</button>
+            </div>
+          </div>
+          <div class="filter-cluster">
+            <span class="cluster-lbl">Stops &amp; Giveback</span>
+            <div class="chip-row" id="tradeDiagnosticViews">
+              <button class="chip-btn" data-qview="OPT_SL" title="Hard option-premium stop hit (EXIT_OPT_SL)">Option SL</button>
+              <button class="chip-btn" data-qview="UND_SL" title="Underlying ATR chart invalidation stop hit (EXIT_UNDERLYING_SL)">Underlying SL</button>
+              <button class="chip-btn" data-qview="TIME_DEAD" title="Cut by Stall Time or Dead Trade exit before hitting SL">Time / Dead</button>
+              <button class="chip-btn" data-qview="GIVEBACK_05" title="Peak MFE &ge; +0.5R and gave back &ge; 0.5R from peak">Giveback &ge;0.5R</button>
+              <button class="chip-btn" data-qview="GREEN_TO_RED" title="Reached &ge; +0.5R profit intraday then closed flat or red">Green &rarr; Red</button>
+              <button class="chip-btn" data-qview="GREEN_SHIELD" title="Exited on Stage 1 Green Shield (breakeven lock)">Green Shield</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Active Filter Chips + Live Match Count (Appears when any filter is active) -->
+        <div class="active-chips-bar hidden" id="activeFilterBar">
+          <div class="active-chips-list" id="activeFilterChips"></div>
+          <div class="active-chips-right">
+            <span class="muted" id="filterMatchSummary"></span>
+            <button class="btn btn-ghost btn-sm" id="btnResetJournal">Clear All</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4-Card Numeric Accounting Strip -->
+      <div class="kpi-grid-4" id="journalSummaryGrid"></div>
+
+      <!-- Period Ledger (Daily / Weekly / Monthly) -->
+      <div class="card section-card">
+        <div class="card-head">
+          <div>
+            <h2>Period Ledger</h2>
+            <p class="card-desc">Switch Daily / Weekly / Monthly or step with arrows to focus the 15 instrument cards and closed trades on any period.</p>
+          </div>
+          <div class="filter-actions">
+            <div class="seg-group" id="ledgerGranularityTabs">
+              <button class="seg-btn active" data-gran="DAILY">Daily</button>
+              <button class="seg-btn" data-gran="WEEKLY">Weekly</button>
+              <button class="seg-btn" data-gran="MONTHLY">Monthly</button>
+            </div>
+            <div class="ledger-nav" id="ledgerPeriodNav">
+              <button type="button" class="ledger-nav-btn" id="btnLedgerPrev" title="Older period">◀</button>
+              <select class="ledger-select" id="ledgerPeriodSelect" aria-label="Select period">
+                <option value="">All Sessions</option>
+              </select>
+              <button type="button" class="ledger-nav-btn" id="btnLedgerNext" title="Newer period">▶</button>
+            </div>
+            <span class="pill pill-muted" id="sessionDaysPill">0 sessions</span>
+          </div>
+        </div>
+        <div class="table-wrap scroll-y-sm">
+          <table class="data-table">
+            <thead id="sessionEquityHead">
+              <tr>
+                <th>Date</th>
+                <th class="num">Trades</th>
+                <th class="num">W / L</th>
+                <th class="num">Win %</th>
+                <th class="num">Exp R</th>
+                <th class="num">PF</th>
+                <th class="num">Gross P&amp;L</th>
+                <th class="num">Charges</th>
+                <th class="num">Fee Drag</th>
+                <th class="num">Net P&amp;L</th>
+                <th class="num">Running Net</th>
+                <th class="num">Drawdown</th>
+              </tr>
+            </thead>
+            <tbody id="sessionEquityBody">
+              <tr><td colspan="12" class="empty-cell">No closed sessions match these filters.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 12 Individual Instrument Performance Cards -->
+      <div class="card section-card" id="instrumentCardsSection">
+        <div class="card-head">
+          <div>
+            <h2>Instrument Performance (15 Instruments)</h2>
+            <p class="card-desc">MCX Crude Oil, NatGas Mini, and all 13 NSE Stock Options — Net P&amp;L (₹), Win/Loss &amp; Win Ratio, and Peak Giveback (₹) updated live for your active selection. Click a card to filter trades.</p>
+          </div>
+          <span class="pill pill-muted" id="instrumentCardsPill">15 instruments</span>
+        </div>
+        <div class="instrument-grid-12" id="instrumentCardsGrid"></div>
+      </div>
+
+      <!-- Closed Trades Ledger (Sortable Columns + Slide-Over Forensics Drawer) -->
+      <div class="card section-card">
+        <div class="card-head">
+          <div>
+            <h2>Closed Trades</h2>
+            <p class="card-desc">Click any column header to sort. Click any row to open full fee breakdown and paired exit replay.</p>
+          </div>
+          <span class="pill pill-muted" id="journalCountPill">0 trades</span>
+        </div>
+        <div class="table-wrap scroll-y-lg">
+          <table class="data-table" id="tradesTable">
+            <thead>
+              <tr>
+                <th class="sortable" data-sort="exit_ts">Exit Time</th>
+                <th>Contract</th>
+                <th>Lane</th>
+                <th>Setup</th>
+                <th>Exit Reason</th>
+                <th class="num">Entry &rarr; Exit</th>
+                <th class="num sortable" data-sort="charges_inr">Fees</th>
+                <th class="num sortable" data-sort="net_pnl_inr">Net P&amp;L</th>
+                <th class="num sortable" data-sort="net_r">Net R</th>
+                <th class="num sortable" data-sort="mfe_r">Peak / Low</th>
+                <th class="num sortable" data-sort="giveback_inr">Giveback</th>
+                <th class="num sortable" data-sort="capture_pct">Capture</th>
+              </tr>
+            </thead>
+            <tbody id="journalBody">
+              <tr><td colspan="12" class="empty-cell">No closed trades match these filters.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 3: ANALYTICS (LIVE READINESS & BREAKDOWNS)                      -->
+    <!-- =================================================================== -->
+    <section class="tab-panel" id="tab-analytics">
+      <div class="card section-card shadow-guide-card">
+        <button type="button" class="shadow-guide-toggle" id="gonogoToggle" aria-expanded="false">
+          <span class="shadow-guide-toggle-title">Live-Readiness Checklist (Go / No-Go) — Min 50 trades per lane</span>
+          <span class="shadow-guide-chevron" id="gonogoChevron">▾</span>
+        </button>
+        <div class="shadow-guide-body hidden" id="gonogoBodyWrap">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 12px">
+            <p class="card-desc" style="margin:0">Every lane is graded against 5 promotion gates once it reaches 50 trades: 50+ trades, Profit Factor &ge; 1.35, Win% &ge; 42%, Expectancy &ge; +0.15R, Fee Drag &le; 15%. Verdicts appear only after 50 trades. Click any lane row to filter Edge Explorer below.</p>
+            <div class="seg-group" id="gonogoVersionFilter">
+              <button class="seg-btn active" data-gver="CURRENT">v4.0 Only</button>
+              <button class="seg-btn" data-gver="ALL">All Versions</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Lane</th>
+                  <th>Verdict</th>
+                  <th class="num">Trades</th>
+                  <th class="num">Win %</th>
+                  <th class="num">Profit Factor</th>
+                  <th class="num">Expectancy R</th>
+                  <th class="num">Fee Drag</th>
+                  <th class="num">Max DD</th>
+                  <th class="num">Net P&amp;L</th>
+                  <th>What's Missing</th>
+                </tr>
+              </thead>
+              <tbody id="gonogoBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card section-card">
+        <div class="card-head">
+          <div>
+            <h2>Edge Explorer</h2>
+            <p class="card-desc">Slice performance by lane, timeframe, and dimension. Click any row to inspect the exact trades behind it.</p>
+          </div>
+          <span class="pill pill-muted" id="edgeExplorerCountPill">0 trades</span>
+        </div>
+
+        <div class="edge-controls-bar">
+          <div class="edge-controls-left">
+            <div class="filter-cluster">
+              <span class="cluster-lbl">Lane</span>
+              <div class="seg-group" id="edgeLaneFilter">
+                <button class="seg-btn active" data-elane="ALL">All</button>
+                <button class="seg-btn" data-elane="MCX_CRUDE">Crude</button>
+                <button class="seg-btn" data-elane="MCX_NATGAS">NatGas</button>
+                <button class="seg-btn" data-elane="NSE_STOCKS">NSE</button>
+              </div>
+            </div>
+            <div class="filter-cluster">
+              <span class="cluster-lbl">Scope</span>
+              <div class="seg-group" id="edgeScopeFilter">
+                <button class="seg-btn active" data-escope="ALL">All</button>
+                <button class="seg-btn" data-escope="7D">7D</button>
+                <button class="seg-btn" data-escope="30D">30D</button>
+                <button class="seg-btn" data-escope="V4">v4.0</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="seg-group" id="breakdownTabs">
+            <button class="seg-btn active" data-dim="by_setup">By Setup</button>
+            <button class="seg-btn" data-dim="by_exit">By Exit</button>
+            <button class="seg-btn" data-dim="by_stage">By Exit Stage</button>
+            <button class="seg-btn" data-dim="by_outcome">By Outcome</button>
+            <button class="seg-btn" data-dim="by_hour">By Entry Hour</button>
+            <button class="seg-btn" data-dim="by_session">By Session</button>
+          </div>
+        </div>
+
+        <div class="table-wrap scroll-y-lg">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Group</th>
+                <th class="num">Trades</th>
+                <th class="num">Share</th>
+                <th class="num">Win %</th>
+                <th class="num">PF</th>
+                <th class="num">Avg Peak R</th>
+                <th class="num">Exp R</th>
+                <th class="num">Capture %</th>
+                <th class="num">Giveback</th>
+                <th class="num">Net P&amp;L</th>
+              </tr>
+            </thead>
+            <tbody id="breakdownBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 4: SHADOW LAB (PAIRED EXIT REPLAY, FILTER AUDIT, PARALLEL LAB)  -->
+    <!-- =================================================================== -->
+    <section class="tab-panel" id="tab-shadow">
+      <!-- Shadow Control Strip -->
+      <div class="card cmd-filter-shell">
+        <div class="cmd-filter-row">
+          <div class="filter-cluster">
+            <span class="cluster-lbl">Shadow Scope</span>
+            <div class="seg-group" id="shadowLaneFilter">
+              <button class="seg-btn active" data-lane="">All Lanes</button>
+              <button class="seg-btn" data-lane="MCX_CRUDE">MCX Crude</button>
+              <button class="seg-btn" data-lane="MCX_NATGAS">MCX NatGas</button>
+              <button class="seg-btn" data-lane="NSE_STOCKS">NSE Stocks</button>
+            </div>
+          </div>
+          <div class="filter-cluster">
+            <span class="cluster-lbl">Filter Mode</span>
+            <div class="seg-group" id="shadowFilterModePills">
+              <button class="seg-btn active" data-fmode="ALL">All</button>
+              <button class="seg-btn" data-fmode="LIVE">Live</button>
+              <button class="seg-btn" data-fmode="SHADOW">Shadow</button>
+              <button class="seg-btn" data-fmode="RISK">Risk</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Collapsible Mode Guide & How-To Reference (Collapsed by Default) -->
+      <div class="card section-card shadow-guide-card">
+        <button type="button" class="shadow-guide-toggle" id="shadowGuideToggle" aria-expanded="false">
+          <span class="shadow-guide-toggle-title">Reading Guide — LIVE · SHADOW · RISK &amp; Paired Replay</span>
+          <span class="shadow-guide-chevron" id="shadowGuideChevron">▾</span>
+        </button>
+        <div class="shadow-guide-body hidden" id="shadowGuideBody">
+          <div class="shadow-guide-grid">
+            <div class="mode-def-card">
+              <div class="mode-def-head"><span class="pill pill-blue">LIVE</span><strong>Actively Blocking Entries</strong></div>
+              <p>Prevents weak setups from entering your paper desk. Every blocked setup is still tracked in the background so you can verify whether it saved money or blocked a winner.</p>
+            </div>
+            <div class="mode-def-card">
+              <div class="mode-def-head"><span class="pill pill-amber">SHADOW</span><strong>Observing Only (Not Blocking)</strong></div>
+              <p>Lets trades enter normally while tagging them for measurement. Use this to collect evidence on a new rule before turning it LIVE.</p>
+            </div>
+            <div class="mode-def-card">
+              <div class="mode-def-head"><span class="pill pill-red">RISK</span><strong>Hard Safety Guardrail</strong></div>
+              <p>Account and lane risk caps (daily loss cap, max concurrent positions, cooldowns, spread limits). Always enforced to protect capital and never downgraded to shadow.</p>
+            </div>
+          </div>
+          <div class="shadow-guide-foot">
+            <span><strong>Paired Exit Replay:</strong> Compares exit rules on the exact same completed trades (zero sample bias).</span>
+            <span><strong>Blocked P&amp;L &lt; 0:</strong> Filter saved capital (keep LIVE).</span>
+            <span><strong>Blocked P&amp;L &gt; 0:</strong> Filter blocked winners (consider switching to SHADOW).</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4-KPI Shadow Verdict Strip -->
+      <div class="kpi-grid-4" id="shadowKpiGrid"></div>
+
+      <!-- Pillar 1: Alternative Exit Rules (True Paired Comparison) -->
+      <div class="card section-card">
+        <div class="card-head">
+          <div>
+            <h2>1. Alternative Exit Rules (Paired Replay)</h2>
+            <p class="card-desc">Every exit rule is compared strictly against your active exit on the exact same uncensored trades. Click any editable rule to open its parameters in Settings.</p>
+          </div>
+          <span class="pill pill-muted" id="pillarCCountPill">6 rules</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Exit Rule</th>
+                <th>What This Rule Does</th>
+                <th class="num">Paired Trades</th>
+                <th class="num">Win %</th>
+                <th class="num">Variant P&amp;L</th>
+                <th class="num">Paired vs. Active</th>
+              </tr>
+            </thead>
+            <tbody id="pillarCBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Pillar 2: Filter Impact Audit -->
+      <div class="card section-card">
+        <div class="card-head">
+          <div>
+            <h2>2. Filter Impact Audit (Blocked Entries)</h2>
+            <p class="card-desc">Shows what happened after a filter or risk rule blocked an entry. Negative Blocked P&amp;L = saved capital; positive = missed winners. Click any filter or configurable guardrail to open it in Settings.</p>
+          </div>
+          <span class="pill pill-muted" id="pillarBCountPill">0 filters</span>
+        </div>
+        <div class="table-wrap scroll-y">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Filter</th>
+                <th>Mode</th>
+                <th class="num">Blocked</th>
+                <th class="num">Win %</th>
+                <th class="num">Avg R</th>
+                <th class="num">Blocked P&amp;L</th>
+                <th>Verdict</th>
+              </tr>
+            </thead>
+            <tbody id="pillarBBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Pillar 3: Parallel Test Strategies & Active Test Positions (Full-Width Stacked) -->
+      <div class="card section-card">
+        <div class="card-head">
+          <div>
+            <h2>3. Parallel Test Strategies</h2>
+            <p class="card-desc">Alternative entry setups running in the background on live ticks without risking paper capital. Click any row to open its lab toggle in Settings.</p>
+          </div>
+        </div>
+        <div class="table-wrap scroll-y-sm">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Test Strategy</th>
+                <th>Lane</th>
+                <th class="num">Trades</th>
+                <th class="num">Win %</th>
+                <th class="num">PF</th>
+                <th class="num">Avg R</th>
+                <th class="num">Net P&amp;L</th>
+              </tr>
+            </thead>
+            <tbody id="pillarABody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card section-card">
+        <div class="card-head">
+          <div>
+            <h2>Active Test Positions</h2>
+            <p class="card-desc">Background parallel strategies and blocked-filter trackers currently open.</p>
+          </div>
+          <span class="pill pill-muted" id="openShadowsPill">0 open</span>
+        </div>
+        <div class="table-wrap scroll-y">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Test / Filter</th>
+                <th>Contract</th>
+                <th class="num">Entry</th>
+                <th class="num">Live Bid</th>
+                <th class="num">Floor</th>
+                <th class="num">Live P&amp;L</th>
+                <th class="num">Peak / Low</th>
+                <th>Stage</th>
+              </tr>
+            </thead>
+            <tbody id="openShadowsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 5: ACTION PLAN (FOCUSED LINEAR/RAMP DECISION WORK QUEUE)        -->
+    <!-- =================================================================== -->
+    <section class="tab-panel" id="tab-actions">
+      <!-- Action Plan Filter Bar -->
+      <div class="card cmd-filter-shell">
+        <div class="cmd-filter-row">
+          <div class="filter-cluster">
+            <span class="cluster-lbl">Priority</span>
+            <div class="seg-group" id="actionUrgencyPills">
+              <button class="seg-btn active" data-urg="ALL">All</button>
+              <button class="seg-btn" data-urg="URGENT">Action Needed</button>
+              <button class="seg-btn" data-urg="WAIT">Collecting</button>
+              <button class="seg-btn" data-urg="KEEP">Keep / Ready</button>
+            </div>
+          </div>
+          <div class="filter-cluster">
+            <span class="cluster-lbl">Lane</span>
+            <div class="seg-group" id="actionLaneFilter">
+              <button class="seg-btn active" data-lane="">All Lanes</button>
+              <button class="seg-btn" data-lane="MCX_CRUDE">Crude</button>
+              <button class="seg-btn" data-lane="MCX_NATGAS">NatGas</button>
+              <button class="seg-btn" data-lane="NSE_STOCKS">NSE</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Priority Decision Cards -->
+      <div class="card section-card">
+        <div class="card-head">
+          <div>
+            <h2>Action Plan — What to Change, Keep, or Watch</h2>
+            <p class="card-desc">Sorted by urgency. Auto-updates after every closed trade or anomaly with exact Current &rarr; Update To values.</p>
+          </div>
+          <span class="pill pill-muted" id="advisorCountPill">0 items</span>
+        </div>
+        <div class="advisor-grid" id="advisorCardsGrid"></div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 6: SETTINGS & LOGS (PARAMETERS, SKIPPED SETUPS, HEALTH)         -->
+    <!-- =================================================================== -->
+    <section class="tab-panel" id="tab-settings">
+      <div class="settings-bar">
+        <div class="seg-group" id="settingsSubTabs">
+          <button class="seg-btn active" data-sub="params">Parameters (trading_params.py)</button>
+          <button class="seg-btn" data-sub="skipped">Skipped Setups Log</button>
+          <button class="seg-btn" data-sub="ops">Checkpoints &amp; System Logs</button>
+        </div>
+      </div>
+
+      <!-- Sub-panel 6A: Parameters -->
+      <div class="settings-subpanel active" id="sub-params">
+        <div class="card section-card">
+          <div class="card-head">
+            <div>
+              <h2>Single-File Parameter Editor (trading_params.py)</h2>
+              <p class="card-desc">Edit capital, lane limits, exit thresholds, filter modes, or stock targets in one place. Every save validates rules, creates a backup, and logs a rollback checkpoint.</p>
+            </div>
+            <div class="filter-actions">
+              <button class="btn btn-ghost" id="btnPreviewDiff">Preview Diff</button>
+              <button class="btn btn-primary" id="btnSaveParams">Save &amp; Apply</button>
+              <button class="btn btn-amber" id="btnSaveRestart">Save &amp; Restart</button>
+            </div>
+          </div>
+
+          <!-- Observation Freeze Banner (Shown when CODE_FREEZE_UNTIL is active) -->
+          <div class="wb-freeze-banner hidden" id="wbFreezeBanner"></div>
+
+          <!-- Guided Focus Banner (Shown when jumping from an Action Plan card) -->
+          <div class="wb-focus-banner hidden" id="wbFocusBanner"></div>
+
+          <div class="workbench-sections" id="wbSections">
+            <div class="wb-block" id="wb-global">
+              <button type="button" class="wb-acc-toggle" data-wb-acc="wb-global" aria-expanded="true">
+                <span class="wb-acc-title">Capital &amp; Global Guardrails <span class="pill pill-muted" id="wbGlobalCount"></span></span>
+                <span class="wb-acc-chevron">▴</span>
+              </button>
+              <div class="wb-acc-body">
+                <div class="form-grid-3" id="wbScalarsGrid"></div>
+              </div>
+            </div>
+
+            <div class="wb-block wb-collapsed" id="wb-filters">
+              <button type="button" class="wb-acc-toggle" data-wb-acc="wb-filters" aria-expanded="false">
+                <span class="wb-acc-title">Filter Modes (LIVE blocks · SHADOW logs only · OFF disables) <span class="pill pill-muted" id="wbFiltersCount"></span></span>
+                <span class="wb-acc-chevron">▾</span>
+              </button>
+              <div class="wb-acc-body">
+                <div class="form-grid-3" id="wbFiltersGrid"></div>
+              </div>
+            </div>
+
+            <div class="wb-block wb-collapsed" id="wb-profiles">
+              <button type="button" class="wb-acc-toggle" data-wb-acc="wb-profiles" aria-expanded="false">
+                <span class="wb-acc-title">Lane Risk &amp; Exit Settings <span class="pill pill-muted" id="wbProfilesCount"></span></span>
+                <span class="wb-acc-chevron">▾</span>
+              </button>
+              <div class="wb-acc-body">
+                <div class="lane-grid-3" id="wbProfilesGrid"></div>
+              </div>
+            </div>
+
+            <div class="wb-block wb-collapsed" id="wb-targets">
+              <button type="button" class="wb-acc-toggle" data-wb-acc="wb-targets" aria-expanded="false">
+                <span class="wb-acc-title">NSE Per-Stock Hard Profit Targets (Option Points) <span class="pill pill-muted" id="wbTargetsCount"></span></span>
+                <span class="wb-acc-chevron">▾</span>
+              </button>
+              <div class="wb-acc-body">
+                <div class="form-grid-5" id="wbTargetsGrid"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="diff-panel hidden" id="diffPanel">
+            <div class="diff-head">
+              <span>Proposed Changes to trading_params.py</span>
+              <input type="text" id="wbCheckpointNote" class="input" placeholder="Short note (e.g. Applied Tight 2-Stage Trail)" />
+            </div>
+            <pre class="diff-pre" id="diffPre"></pre>
+          </div>
+        </div>
+      </div>
+
+      <!-- Sub-panel 6B: Skipped Setups Log (Upgraded with Instant Presets) -->
+      <div class="settings-subpanel" id="sub-skipped">
+        <div class="card cmd-filter-shell">
+          <div class="cmd-filter-row">
+            <div class="filter-cluster">
+              <span class="cluster-lbl">Session</span>
+              <div class="seg-group" id="gateDatePills">
+                <button class="seg-btn active" data-gdate="">Latest</button>
+              </div>
+            </div>
+            <div class="filter-cluster">
+              <span class="cluster-lbl">Outcome</span>
+              <div class="seg-group" id="gateStatusPills">
+                <button class="seg-btn active" data-gstatus="ALL">All</button>
+                <button class="seg-btn" data-gstatus="BLOCKED">Blocked Only</button>
+                <button class="seg-btn" data-gstatus="REJECTED_RISK">Risk Blocked</button>
+                <button class="seg-btn" data-gstatus="REJECTED_ELIGIBILITY">Filter Skipped</button>
+                <button class="seg-btn" data-gstatus="NO_SIGNAL">No Signal</button>
+                <button class="seg-btn" data-gstatus="SIGNAL_QUEUED">Queued</button>
+              </div>
+            </div>
+            <div class="search-box-wrap">
+              <input type="text" id="gateSearch" class="input input-search" placeholder="Search symbol or rule…" />
+            </div>
+          </div>
+        </div>
+
+        <div class="split-grid-2">
+          <div class="card section-card">
+            <div class="card-head">
+              <div>
+                <h2>Top Skip &amp; Block Reasons</h2>
+                <p class="card-desc">Ranked count and share of rules blocking setups (excludes passed signals).</p>
+              </div>
+              <div class="filter-actions">
+                <div class="seg-group" id="gateFunnelScope">
+                  <button class="seg-btn active" data-fscope="BLOCKED">Blocked Only</button>
+                  <button class="seg-btn" data-fscope="ALL">All Skips</button>
+                </div>
+                <span class="pill pill-muted" id="gateTotalPill">0 events</span>
+              </div>
+            </div>
+            <div class="table-wrap scroll-y">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Rank</th>
+                    <th>Rule / Reason</th>
+                    <th class="num">Count</th>
+                    <th class="num">Share</th>
+                  </tr>
+                </thead>
+                <tbody id="gateFunnelBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card section-card">
+            <div class="card-head">
+              <div>
+                <h2>Most Blocked Symbols</h2>
+                <p class="card-desc">Instruments hitting blocks most often and their top blocking rule. Click any row to filter the audit trail below.</p>
+              </div>
+            </div>
+            <div class="table-wrap scroll-y">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Symbol</th>
+                    <th class="num">Blocks</th>
+                    <th>Top Rule</th>
+                    <th class="num">Count</th>
+                  </tr>
+                </thead>
+                <tbody id="symbolBlockBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="card section-card">
+          <div class="card-head">
+            <div>
+              <h2>Decision Audit Trail</h2>
+              <p class="card-desc">Chronological log of evaluated 5m bars and why setups were queued or skipped. Click any rule or symbol above to filter.</p>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="pill pill-blue hidden" id="gateReasonFilterPill" style="cursor:pointer" title="Click to clear rule filter"></span>
+              <span class="pill pill-blue hidden" id="gateSymbolFilterPill" style="cursor:pointer" title="Click to clear symbol filter"></span>
+            </div>
+          </div>
+          <div class="table-wrap scroll-y-lg">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Lane</th>
+                  <th>Symbol</th>
+                  <th>Outcome</th>
+                  <th>Rule / Reason</th>
+                  <th>Detail</th>
+                </tr>
+              </thead>
+              <tbody id="gateLogBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Sub-panel 6C: Checkpoints & System Health -->
+      <div class="settings-subpanel" id="sub-ops">
+        <div class="split-grid-2">
+          <div class="card section-card">
+            <div class="card-head">
+              <div>
+                <h2>Parameter Checkpoints &amp; Rollback</h2>
+                <p class="card-desc">Automatic snapshots of trading_params.py before every edit. Restore any prior version in one click.</p>
+              </div>
+            </div>
+            <div class="table-wrap scroll-y">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Version</th>
+                    <th>Note</th>
+                    <th class="num">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="checkpointsBody">
+                  <tr><td colspan="4" class="empty-cell">No parameter checkpoints saved yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card section-card">
+            <div class="card-head">
+              <div>
+                <h2>System Health &amp; Daemon Logs</h2>
+                <p class="card-desc">Upstox V3 WebSocket state, tick queue depth, contract cache, and recent log tail.</p>
+              </div>
+              <button class="btn btn-ghost btn-sm" id="btnRefreshOps">Refresh</button>
+            </div>
+            <div class="telemetry-grid" id="telemetryGrid"></div>
+            <div class="ops-alerts-box hidden" id="opsAlertsBox"></div>
+            <div class="log-box" id="opsLogBox">Loading daemon log tail...</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Global Command Palette (Cmd+K / Ctrl+K — Linear / Raycast Standard) -->
+  <div class="cmd-backdrop hidden" id="cmdBackdrop">
+    <div class="cmd-modal" role="dialog" aria-modal="true" aria-label="Quick Command Palette">
+      <div class="cmd-input-row">
+        <input type="text" id="cmdInput" class="cmd-input" placeholder="Type a view, tab, action, or symbol…" autocomplete="off" />
+        <kbd class="kbd">ESC</kbd>
+      </div>
+      <div class="cmd-results" id="cmdResults"></div>
+      <div class="cmd-footer">
+        <span><kbd class="kbd">↑</kbd> <kbd class="kbd">↓</kbd> Navigate</span>
+        <span><kbd class="kbd">↵</kbd> Select</span>
+        <span><kbd class="kbd">1</kbd>–<kbd class="kbd">6</kbd> Tabs</span>
+        <span><kbd class="kbd">/</kbd> Filter Trades</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Slide-Over Trade Breakdown Drawer -->
+  <div class="drawer-backdrop hidden" id="drawerBackdrop"></div>
+  <aside class="drawer hidden" id="tradeDrawer">
+    <div class="drawer-head">
+      <div>
+        <h3 id="drawerTitle">Trade Breakdown</h3>
+        <div class="drawer-sub" id="drawerSub">—</div>
+      </div>
+      <button class="btn btn-ghost btn-sm" id="btnCloseDrawer">Close</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <!-- Quant Brief Executive Reader Modal -->
+  <div class="qb-backdrop hidden" id="quantBriefBackdrop"></div>
+  <div class="qb-modal hidden" id="quantBriefModal" role="dialog" aria-modal="true" aria-labelledby="quantBriefModalTitle">
+    <div class="qb-head">
+      <div class="qb-head-left">
+        <div class="qb-head-title-row">
+          <span class="pill pill-blue">QUANT BRIEF</span>
+          <h3 id="quantBriefModalTitle">Nightly Quant Brief</h3>
+        </div>
+        <div class="qb-head-meta" id="quantBriefModalMeta">—</div>
+      </div>
+      <div class="qb-head-actions">
+        <select class="input input-sm hidden" id="quantBriefDateSelect" aria-label="Select Quant Brief date"></select>
+        <button type="button" class="btn btn-ghost btn-sm hidden" id="btnToggleQuantForensics" title="Expand or collapse Tier-3 forensics sections">Expand Forensics</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnCopyQuantBrief" title="Copy raw Markdown to clipboard">Copy MD</button>
+        <button type="button" class="btn btn-ghost btn-sm qb-close-btn" id="btnCloseQuantBrief" aria-label="Close and dismiss brief" title="Close (Esc)">&times;</button>
+      </div>
+    </div>
+    <nav class="qb-nav hidden" id="quantBriefNav" aria-label="Quant Brief sections"></nav>
+    <div class="qb-body" id="quantBriefBody"></div>
+  </div>
+
+  <!-- Subtle Toast Notification -->
+  <div class="toast hidden" id="toastBox"></div>
+
+  <script src="/static/mcx_dashboard.js?v={{ boot_ts }}"></script>
+</body>
+</html>

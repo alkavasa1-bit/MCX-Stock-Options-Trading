@@ -19,6 +19,45 @@ RF_ANNUAL = 0.07
 TRADING_DAYS_YEAR = 252.0
 
 
+def compute_fee_drag_pct(charges_inr: float, win_gross_pnl_inr: float) -> float:
+    """Canonical SSOT fee-drag formula: total charges as % of GROSS winning-trade PnL."""
+    if win_gross_pnl_inr <= 0.0:
+        return 0.0
+    return round((float(charges_inr) / float(win_gross_pnl_inr)) * 100.0, 2)
+
+
+def compute_trade_giveback(
+    mfe_r: float,
+    net_r: float,
+    net_pnl_inr: float,
+    one_r_inr: float,
+) -> Dict[str, float]:
+    """Canonical SSOT giveback on a consistent NET basis (no mixed NET-R / GROSS-INR drift)."""
+    if mfe_r <= 0.05:
+        return {"giveback_net_r": 0.0, "giveback_net_inr": 0.0}
+    gb_r = max(0.0, float(mfe_r) - float(net_r))
+    gb_inr = max(0.0, float(mfe_r) * float(one_r_inr) - float(net_pnl_inr)) if one_r_inr > 0.0 else 0.0
+    return {
+        "giveback_net_r": round(gb_r, 3),
+        "giveback_net_inr": round(gb_inr, 2),
+    }
+
+
+def compute_max_dd_pcts(
+    max_dd_inr: float,
+    daily_loss_cap_rs: Optional[float] = None,
+    equity_rs: Optional[float] = None,
+) -> Dict[str, float]:
+    """Splits drawdown percentages cleanly into daily-loss-cap vs account-equity denominators."""
+    cap = float(cfg.compute_account_max_daily_loss_rs()) if daily_loss_cap_rs is None else float(daily_loss_cap_rs)
+    eq = float(cfg.ACCOUNT_CAPITAL_RS) if equity_rs is None else float(equity_rs)
+    dd = max(0.0, float(max_dd_inr))
+    return {
+        "max_dd_pct_of_cap": round((dd / max(1.0, cap)) * 100.0, 2),
+        "max_dd_pct_of_equity": round((dd / max(1.0, eq)) * 100.0, 2),
+    }
+
+
 def load_closed_trades(reports_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
     rdir = reports_dir or cfg.REPORTS_DIR
     fp = rdir / "trades.jsonl"
@@ -55,6 +94,8 @@ def _compute_group_kpis(rows: List[Dict[str, Any]], capital_rs: Optional[float] 
             "avg_win_r": 0.0,
             "avg_loss_r": 0.0,
             "max_dd_inr": 0.0,
+            "max_dd_pct_of_cap": 0.0,
+            "max_dd_pct_of_equity": 0.0,
             "calmar": 0.0,
             "sharpe": 0.0,
             "sortino": 0.0,
@@ -109,9 +150,8 @@ def _compute_group_kpis(rows: List[Dict[str, Any]], capital_rs: Optional[float] 
         if mfe_r > 0.05:
             cap = max(0.0, min(100.0, (nr / mfe_r) * 100.0))
             capture_vals.append(cap)
-            if r_pts > 0 and units > 0:
-                peak_inr = mfe_r * r_pts * units
-                giveback_sum += max(0.0, peak_inr - gross)
+            one_r_inr = r_pts * units if (r_pts > 0 and units > 0) else 0.0
+            giveback_sum += compute_trade_giveback(mfe_r, nr, net, one_r_inr)["giveback_net_inr"]
 
         equity += net
         if equity > peak_eq:
@@ -124,7 +164,8 @@ def _compute_group_kpis(rows: List[Dict[str, Any]], capital_rs: Optional[float] 
         daily_pnl[day_key] += net
 
     pf = round(gross_win_inr / gross_loss_inr, 2) if gross_loss_inr > 0 else (99.0 if gross_win_inr > 0 else 0.0)
-    fee_drag = round((charges_sum / win_gross_pnl_inr) * 100.0, 2) if win_gross_pnl_inr > 0 else 0.0
+    fee_drag = compute_fee_drag_pct(charges_sum, win_gross_pnl_inr)
+    dd_pcts = compute_max_dd_pcts(max_dd, equity_rs=cap_rs)
     calmar = round(net_sum / max_dd, 2) if max_dd > 0 else (round(net_sum / max(1.0, cap_rs * 0.01), 2) if net_sum > 0 else 0.0)
 
     sharpe = 0.0
@@ -158,6 +199,8 @@ def _compute_group_kpis(rows: List[Dict[str, Any]], capital_rs: Optional[float] 
         "avg_win_r": round(win_r_sum / wins, 3) if wins > 0 else 0.0,
         "avg_loss_r": round(loss_r_sum / losses, 3) if losses > 0 else 0.0,
         "max_dd_inr": round(max_dd, 2),
+        "max_dd_pct_of_cap": dd_pcts["max_dd_pct_of_cap"],
+        "max_dd_pct_of_equity": dd_pcts["max_dd_pct_of_equity"],
         "calmar": calmar,
         "sharpe": sharpe,
         "sortino": sortino,

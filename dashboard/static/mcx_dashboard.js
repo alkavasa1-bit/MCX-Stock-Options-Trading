@@ -10,7 +10,6 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
-  const escHtml = esc;
 
   const fmtInr = (v, signed = false) => {
     const n = Number(v || 0);
@@ -133,7 +132,6 @@
 
   // Trades reactive in-memory filter state (0ms instant filtering)
   let allTradesCache = [];
-  let availableVersionsCache = [];
   let ledgerGranularity = "DAILY"; // DAILY | WEEKLY | MONTHLY
   const tradeFilters = {
     range: "ALL", // ALL | TODAY | YESTERDAY | THIS_WEEK | THIS_MONTH | 7D | 30D | CUSTOM
@@ -162,8 +160,10 @@
   let activeGateSymbol = "";
   let cachedGatePayload = null;
 
-  let cachedBreakdowns = null;
   let lastAdvisorSyncKey = null;
+  let lastTradesSyncKey = null;
+  let lastPreviewHash = "";
+  let lastPreviewPayloadKey = "";
 
   const parseBootTs = (v) => {
     const n = Number(v);
@@ -942,8 +942,13 @@
 
     document.querySelectorAll("[data-lane-toggle]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        if (btn.disabled) return;
         const lane = btn.dataset.laneToggle;
         const paused = btn.dataset.paused === "1";
+        if (!paused && state && !state.market_closed) {
+          if (!window.confirm(`Resume live entries for ${LANE_LABELS[lane] || lane}?`)) return;
+        }
+        btn.disabled = true;
         try {
           await apiJson("/api/lane/pause", {
             method: "POST",
@@ -954,6 +959,8 @@
           refreshOnce();
         } catch (err) {
           showToast(err.message);
+        } finally {
+          btn.disabled = false;
         }
       });
     });
@@ -1035,7 +1042,7 @@
         const aligned =
           (r.ema_bias === "BULL" && (vRaw === "ABOVE" || vRaw === "BULL")) ||
           (r.ema_bias === "BEAR" && (vRaw === "BELOW" || vRaw === "BEAR"));
-        const isArmed = rowInWindow && !isBlocked && !ready.startsWith("Ready") && aligned && Number(r.adx14 || 0) >= 18 && Number(r.er_13 || 0) >= 0.25;
+        const isArmed = Boolean(r.is_armed) && rowInWindow && !isBlocked && !ready.startsWith("Ready");
         let readyCls = "pill-muted";
         let readyTxt = ready;
         if (!rowInWindow) {
@@ -1181,9 +1188,8 @@
             let givebackCell = `<span class="muted">—</span>`;
             let captureCell = `<span class="muted">—</span>`;
             if (!isOpen && !isRejected && mfeR != null && mfeR > 0.05 && o.net_r != null) {
-              const gbR = Math.max(0, mfeR - Number(o.net_r));
-              const refPnl = grossVal != null ? grossVal : Number(o.net_pnl_inr || 0);
-              const gbInr = oneR > 0 ? Math.max(0, Math.round(mfeR * oneR - refPnl)) : null;
+              const gbR = o.giveback_net_r != null ? Number(o.giveback_net_r) : Math.max(0, mfeR - Number(o.net_r));
+              const gbInr = o.giveback_net_inr != null ? Math.round(Number(o.giveback_net_inr)) : (oneR > 0 ? Math.max(0, Math.round(mfeR * oneR - Number(o.net_pnl_inr || 0))) : null);
               if (gbR > 0.01) {
                 givebackCell = `<span class="warn">-${fmtNum(gbR, 2)}R</span>${gbInr != null ? `<div class="sub-cell muted">${fmtInr(gbInr)}</div>` : ""}`;
               } else {
@@ -1322,12 +1328,15 @@
   function calcGivebackInr(trades) {
     let gb = 0;
     for (const t of trades) {
-      const mfeR = Number(t.mfe_r || 0);
-      const riskPts = Number(t.initial_opt_risk_pts || 0);
-      const qty = Number(t.lots || 0) * Number(t.lot_size || 0);
-      if (mfeR > 0.05 && riskPts > 0 && qty > 0) {
-        const peakInr = mfeR * riskPts * qty;
-        gb += Math.max(0, peakInr - Number(t.gross_pnl_inr || 0));
+      if (t.giveback_net_inr != null) {
+        gb += Math.max(0, Number(t.giveback_net_inr || 0));
+      } else {
+        const mfeR = Number(t.mfe_r || 0);
+        const riskPts = Number(t.initial_opt_risk_pts || 0);
+        const qty = Number(t.lots || 0) * Number(t.lot_size || 0);
+        if (mfeR > 0.05 && riskPts > 0 && qty > 0) {
+          gb += Math.max(0, mfeR * riskPts * qty - Number(t.net_pnl_inr || 0));
+        }
       }
     }
     return gb;
@@ -1351,9 +1360,8 @@
     const netR = Number(t.net_r ?? 0);
     const oneR = Number(t.initial_opt_risk_pts || 0) * Number(t.lots || 0) * Number(t.lot_size || 0);
     if (!(mfeR > 0.05)) return { gbR: 0, gbInr: 0, capPct: null };
-    const gbR = Math.max(0, mfeR - netR);
-    const refPnl = t.gross_pnl_inr != null ? Number(t.gross_pnl_inr) : Number(t.net_pnl_inr || 0);
-    const gbInr = oneR > 0 ? Math.max(0, Math.round(mfeR * oneR - refPnl)) : 0;
+    const gbR = t.giveback_net_r != null ? Number(t.giveback_net_r) : Math.max(0, mfeR - netR);
+    const gbInr = t.giveback_net_inr != null ? Math.round(Number(t.giveback_net_inr)) : (oneR > 0 ? Math.max(0, Math.round(mfeR * oneR - Number(t.net_pnl_inr || 0))) : 0);
     const capPct = Math.round(Math.max(0, Math.min(100, (netR / mfeR) * 100)));
     return { gbR, gbInr, capPct };
   }
@@ -1438,9 +1446,6 @@
     });
     document.querySelectorAll("#tradeLanePills .seg-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.lane === tradeFilters.lane);
-    });
-    document.querySelectorAll("#tradeVersionPills .seg-btn").forEach((b) => {
-      b.classList.toggle("active", b.dataset.ver === tradeFilters.version);
     });
 
     document.querySelectorAll("#tradesTable th.sortable").forEach((th) => {
@@ -1864,9 +1869,8 @@
             let givebackCell = `<span class="muted">—</span>`;
             let captureCell = `<span class="muted">—</span>`;
             if (mfeR != null && mfeR > 0.05 && t.net_r != null) {
-              const gbR = Math.max(0, mfeR - Number(t.net_r));
-              const refPnl = t.gross_pnl_inr != null ? Number(t.gross_pnl_inr) : Number(t.net_pnl_inr || 0);
-              const gbInr = oneR > 0 ? Math.max(0, Math.round(mfeR * oneR - refPnl)) : null;
+              const gbR = t.giveback_net_r != null ? Number(t.giveback_net_r) : Math.max(0, mfeR - Number(t.net_r));
+              const gbInr = t.giveback_net_inr != null ? Math.round(Number(t.giveback_net_inr)) : (oneR > 0 ? Math.max(0, Math.round(mfeR * oneR - Number(t.net_pnl_inr || 0))) : null);
               if (gbR > 0.01) {
                 givebackCell = `<span class="warn">-${fmtNum(gbR, 2)}R</span>${gbInr != null ? `<div class="sub-cell muted">${fmtInr(gbInr)}</div>` : ""}`;
               } else {
@@ -1956,16 +1960,17 @@
   }
 
   async function loadJournal(force = false) {
-    if (!force && allTradesCache.length) {
+    const curSync = state ? state.advisor_sync_key : null;
+    if (!force && allTradesCache.length && (!curSync || lastTradesSyncKey === curSync)) {
       renderFacetCounts();
       syncTradeFilterUI();
       renderFilteredTrades();
       return;
     }
     try {
-      const [trades, port] = await Promise.all([apiJson("/api/trades?limit=0"), apiJson("/api/portfolio")]);
+      const trades = await apiJson("/api/trades?limit=0");
       allTradesCache = trades || [];
-      availableVersionsCache = port.available_versions || [];
+      lastTradesSyncKey = curSync;
       renderFacetCounts();
       syncTradeFilterUI();
       renderFilteredTrades();
@@ -2254,8 +2259,8 @@
         const mfeR = Number(t.mfe_r || 0);
         const maeR = Number(t.mae_r || 0);
         const netR = Number(t.net_r || 0);
-        const gbR = mfeR > 0.05 ? Math.max(0, mfeR - netR) : 0;
-        const gbInr = mfeR > 0.05 && oneR > 0 ? Math.max(0, Math.round(mfeR * oneR - Number(t.gross_pnl_inr || 0))) : 0;
+        const gbR = t.giveback_net_r != null ? Number(t.giveback_net_r) : (mfeR > 0.05 ? Math.max(0, mfeR - netR) : 0);
+        const gbInr = t.giveback_net_inr != null ? Math.round(Number(t.giveback_net_inr)) : (mfeR > 0.05 && oneR > 0 ? Math.max(0, Math.round(mfeR * oneR - Number(t.net_pnl_inr || 0))) : 0);
         const gbCell =
           mfeR > 0.05
             ? gbR > 0.01
@@ -3095,6 +3100,14 @@
         const card = renderedActionCards[Number(btn.dataset.cardIdx)];
         if (!card) return;
         if (card.can_graduate && card.experiment_id) {
+          if (isFreezeActive()) {
+            showToast(`Observation Freeze active until ${activeFreezeUntil} — experiment graduation is locked.`);
+            return;
+          }
+          const okGrad = window.confirm(
+            `Graduate experiment "${card.experiment_id}" (${card.sample_n || 0} samples)? This updates filter_experiments.json.`
+          );
+          if (!okGrad) return;
           btn.disabled = true;
           try {
             const res = await apiJson("/api/experiments/graduate", {
@@ -3173,7 +3186,7 @@
     document.querySelectorAll("#actionUrgencyPills .seg-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.urg === "ALL");
     });
-    document.querySelectorAll("#actionLanePills .seg-btn").forEach((b) => {
+    document.querySelectorAll("#actionLaneFilter .seg-btn").forEach((b) => {
       b.classList.toggle("active", (b.dataset.lane || "") === "");
     });
     await switchTab("actions", false);
@@ -3808,21 +3821,22 @@
 
   async function dismissQuantBrief(versionKey) {
     const vk = String(versionKey || (activeQuantBrief && activeQuantBrief.version_key) || openBriefVersionKey || "").trim();
-    if ($("quantBriefBanner")) $("quantBriefBanner").classList.add("hidden");
-    if ($("qbTabDot")) $("qbTabDot").classList.add("hidden");
-    if ($("btnOpenQuantBrief")) $("btnOpenQuantBrief").classList.remove("qb-tab-unread");
     if (!vk) return;
-    rememberDismissedBriefKey(vk);
-    if (activeQuantBrief && activeQuantBrief.version_key === vk) {
-      activeQuantBrief.unread = false;
-    }
     try {
       await apiJson("/api/quant-brief/dismiss", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Titanium-Action": "quant_brief" },
         body: JSON.stringify({ version_key: vk }),
       });
-    } catch (_) {}
+      if ($("quantBriefBanner")) $("quantBriefBanner").classList.add("hidden");
+      if ($("qbTabDot")) $("qbTabDot").classList.add("hidden");
+      if ($("btnOpenQuantBrief")) $("btnOpenQuantBrief").classList.remove("qb-tab-unread");
+      if (activeQuantBrief && activeQuantBrief.version_key === vk) {
+        activeQuantBrief.unread = false;
+      }
+    } catch (err) {
+      showToast(`Failed to dismiss Quant Brief: ${err.message || "server error"}`);
+    }
   }
 
   async function openQuantBriefModal(dateStr = "") {
@@ -4445,16 +4459,12 @@
       }
     });
 
-    // Auto-populate proposed values into matching underlying inputs
+    // Bind matching inputs read-only (U3: never silently auto-mutate live config inputs on navigation)
     const editableBindings = [];
     changes.forEach((ch, idx) => {
       if (!ch || !ch.field_key || ch.proposed_value === undefined || ch.proposed_value === null) return;
       const inputs = findFocusInputs(secId, card, ch.field_key);
       if (!inputs.length) return;
-      inputs.forEach((inp) => {
-        inp.value = String(ch.proposed_value);
-        inp.dispatchEvent(new Event("change"));
-      });
       editableBindings.push({ idx, ch, inputs });
     });
 
@@ -4849,11 +4859,14 @@
 
   $("btnPreviewDiff").addEventListener("click", async () => {
     try {
+      const payload = collectWorkbenchPayload();
       const res = await apiJson("/api/params/preview", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Titanium-Action": "params" },
-        body: JSON.stringify(collectWorkbenchPayload()),
+        body: JSON.stringify(payload),
       });
+      lastPreviewHash = String(res.preview_hash || "");
+      lastPreviewPayloadKey = JSON.stringify(payload);
       $("diffPanel").classList.remove("hidden");
       $("diffPre").textContent = res.has_changes ? res.diff : "No changes compared to current trading_params.py.";
     } catch (err) {
@@ -4866,9 +4879,36 @@
       showToast(`Observation Freeze active until ${activeFreezeUntil}. Dashboard saves are locked (manual edits to trading_params.py remain unaffected).`);
       return;
     }
+    const openCnt = state && Array.isArray(state.open_positions) ? state.open_positions.length : 0;
+    if (openCnt > 0) {
+      showToast(`Cannot apply parameter changes while ${openCnt} live position(s) are open. Flatten first.`);
+      return;
+    }
     try {
       const payload = collectWorkbenchPayload();
+      const payloadKey = JSON.stringify(payload);
+      if (!lastPreviewHash || lastPreviewPayloadKey !== payloadKey) {
+        const prev = await apiJson("/api/params/preview", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Titanium-Action": "params" },
+          body: payloadKey,
+        });
+        lastPreviewHash = String(prev.preview_hash || "");
+        lastPreviewPayloadKey = payloadKey;
+        $("diffPanel").classList.remove("hidden");
+        $("diffPre").textContent = prev.has_changes ? prev.diff : "No changes compared to current trading_params.py.";
+        if (!prev.has_changes) {
+          showToast("No parameter changes detected.");
+          return;
+        }
+        showToast("Review the exact diff above, then click Save again to confirm.");
+        return;
+      }
+      if (!window.confirm(restart ? "Apply verified diff to trading_params.py and restart daemon?" : "Apply verified diff to trading_params.py?")) {
+        return;
+      }
       payload.restart = restart;
+      payload.preview_hash = lastPreviewHash;
       const res = await apiJson("/api/params/apply", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Titanium-Action": "params" },
@@ -4878,14 +4918,20 @@
         showToast("No parameter changes detected.");
         return;
       }
-      showToast(restart ? "Saved checkpoint & restarting daemon..." : "Saved & reloaded trading_params.py");
+      lastPreviewHash = "";
+      lastPreviewPayloadKey = "";
       $("diffPanel").classList.add("hidden");
       clearWorkbenchFocus(false);
-      loadWorkbenchParams();
-      loadCheckpoints();
-      loadActionPlan(true);
-      loadShadowLab(true);
-      refreshOnce();
+      if (restart) {
+        showToast("Saved checkpoint — restarting daemon (awaiting new boot_ts)...");
+        return;
+      }
+      showToast("Saved & reloaded trading_params.py");
+      await loadWorkbenchParams();
+      await loadCheckpoints();
+      await loadActionPlan(true);
+      await loadShadowLab(true);
+      await refreshOnce();
     } catch (err) {
       showToast(`Save failed: ${err.message}`);
     }
@@ -5009,7 +5055,6 @@
 
   let inFlightState = false;
   let sseWatchdogTimer = null;
-  let transitionSyncTimer = null;
   let lastSseAt = 0;
 
   async function refreshOnce() {
@@ -5018,23 +5063,9 @@
     try {
       const st = await apiJson("/api/state");
       renderState(st);
-      ensureTransitionSync(st);
     } catch (_) {
     } finally {
       inFlightState = false;
-    }
-  }
-
-  function ensureTransitionSync(st) {
-    const transitioning =
-      st && !st.market_closed && (!st.ws_connected || st.feed_state === "CONNECTING" || st.feed_state === "RECONNECTING");
-    if (transitioning && !transitionSyncTimer) {
-      transitionSyncTimer = setInterval(() => {
-        if (!document.hidden) refreshOnce();
-      }, 2500);
-    } else if (!transitioning && transitionSyncTimer) {
-      clearInterval(transitionSyncTimer);
-      transitionSyncTimer = null;
     }
   }
 
@@ -5046,10 +5077,6 @@
     if (sseWatchdogTimer) {
       clearInterval(sseWatchdogTimer);
       sseWatchdogTimer = null;
-    }
-    if (transitionSyncTimer) {
-      clearInterval(transitionSyncTimer);
-      transitionSyncTimer = null;
     }
   }
 
@@ -5063,8 +5090,7 @@
       try {
         const st = JSON.parse(ev.data);
         renderState(st);
-        ensureTransitionSync(st);
-      } catch (_) {}
+        } catch (_) {}
     };
     es.onerror = () => {};
     sseWatchdogTimer = setInterval(() => {

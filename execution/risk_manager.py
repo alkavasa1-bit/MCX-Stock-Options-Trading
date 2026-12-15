@@ -25,6 +25,7 @@ class RiskManager:
         self._lane_wins: Dict[str, int] = {}
         self._lane_losses: Dict[str, int] = {}
         self._lane_win_inr: Dict[str, float] = {}
+        self._lane_win_gross_inr: Dict[str, float] = {}
         self._lane_loss_inr: Dict[str, float] = {}
         self._lane_max_dd_inr: Dict[str, float] = {}
         self._lane_charges_inr: Dict[str, float] = {}
@@ -68,6 +69,7 @@ class RiskManager:
         self._lane_wins.clear()
         self._lane_losses.clear()
         self._lane_win_inr.clear()
+        self._lane_win_gross_inr.clear()
         self._lane_loss_inr.clear()
         self._lane_max_dd_inr.clear()
         self._lane_charges_inr.clear()
@@ -91,6 +93,8 @@ class RiskManager:
         if trade.net_pnl_inr > 0:
             self._lane_wins[lane_key] = self._lane_wins.get(lane_key, 0) + 1
             self._lane_win_inr[lane_key] = round(self._lane_win_inr.get(lane_key, 0.0) + trade.net_pnl_inr, 2)
+            gross_win_val = float(trade.gross_pnl_inr) if float(trade.gross_pnl_inr or 0.0) > 0 else (float(trade.net_pnl_inr) + float(trade.charges_inr or 0.0))
+            self._lane_win_gross_inr[lane_key] = round(self._lane_win_gross_inr.get(lane_key, 0.0) + gross_win_val, 2)
         else:
             self._lane_losses[lane_key] = self._lane_losses.get(lane_key, 0) + 1
             self._lane_loss_inr[lane_key] = round(self._lane_loss_inr.get(lane_key, 0.0) + abs(trade.net_pnl_inr), 2)
@@ -143,12 +147,15 @@ class RiskManager:
         win_total_inr = round(self._lane_win_inr.get(lk, 0.0), 2)
         loss_total_inr = round(self._lane_loss_inr.get(lk, 0.0), 2)
         charges_today_inr = round(self._lane_charges_inr.get(lk, 0.0), 2)
-        fee_drag_pct = round((charges_today_inr / win_total_inr) * 100.0, 1) if win_total_inr > 0 else 0.0
+        win_gross_total_inr = round(self._lane_win_gross_inr.get(lk, 0.0), 2)
+        fee_drag_pct = round((charges_today_inr / win_gross_total_inr) * 100.0, 2) if win_gross_total_inr > 0 else 0.0
         avg_win_inr = round(win_total_inr / wins_today, 2) if wins_today > 0 else 0.0
         avg_loss_inr = round(loss_total_inr / losses_today, 2) if losses_today > 0 else 0.0
         payoff_ratio = round(avg_win_inr / avg_loss_inr, 2) if (avg_win_inr > 0 and avg_loss_inr > 0) else None
         giveback_inr = round(max(0.0, b_high - pnl), 2)
         max_dd_inr = round(self._lane_max_dd_inr.get(lk, 0.0), 2)
+        max_dd_pct_of_cap = round((max_dd_inr / max(1.0, float(profile.max_daily_loss_rs))) * 100.0, 2)
+        max_dd_pct_of_equity = round((max_dd_inr / max(1.0, float(profile.capital_rs))) * 100.0, 2)
         recovery_factor = round(pnl / max_dd_inr, 2) if max_dd_inr > 0 else None
         win_rate_pct = round((wins_today / closed_trades) * 100.0, 1) if closed_trades > 0 else 0.0
         total_trades = closed_trades + max(0, int(open_count))
@@ -213,6 +220,8 @@ class RiskManager:
             "charges_today_inr": charges_today_inr,
             "fee_drag_pct": fee_drag_pct,
             "max_dd_inr": max_dd_inr,
+            "max_dd_pct_of_cap": max_dd_pct_of_cap,
+            "max_dd_pct_of_equity": max_dd_pct_of_equity,
             "recovery_factor": recovery_factor,
             "win_rate_pct": win_rate_pct,
             "max_daily_trades": profile.max_daily_trades,

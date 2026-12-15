@@ -67,10 +67,10 @@
   </div>
 
   <div class="filter-alert-bar hidden" id="filterAlertBanner" role="button" tabindex="0" title="Click to jump directly to this filter card">
-    <span class="filter-alert-dot" id="filterAlertDot"></span>
+    <span class="filter-alert-dot"></span>
     <span class="filter-alert-pill" id="filterAlertPill">FILTER</span>
     <span class="filter-alert-text" id="filterAlertText"></span>
-    <span class="filter-alert-cta" id="filterAlertCta">Jump to Card &rarr;</span>
+    <span class="filter-alert-cta">Jump to Card &rarr;</span>
   </div>
 
   <div class="quant-brief-bar hidden" id="quantBriefBanner" role="button" tabindex="0" title="Click to read the nightly Quant Brief">
@@ -366,7 +366,7 @@
               <button class="seg-btn" data-gran="WEEKLY">Weekly</button>
               <button class="seg-btn" data-gran="MONTHLY">Monthly</button>
             </div>
-            <div class="ledger-nav" id="ledgerPeriodNav">
+            <div class="ledger-nav">
               <button type="button" class="ledger-nav-btn" id="btnLedgerPrev" title="Older period">◀</button>
               <select class="ledger-select" id="ledgerPeriodSelect" aria-label="Select period">
                 <option value="">All Sessions</option>
@@ -401,8 +401,8 @@
         </div>
       </div>
 
-      <!-- 12 Individual Instrument Performance Cards -->
-      <div class="card section-card" id="instrumentCardsSection">
+      <!-- Dynamic Instrument Performance Cards -->
+      <div class="card section-card">
         <div class="card-head">
           <div>
             <h2>Instrument Performance (11 Instruments)</h2>

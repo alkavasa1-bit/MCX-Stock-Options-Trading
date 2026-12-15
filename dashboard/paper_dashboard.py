@@ -5,6 +5,7 @@ import ast
 import csv
 from datetime import date, datetime
 import difflib
+import hashlib
 import hmac
 import io
 import json
@@ -29,10 +30,14 @@ from core import config as cfg
 from core.io_utils import append_jsonl_locked, atomic_write_json, atomic_write_text
 from core import models as m
 from dashboard.analytics import (
+    _compute_group_kpis,
     compute_breakdown_matrices,
     compute_decision_advisor,
     compute_equity_and_drawdown,
+    compute_fee_drag_pct,
     compute_gate_funnel,
+    compute_max_dd_pcts,
+    compute_trade_giveback,
     compute_version_comparison,
     get_exit_variants_metadata,
     get_performance_summary,
@@ -412,7 +417,7 @@ def _load_open_positions_from_file(rdir: Path) -> List[Dict[str, Any]]:
                     prof_key in cfg.PROFILES
                     and cfg.PROFILES[prof_key].dead_trade_max_bars > 0
                     and int(d.get("bars_held", 0)) >= cfg.PROFILES[prof_key].dead_trade_max_bars - 1
-                    and float(d.get("mfe_r", 0.0)) < cfg.PROFILES[prof_key].dead_trade_min_mfe_r
+                    and float(d.get("mfe_r", 0.0)) < float(cfg.DEAD_TRADE_MAX_PEAK_R)
                 ),
                 "cur_locked_net_inr": round(float(milestones.get("cur_locked_net_inr", 0.0) or 0.0), 2),
                 "unrealized_inr": unr_inr,
@@ -1488,9 +1493,10 @@ def _calc_trade_slice_stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     rest = sum(nets[top_k:])
     exp_r = sum_r / n
     pf = (gross_wins / gross_losses) if gross_losses > 0 else (99.0 if gross_wins > 0 else 0.0)
-    fee_drag = (charges / win_gross_pnl * 100.0) if win_gross_pnl > 0 else 0.0
-    acct_cap = max(1.0, float(cfg.compute_account_max_daily_loss_rs()))
-    max_dd_pct_cap = (max_dd_inr / acct_cap) * 100.0
+    fee_drag = compute_fee_drag_pct(charges, win_gross_pnl)
+    dd_pcts = compute_max_dd_pcts(max_dd_inr)
+    max_dd_pct_cap = dd_pcts["max_dd_pct_of_cap"]
+    max_dd_pct_eq = dd_pcts["max_dd_pct_of_equity"]
     peak_giveback_inr = max(0.0, peak_inr - net) if peak_inr > 0 else 0.0
     peak_giveback_pct = (peak_giveback_inr / peak_inr * 100.0) if peak_inr > 0 else 0.0
     ret_to_dd = (net / max_dd_inr) if max_dd_inr > 0 else (99.0 if net > 0 else 0.0)
@@ -1527,7 +1533,8 @@ def _calc_trade_slice_stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "peak_pnl_r": round(peak_r, 2),
         "max_dd_inr": round(max_dd_inr, 2),
         "max_dd_r": round(max_dd_r, 2),
-        "max_dd_pct_of_cap": round(max_dd_pct_cap, 1),
+        "max_dd_pct_of_cap": round(max_dd_pct_cap, 2),
+        "max_dd_pct_of_equity": round(max_dd_pct_eq, 2),
         "peak_giveback_inr": round(peak_giveback_inr, 2),
         "peak_giveback_pct": round(peak_giveback_pct, 1),
         "return_to_dd": round(ret_to_dd, 2),
@@ -2101,6 +2108,34 @@ def create_app(
             })
         return rows
 
+    _state_revision = [0]
+    _preview_hashes: Dict[str, float] = {}
+
+    def _build_instrument_cards(radar_rows: List[Dict[str, Any]], open_pos: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        radar_by_sym = {str(r.get("symbol", "")).upper(): r for r in (radar_rows or [])}
+        open_by_sym = {str(p.get("symbol", "")).upper(): p for p in (open_pos or [])}
+        roster = [
+            ("CRUDEOIL", "Crude Oil", "MCX_CRUDE"),
+            ("NATGASMINI", "NatGas Mini", "MCX_NATGAS"),
+        ] + [(s, s, "NSE_STOCKS") for s in cfg.STOCK_UNIVERSE]
+        cards = []
+        for sym, label, lane_val in roster:
+            r = radar_by_sym.get(sym.upper(), {})
+            op = open_by_sym.get(sym.upper())
+            cards.append({
+                "symbol": sym,
+                "display_name": label,
+                "lane": lane_val,
+                "ltp": float(r.get("ltp", 0.0) or 0.0),
+                "chg_pct": r.get("chg_pct"),
+                "ema_bias": str(r.get("ema_bias") or "FLAT"),
+                "vwap_bias": str(r.get("vwap_bias") or "FLAT"),
+                "gate_proximity": str(r.get("gate_proximity") or "Watching setup"),
+                "is_armed": bool(r.get("is_armed", False)),
+                "active_position_id": str(op.get("trade_id", "")) if op else None,
+            })
+        return cards
+
     def _build_full_state(force: bool = False) -> Dict[str, Any]:
         now_m = time.monotonic()
         with _cache_lock:
@@ -2189,7 +2224,27 @@ def create_app(
             st["restart_supported"] = restart_handler is not None
             st["controls_supported"] = lane_pause_handler is not None
             st["code_freeze_until"] = str(getattr(cfg, "CODE_FREEZE_UNTIL", "") or "").strip()
-            st["freeze_active"] = bool(_active_freeze_until())
+            freeze_active = bool(_active_freeze_until())
+            st["freeze_active"] = freeze_active
+            open_cnt = len(st.get("open_positions") or [])
+            lock_reasons = []
+            if freeze_active:
+                lock_reasons.append("CODE_FREEZE_ACTIVE")
+            if open_cnt > 0:
+                lock_reasons.append("OPEN_POSITIONS_ACTIVE")
+            if st.get("active_experiments"):
+                lock_reasons.append("EXPERIMENT_LOCK_ACTIVE")
+            _state_revision[0] += 1
+            st["state_revision"] = _state_revision[0]
+            st["governance"] = {
+                "code_freeze_until": st["code_freeze_until"],
+                "code_freeze_active": freeze_active,
+                "open_positions_count": open_cnt,
+                "experiment_lock_active": bool(st.get("active_experiments")),
+                "live_mutation_locked": bool(freeze_active or open_cnt > 0),
+                "lock_reasons": lock_reasons,
+            }
+            st["instrument_cards"] = _build_instrument_cards(st.get("radar") or [], st.get("open_positions") or [])
             sanitized = _sanitize_json(st)
             with _cache_lock:
                 _state_cache["ts"] = time.monotonic()
@@ -2323,10 +2378,24 @@ def create_app(
     def api_orders():
         return jsonify(_sanitize_json(_read_latest_orders(rdir, 80)))
 
+    def _enrich_trade_row(t: Dict[str, Any]) -> Dict[str, Any]:
+        row = dict(t)
+        mfe_r = float(row.get("mfe_r", 0.0) or 0.0)
+        net_r = float(row.get("net_r", 0.0) or 0.0)
+        net_pnl = float(row.get("net_pnl_inr", 0.0) or 0.0)
+        r_pts = float(row.get("initial_opt_risk_pts", 0.0) or 0.0)
+        units = int(row.get("lots", 1) or 1) * int(row.get("lot_size", 1) or 1)
+        one_r = r_pts * units if (r_pts > 0 and units > 0) else (abs(net_pnl / net_r) if abs(net_r) > 0.01 else 0.0)
+        gb = compute_trade_giveback(mfe_r, net_r, net_pnl, one_r)
+        row["giveback_net_r"] = gb["giveback_net_r"]
+        row["giveback_net_inr"] = gb["giveback_net_inr"]
+        row["giveback_basis"] = "NET_CONSISTENT"
+        return row
+
     @app.get("/api/trades")
     def api_trades():
         all_rows = _read_jsonl_all(rdir / "trades.jsonl")
-        filtered = _filter_trades(all_rows, dict(request.args))
+        filtered = [_enrich_trade_row(r) for r in _filter_trades(all_rows, dict(request.args))]
         filtered.reverse()
         raw_lim = (request.args.get("limit") or "").strip().lower()
         if raw_lim in ("0", "all"):
@@ -2336,6 +2405,44 @@ def create_app(
         except (TypeError, ValueError):
             limit = 200
         return jsonify(_sanitize_json(filtered[:limit]))
+
+    @app.get("/api/trades/view")
+    def api_trades_view():
+        all_rows = _read_jsonl_all(rdir / "trades.jsonl")
+        args = dict(request.args)
+        filtered = [_enrich_trade_row(r) for r in _filter_trades(all_rows, args)]
+        outcome = str(args.get("outcome") or "ALL").upper().strip()
+        if outcome == "WIN":
+            filtered = [r for r in filtered if float(r.get("net_pnl_inr", 0.0) or 0.0) > 0]
+        elif outcome == "LOSS":
+            filtered = [r for r in filtered if float(r.get("net_pnl_inr", 0.0) or 0.0) <= 0]
+        q_str = str(args.get("q") or "").strip().lower()
+        if q_str:
+            filtered = [
+                r for r in filtered
+                if q_str in str(r.get("symbol", "")).lower()
+                or q_str in str(r.get("trading_symbol", "")).lower()
+                or q_str in str(r.get("setup_reason", "")).lower()
+                or q_str in str(r.get("exit_reason", "")).lower()
+            ]
+        kpis = _compute_group_kpis(filtered)
+        breakdowns = compute_breakdown_matrices(filtered)
+        eq_curve = compute_equity_and_drawdown(filtered)
+        sort_by = str(args.get("sort_by") or "exit_ts").strip()
+        sort_dir = str(args.get("sort_dir") or "desc").strip().lower()
+        rev = sort_dir != "asc"
+        if sort_by in ("net_pnl_inr", "net_r", "mfe_r", "mae_r", "giveback_net_r", "giveback_net_inr", "charges_inr"):
+            ordered = sorted(filtered, key=lambda r: float(r.get(sort_by, 0.0) or 0.0), reverse=rev)
+        else:
+            ordered = sorted(filtered, key=lambda r: str(r.get(sort_by) or r.get("exit_ts") or ""), reverse=rev)
+        return jsonify(_sanitize_json({
+            "schema_version": "2.0.0",
+            "kpis": kpis,
+            "session_windows": breakdowns.get("by_session", {}),
+            "exit_breakdown": breakdowns.get("by_exit", {}),
+            "equity_curve": eq_curve,
+            "trades": ordered,
+        }))
 
     @app.get("/api/trade/<trade_id>")
     def api_trade_detail(trade_id: str):
@@ -2368,22 +2475,6 @@ def create_app(
             mimetype="text/csv",
             headers={"Content-Disposition": "attachment; filename=mcx_stock_options_trades.csv"},
         )
-
-    @app.get("/api/day")
-    def api_day():
-        day_iso = (request.args.get("date") or "").strip()
-        if not day_iso:
-            dates = _available_dates(rdir)
-            trade_dates = sorted(
-                {
-                    str(rec.get("exit_ts") or rec.get("entry_ts") or "")[:10]
-                    for rec in _read_jsonl_all(rdir / "trades.jsonl")
-                    if len(str(rec.get("exit_ts") or rec.get("entry_ts") or "")) >= 10
-                },
-                reverse=True,
-            )
-            day_iso = trade_dates[0] if trade_dates else (dates[0] if dates else clock.today_ist().isoformat())
-        return jsonify(_sanitize_json(_summarize_day(rdir, day_iso)))
 
     @app.get("/api/portfolio")
     def api_portfolio():
@@ -2478,7 +2569,18 @@ def create_app(
             lineterm="",
             n=2,
         ))
-        return jsonify({"ok": True, "diff": "\n".join(diff_lines), "has_changes": bool(diff_lines)})
+        preview_hash = hashlib.sha256(new_src.encode("utf-8")).hexdigest()[:24]
+        now_m = time.monotonic()
+        with _cache_lock:
+            _preview_hashes[preview_hash] = now_m + 600.0
+            for k in [k for k, exp in _preview_hashes.items() if exp < now_m]:
+                _preview_hashes.pop(k, None)
+        return jsonify({
+            "ok": True,
+            "diff": "\n".join(diff_lines),
+            "has_changes": bool(diff_lines),
+            "preview_hash": preview_hash,
+        })
 
     def _active_freeze_until() -> str:
         freeze_until = str(getattr(cfg, "CODE_FREEZE_UNTIL", "") or "").strip()
@@ -2499,6 +2601,13 @@ def create_app(
                 "freeze_until": freeze_until,
                 "error": f"Observation Freeze active through {freeze_until} — dashboard parameter edits are locked. Edit trading_params.py directly in code for emergency overrides.",
             }), 423
+        open_pos_now = _build_full_state().get("open_positions") or []
+        if len(open_pos_now) > 0:
+            return jsonify({
+                "ok": False,
+                "error": f"Cannot apply parameter changes while {len(open_pos_now)} live position(s) are open. Flatten open positions first.",
+                "code": "OPEN_POSITIONS_LOCK",
+            }), 409
         body = request.get_json(silent=True) or {}
         note = str(body.get("note") or "Updated via Control Workbench").strip()[:160]
         should_restart = bool(body.get("restart", False))
@@ -2531,6 +2640,16 @@ def create_app(
             return jsonify({"ok": False, "error": str(exc)}), 400
         if new_src == orig_src:
             return jsonify({"ok": True, "changed": False, "message": "No changes detected"})
+        expected_hash = hashlib.sha256(new_src.encode("utf-8")).hexdigest()[:24]
+        req_hash = str(body.get("preview_hash") or "").strip()
+        with _cache_lock:
+            exp_ts = _preview_hashes.get(req_hash, 0.0)
+        if not req_hash or req_hash != expected_hash or exp_ts < time.monotonic():
+            return jsonify({
+                "ok": False,
+                "error": "Diff preview required before applying live parameter changes. Preview the exact diff first.",
+                "code": "PREVIEW_REQUIRED",
+            }), 428
 
         # Auto-backup before writing
         cp_dir = ROOT_DIR / "checkpoints" / "params_history"
@@ -2579,6 +2698,14 @@ def create_app(
         err = _check_csrf(csrf_token, "params")
         if err:
             return jsonify(err[0]), err[1]
+        freeze_until = _active_freeze_until()
+        if freeze_until:
+            return jsonify({
+                "ok": False,
+                "frozen": True,
+                "freeze_until": freeze_until,
+                "error": f"Observation Freeze active through {freeze_until} — experiment graduation is locked.",
+            }), 423
         body = request.get_json(silent=True) or {}
         exp_id = str(body.get("experiment_id") or "").strip()
         if not exp_id:
@@ -2608,6 +2735,13 @@ def create_app(
                 "freeze_until": freeze_until,
                 "error": f"Observation Freeze active through {freeze_until} — dashboard rollbacks are locked. Restore trading_params.py directly in code for emergency overrides.",
             }), 423
+        open_pos_now = _build_full_state().get("open_positions") or []
+        if len(open_pos_now) > 0:
+            return jsonify({
+                "ok": False,
+                "error": f"Cannot rollback parameters while {len(open_pos_now)} live position(s) are open. Flatten open positions first.",
+                "code": "OPEN_POSITIONS_LOCK",
+            }), 409
         body = request.get_json(silent=True) or {}
         cp_id = str(body.get("id") or "").strip()
         items = _list_checkpoints(rdir)
@@ -2683,75 +2817,6 @@ def create_app(
         return jsonify(_sanitize_json({
             "alerts": _read_deduped_alerts_tail(rdir / "daemon_alerts.jsonl", 30),
             "log_tail": lines,
-        }))
-
-    # Backward-compatible endpoints
-    @app.get("/api/shadow")
-    def api_shadow():
-        return jsonify(_sanitize_json(_summarize_shadow(rdir / "shadow_trades.jsonl")))
-
-    @app.get("/api/shadow/exit-trades")
-    def api_shadow_exit_trades():
-        vid = (request.args.get("variant") or "").strip()
-        lane_q = (request.args.get("lane") or "").strip()
-        return jsonify(_sanitize_json(_get_shadow_exit_trades(rdir, vid, lane_filter=lane_q)))
-
-    @app.get("/api/shadow/ghost-trades")
-    def api_shadow_ghost_trades():
-        tag = (request.args.get("tag") or "").strip()
-        lane_q = (request.args.get("lane") or "").strip()
-        return jsonify(_sanitize_json(_get_shadow_jsonl_trades(rdir / "shadow_ghosts.jsonl", tag, lane_filter=lane_q)))
-
-    @app.get("/api/shadow/strategy-trades")
-    def api_shadow_strategy_trades():
-        tag = (request.args.get("tag") or "").strip()
-        lane_q = (request.args.get("lane") or "").strip()
-        return jsonify(_sanitize_json(_get_shadow_jsonl_trades(rdir / "shadow_entries.jsonl", tag, lane_filter=lane_q)))
-
-    @app.get("/api/shadow/strategies")
-    def api_shadow_strategies():
-        lane_q = (request.args.get("lane") or "").strip()
-        return jsonify(_sanitize_json(summarize_shadow_strategies(rdir, lane_filter=lane_q)))
-
-    @app.get("/api/shadow/ghosts")
-    def api_shadow_ghosts():
-        lane_q = (request.args.get("lane") or "").strip()
-        return jsonify(_sanitize_json(summarize_shadow_ghosts(rdir, lane_filter=lane_q)))
-
-    @app.get("/api/shadow/sessions")
-    def api_shadow_sessions():
-        lane_q = (request.args.get("lane") or "").strip()
-        return jsonify(_sanitize_json(summarize_shadow_sessions(rdir, lane_filter=lane_q)))
-
-    @app.get("/api/decisions")
-    def api_decisions():
-        return jsonify(_sanitize_json(_read_latest_decisions(rdir, 100)))
-
-    @app.get("/api/performance")
-    def api_performance():
-        return jsonify(_sanitize_json(get_performance_summary(rdir)))
-
-    @app.get("/api/config")
-    def api_config():
-        return jsonify(_sanitize_json({
-            "strategy_version": cfg.STRATEGY_VERSION,
-            "checkpoint": cfg.STRATEGY_CHECKPOINT,
-            "code_freeze_until": getattr(cfg, "CODE_FREEZE_UNTIL", ""),
-            "execution_mode": cfg.EXECUTION_MODE,
-            "paper_only_lock": cfg.PAPER_ONLY_LOCK,
-            "auto_start_hhmm": cfg.AUTO_START_HHMM,
-            "auto_shutdown_enabled": cfg.AUTO_SHUTDOWN_ENABLED,
-            "dashboard_port": cfg.DASHBOARD_PORT,
-            "feed_pause_sec": cfg.FEED_PAUSE_SEC,
-            "filter_action": dict(cfg.FILTER_ACTION),
-            "filter_action_by_profile": dict(cfg.FILTER_ACTION_BY_PROFILE),
-            "unified_exit_by_profile": {k: p.use_unified_exit for k, p in cfg.PROFILES.items()},
-            "symbol_hard_target_pts": dict(cfg.SYMBOL_HARD_TARGET_PTS),
-            "profit_lock_confirm_ticks": cfg.PROFIT_LOCK_CONFIRM_TICKS,
-            "opt_stop_deep_breach_r": cfg.OPT_STOP_DEEP_BREACH_R,
-            "shadow_variants": list(cfg.SHADOW_VARIANTS.keys()),
-            "shadow_strategies": list(cfg.SHADOW_STRATEGIES),
-            "shadow_strategies_by_profile": {k: list(v) for k, v in cfg.SHADOW_STRATEGIES_BY_PROFILE.items()},
         }))
 
     @app.get("/api/quant-brief")

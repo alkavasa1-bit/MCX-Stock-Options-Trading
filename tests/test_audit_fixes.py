@@ -571,5 +571,190 @@ class TestAuditFixes(unittest.TestCase):
         self.assertEqual(flt_card["changes"][0]["proposed_value"], "LIVE")
 
 
+
+
+class TestUIAuthorityAudit(unittest.TestCase):
+    """Deterministic regression tests for UI Authority Audit Stages 1-4 (Invariants U1-U4)."""
+
+    def test_stage1_fee_drag_pct_gross_winning_trades_ssot(self) -> None:
+        from dashboard import analytics
+        from execution.risk_manager import RiskManager
+
+        rm = RiskManager()
+        prof = cfg.PROFILES["CRUDEOIL"]
+        now = clock.now_ist()
+        from types import SimpleNamespace
+        t_win = SimpleNamespace(
+            trade_id="T1",
+            lane=m.Lane.MCX_CRUDE,
+            symbol="CRUDEOIL",
+            exit_ts=now,
+            gross_pnl_inr=2000.0,
+            charges_inr=200.0,
+            net_pnl_inr=1800.0,
+            net_r=1.8,
+        )
+        rm.record_closed_trade(t_win, prof)
+        st = rm.lane_status(m.Lane.MCX_CRUDE, prof, now=now)
+        expected = analytics.compute_fee_drag_pct(200.0, 2000.0)
+        self.assertEqual(expected, 10.0)
+        self.assertEqual(st["fee_drag_pct"], expected)
+        self.assertIn("max_dd_pct_of_cap", st)
+        self.assertIn("max_dd_pct_of_equity", st)
+
+    def test_stage1_dead_trade_near_no_silent_drop(self) -> None:
+        from dashboard import paper_dashboard
+
+        prof = cfg.PROFILES["CRUDEOIL"]
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            open_pos_data = {
+                "T_DEAD": {
+                    "trade_id": "T_DEAD",
+                    "lane": "MCX_CRUDE",
+                    "profile_key": "CRUDEOIL",
+                    "symbol": "CRUDEOIL",
+                    "lots": 1,
+                    "entry_ts": "2026-12-16T10:00:00+05:30",
+                    "entry_fill": 100.0,
+                    "initial_opt_sl": 90.0,
+                    "current_opt_sl": 90.0,
+                    "opt_risk_pts": 10.0,
+                    "peak_bid": 101.0,
+                    "last_live_bid": 100.5,
+                    "mfe_r": 0.1,
+                    "mae_r": -0.2,
+                    "bars_held": max(1, prof.dead_trade_max_bars - 1),
+                    "active_rung": 0,
+                    "exit_stage": "OPEN_RISK",
+                    "entry_charges_inr": 45.0,
+                    "contract": {
+                        "instrument_key": "MCX_FO|TEST",
+                        "trading_symbol": "CRUDEOIL_CE",
+                        "exchange": "MCX_FO",
+                        "side": "CE",
+                        "strike": 6000.0,
+                        "lot_size": 100,
+                        "tick_size": 0.1,
+                    },
+                }
+            }
+            (rdir / "open_positions.json").write_text(json.dumps(open_pos_data), encoding="utf-8")
+            rows = paper_dashboard._load_open_positions_from_file(rdir)
+            self.assertEqual(len(rows), 1, "Open position near dead-trade threshold must not be silently dropped")
+            self.assertTrue(rows[0]["dead_trade_near"])
+            self.assertIn("cur_locked_net_inr", rows[0])
+
+    def test_stage1_trades_view_unified_net_giveback_and_dd_split(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            trade = {
+                "trade_id": "T_GB_1",
+                "lane": "MCX_CRUDE",
+                "symbol": "CRUDEOIL",
+                "trading_symbol": "CRUDE_CE",
+                "setup_reason": "ORB_TREND",
+                "exit_reason": "EXIT_TRAIL",
+                "lots": 1,
+                "lot_size": 100,
+                "initial_opt_risk_pts": 10.0,
+                "entry_ts": "2026-12-16T10:00:00+05:30",
+                "exit_ts": "2026-12-16T10:25:00+05:30",
+                "gross_pnl_inr": 1200.0,
+                "charges_inr": 150.0,
+                "net_pnl_inr": 1050.0,
+                "net_r": 1.05,
+                "mfe_r": 1.50,
+                "mae_r": -0.10,
+            }
+            (rdir / "trades.jsonl").write_text(json.dumps(trade) + "\n", encoding="utf-8")
+            app = create_app(lambda: {}, reports_dir=rdir)
+            client = app.test_client()
+            resp = client.get("/api/trades/view")
+            self.assertEqual(resp.status_code, 200)
+            body = resp.get_json()
+            self.assertEqual(body["schema_version"], "2.0.0")
+            self.assertIn("max_dd_pct_of_cap", body["kpis"])
+            self.assertIn("max_dd_pct_of_equity", body["kpis"])
+            row = body["trades"][0]
+            self.assertEqual(row["giveback_basis"], "NET_CONSISTENT")
+            self.assertAlmostEqual(row["giveback_net_r"], 0.45, places=3)
+            self.assertAlmostEqual(row["giveback_net_inr"], 450.0, places=2)
+
+    def test_stage2_static_dead_surface_pruned(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        js = (root / "dashboard/static/mcx_dashboard.js").read_text(encoding="utf-8")
+        html = (root / "dashboard/templates/mcx_dashboard.html").read_text(encoding="utf-8")
+        for forbidden in (
+            "#tradeVersionPills",
+            "#actionLanePills",
+            "transitionSyncTimer",
+            "availableVersionsCache",
+            "cachedBreakdowns",
+            "const escHtml =",
+            "er_13 || 0) >= 0.25",
+        ):
+            self.assertNotIn(forbidden, js, f"Dead/stale JS token still present: {forbidden}")
+        for dead_id in ('id="filterAlertDot"', 'id="filterAlertCta"', 'id="ledgerPeriodNav"', 'id="instrumentCardsSection"'):
+            self.assertNotIn(dead_id, html, f"Unused HTML ID still present: {dead_id}")
+
+    def test_stage4_freeze_graduate_and_mutation_lockouts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            open_state = {"open_positions": [{"trade_id": "LIVE_1", "symbol": "CRUDEOIL"}]}
+            app = create_app(lambda: open_state, reports_dir=rdir)
+            client = app.test_client()
+            html = client.get("/").get_data(as_text=True)
+            m_tok = re.search(r'<meta\s+name="mcx-csrf-token"\s+content="([^"]+)"', html)
+            self.assertIsNotNone(m_tok)
+            assert m_tok is not None
+            headers = {
+                "X-Titanium-Token": m_tok.group(1),
+                "X-Titanium-Action": "params",
+                "Origin": "http://localhost",
+            }
+
+            with patch.object(cfg, "CODE_FREEZE_UNTIL", "2099-12-31"):
+                r_grad = client.post("/api/experiments/graduate", json={"experiment_id": "EXP1"}, headers=headers)
+                self.assertEqual(r_grad.status_code, 423)
+
+            with patch.object(cfg, "CODE_FREEZE_UNTIL", ""):
+                r_open = client.post("/api/params/apply", json={"scalars": {}}, headers=headers)
+                self.assertEqual(r_open.status_code, 409)
+                self.assertEqual(r_open.get_json().get("code"), "OPEN_POSITIONS_LOCK")
+
+            app2 = create_app(lambda: {"open_positions": []}, reports_dir=rdir)
+            c2 = app2.test_client()
+            m_tok2 = re.search(r'<meta\s+name="mcx-csrf-token"\s+content="([^"]+)"', c2.get("/").get_data(as_text=True))
+            assert m_tok2 is not None
+            h2 = {
+                "X-Titanium-Token": m_tok2.group(1),
+                "X-Titanium-Action": "params",
+                "Origin": "http://localhost",
+            }
+            with patch.object(cfg, "CODE_FREEZE_UNTIL", ""):
+                first_key = next(iter(cfg.FILTER_ACTION.keys()))
+                cur_mode = str(cfg.FILTER_ACTION[first_key]).upper()
+                alt_mode = "SHADOW" if cur_mode == "LIVE" else "LIVE"
+                r_prev = c2.post("/api/params/preview", json={"filter_action": {first_key: alt_mode}}, headers=h2)
+                self.assertEqual(r_prev.status_code, 200)
+                self.assertTrue(r_prev.get_json().get("has_changes"))
+                self.assertTrue(r_prev.get_json().get("preview_hash"))
+                r_nohash = c2.post("/api/params/apply", json={"filter_action": {first_key: alt_mode}}, headers=h2)
+                self.assertEqual(r_nohash.status_code, 428)
+                self.assertEqual(r_nohash.get_json().get("code"), "PREVIEW_REQUIRED")
+
+    def test_stage1_state_envelope_governance_and_dynamic_instruments(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app = create_app(lambda: {}, reports_dir=Path(td))
+            client = app.test_client()
+            st = client.get("/api/state").get_json()
+            self.assertGreaterEqual(st.get("state_revision", 0), 1)
+            self.assertIn("governance", st)
+            self.assertIn("lock_reasons", st["governance"])
+            cards = st.get("instrument_cards") or []
+            self.assertEqual(len(cards), 2 + len(cfg.STOCK_UNIVERSE))
+
+
 if __name__ == "__main__":
     unittest.main()

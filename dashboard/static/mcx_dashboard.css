@@ -281,11 +281,6 @@ html, body {
   gap: 10px;
   align-items: stretch;
 }
-.advisor-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-}
 
 /* Cards with Subtle Gradient & Specular Top Edge */
 .card {

@@ -1023,7 +1023,7 @@ class TestFullExpansionPipeline(unittest.TestCase):
         self.assertIn('yield "retry: 2000\\n\\n"', py)
 
         # 3) JS restart wait, transition auto-sync (even when Paused), SSE watchdog & page lifecycle hooks
-        self.assertIn("ensureTransitionSync", js)
+        self.assertNotIn("transitionSyncTimer", js)
         self.assertIn("sseWatchdogTimer", js)
         self.assertIn("inFlightState", js)
         self.assertIn('window.addEventListener("pagehide", stopLiveStream)', js)

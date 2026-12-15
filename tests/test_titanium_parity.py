@@ -204,18 +204,11 @@ class TestTitaniumParity(unittest.TestCase):
                 "/api/state",
                 "/api/trades",
                 "/api/trades.csv",
-                "/api/day",
+                "/api/trades/view",
                 "/api/portfolio",
-                "/api/shadow",
-                "/api/shadow/strategies",
-                "/api/shadow/strategies?lane=MCX_CRUDE",
-                "/api/shadow/ghosts",
-                "/api/shadow/ghosts?lane=NSE_STOCKS",
-                "/api/shadow/sessions",
-                "/api/shadow/sessions?lane=MCX_CRUDE",
-                "/api/decisions",
-                "/api/performance",
-                "/api/config",
+                "/api/advisor",
+                "/api/gates",
+                "/api/params",
             ):
                 with client.get(route) as resp:
                     self.assertEqual(resp.status_code, 200, f"Route {route} failed with {resp.status_code}")
@@ -227,11 +220,22 @@ class TestTitaniumParity(unittest.TestCase):
             self.assertIn("Settings &amp; Logs", html_body)
             port_json = client.get("/api/portfolio").get_json()
             self.assertEqual(len(port_json["go_no_go"]), 3)
-            cfg_json = client.get("/api/config").get_json()
-            self.assertTrue(cfg_json["paper_only_lock"])
-            self.assertEqual(len(cfg_json["shadow_variants"]), 2)
-            self.assertEqual(len(cfg_json["shadow_strategies"]), 0)
-            self.assertEqual(set(cfg_json["shadow_strategies_by_profile"].keys()), {"CRUDEOIL", "NATGASMINI", "NSE_STOCK"})
+            st_json = client.get("/api/state").get_json()
+            self.assertEqual(set(st_json["shadow_strategies_by_profile"].keys()), {"CRUDEOIL", "NATGASMINI", "NSE_STOCK"})
+            for pruned in (
+                "/api/day",
+                "/api/shadow",
+                "/api/shadow/exit-trades",
+                "/api/shadow/ghost-trades",
+                "/api/shadow/strategy-trades",
+                "/api/shadow/strategies",
+                "/api/shadow/ghosts",
+                "/api/shadow/sessions",
+                "/api/decisions",
+                "/api/performance",
+                "/api/config",
+            ):
+                self.assertEqual(client.get(pruned).status_code, 404, f"Pruned route {pruned} should return 404")
 
     def test_three_pillar_shadow_lab_and_6_exit_variants(self) -> None:
         from shadow.shadow_lab import ShadowStrategyLab, summarize_shadow_ghosts, summarize_shadow_strategies

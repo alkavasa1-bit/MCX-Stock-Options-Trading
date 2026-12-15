@@ -523,10 +523,6 @@ class ExpansionDaemon:
             return "Warming up"
         if snap.adx14 < prof.adx_min:
             return f"Low trend ({snap.adx14:.0f}/{prof.adx_min:.0f})"
-        if snap.er_13 < cfg.IGNITION_ER_MIN:
-            return "Choppy flow"
-        if snap.vwap > 0 and abs(ltp - snap.vwap) > prof.max_vwap_ext_atr * snap.atr14:
-            return "Extended from VWAP"
         if snap.ema_fast > snap.ema_slow and ltp > snap.vwap:
             return "Ready (bullish)"
         if snap.ema_fast < snap.ema_slow and ltp < snap.vwap:
@@ -566,6 +562,12 @@ class ExpansionDaemon:
                 "s1_pending_confirm": bool(s1_trg > 0 and ltp_opt >= s1_trg and p.active_rung < 1),
                 "s2_pending_confirm": bool(s2_trg > 0 and ltp_opt >= s2_trg and p.active_rung < 2),
                 "tp_pending_confirm": bool(tp_trg > 0 and ltp_opt >= tp_trg and p.peak_bid < tp_trg),
+                "dead_trade_near": bool(
+                    prof.dead_trade_max_bars > 0
+                    and int(p.bars_held) >= prof.dead_trade_max_bars - 1
+                    and float(p.mfe_r) < float(cfg.DEAD_TRADE_MAX_PEAK_R)
+                ),
+                "cur_locked_net_inr": round(float(milestones.get("cur_locked_net_inr", 0.0) or 0.0), 2),
                 "unrealized_inr": unr_inr,
                 "current_opt_sl": p.current_opt_sl,
                 "sl_breach_ticks": int(p.sl_breach_ticks),
@@ -689,6 +691,7 @@ class ExpansionDaemon:
                     "atr14": 0.0 if market_closed else round(snap.atr14, 2),
                     "bars_count": 0 if market_closed else snap.bars_count,
                     "gate_proximity": gate_prox,
+                    "is_armed": bool(gate_prox.startswith("Ready")),
                 }
                 radar.append(row)
                 if prof_key in ("CRUDEOIL", "NATGASMINI"):

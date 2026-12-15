@@ -7,10 +7,12 @@ import json
 import logging
 import os
 from pathlib import Path
+import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core import clock
 from core import config as cfg
+from core.io_utils import append_jsonl_locked, atomic_write_json, get_path_lock
 from core import models as m
 from execution.execution_engine import compute_order_charges, round_to_tick
 from strategy import exits
@@ -48,6 +50,8 @@ class _PendingExitVariant:
     sl_breach_ticks: int = 0
     floor_px: float = 0.0
     tgt_px: float = 0.0
+    side: str = ""
+    underlying_sl: float = 0.0
 
     def _profile(self) -> cfg.AssetProfile:
         return cfg.PROFILES[self.profile_key]
@@ -65,9 +69,25 @@ class _PendingExitVariant:
             unified_trail_max_keep=float(self.vspec.get("max_keep", profile.unified_trail_max_keep)),
         )
 
-    def _check_stop(self, bid: float, eff_sl: float, locked: bool, prev_bid: Optional[float]) -> bool:
+    def _check_stop(
+        self,
+        bid: float,
+        eff_sl: float,
+        locked: bool,
+        prev_bid: Optional[float],
+        underlying_ltp: float = 0.0,
+    ) -> bool:
         profile = self._profile()
-        u_healthy = True
+        if underlying_ltp > 0 and self.underlying_sl > 0 and self.side:
+            u_breached = (
+                (self.side == "CE" and underlying_ltp <= self.underlying_sl)
+                or (self.side == "PE" and underlying_ltp >= self.underlying_sl)
+            )
+            u_healthy = not u_breached
+        elif underlying_ltp > 0:
+            u_healthy = True
+        else:
+            u_healthy = False
         repeated_stub = bool(prev_bid and exits.is_micro_stub_glitch(prev_bid, self.entry_fill, u_healthy))
         if exits.is_catastrophic_opt_breach(bid, self.entry_fill, self.r_pts, u_healthy and not repeated_stub):
             return True
@@ -84,7 +104,7 @@ class _PendingExitVariant:
     def is_profit_locked(self) -> bool:
         return self.active_rung >= 1 or self.floor_px > self.cur_sl
 
-    def step_tick(self, bid: float, ts_iso: str) -> Optional[Tuple[float, str, str]]:
+    def step_tick(self, bid: float, ts_iso: str, underlying_ltp: float = 0.0) -> Optional[Tuple[float, str, str]]:
         """Advances variant state by one option bid tick. Returns (exit_px, exit_ts, exit_reason) if exited."""
         if bid <= 0:
             return None
@@ -103,7 +123,7 @@ class _PendingExitVariant:
                 r3_px = round_to_tick(self.entry_fill + profile.rung3_target_r * self.r_pts, tick)
                 exit_px = max(tick, round_to_tick(r3_px - profile.exit_slip_ticks * tick, tick))
                 return (exit_px, ts_iso, r3_exit)
-            if self._check_stop(bid, self.cur_sl, self.active_rung >= 1, prev_b):
+            if self._check_stop(bid, self.cur_sl, self.active_rung >= 1, prev_b, underlying_ltp=underlying_ltp):
                 exit_px = max(tick, round(bid - profile.exit_slip_ticks * tick, 4))
                 exit_rsn = "EXIT_OPT_SL" if self.active_rung == 0 else f"EXIT_RUNG{self.active_rung}_FLOOR"
                 return (exit_px, ts_iso, exit_rsn)
@@ -134,7 +154,7 @@ class _PendingExitVariant:
                 prev_floor=self.floor_px,
             )
             eff_sl = max(self.cur_sl, self.floor_px)
-            if self._check_stop(bid, eff_sl, self.floor_px > self.cur_sl, prev_b):
+            if self._check_stop(bid, eff_sl, self.floor_px > self.cur_sl, prev_b, underlying_ltp=underlying_ltp):
                 exit_px = max(tick, round(bid - profile.exit_slip_ticks * tick, 4))
                 exit_rsn = "EXIT_WIDE_TRAIL" if self.floor_px > self.cur_sl else "EXIT_OPT_SL"
                 return (exit_px, ts_iso, exit_rsn)
@@ -152,7 +172,7 @@ class _PendingExitVariant:
                 exit_px = max(tick, round(bid - u_prof.exit_slip_ticks * tick, 4))
                 return (exit_px, ts_iso, "EXIT_PROFIT_TARGET")
             eff_sl = max(self.cur_sl, self.floor_px)
-            if self._check_stop(bid, eff_sl, self.floor_px > self.cur_sl, prev_b):
+            if self._check_stop(bid, eff_sl, self.floor_px > self.cur_sl, prev_b, underlying_ltp=underlying_ltp):
                 exit_px = max(tick, round(bid - u_prof.exit_slip_ticks * tick, 4))
                 exit_rsn = "EXIT_PROFIT_LOCK" if self.floor_px > self.cur_sl else "EXIT_OPT_SL"
                 return (exit_px, ts_iso, exit_rsn)
@@ -160,14 +180,14 @@ class _PendingExitVariant:
         elif self.mode == "NO_TRAIL_EOD":
             prev_b = self.last_live
             self.last_live = bid
-            if self._check_stop(bid, self.cur_sl, False, prev_b):
+            if self._check_stop(bid, self.cur_sl, False, prev_b, underlying_ltp=underlying_ltp):
                 exit_px = max(tick, round(bid - profile.exit_slip_ticks * tick, 4))
                 return (exit_px, ts_iso, "EXIT_OPT_SL")
 
         elif self.mode == "FIXED_TARGET":
             prev_b = self.last_live
             self.last_live = bid
-            if self._check_stop(bid, self.cur_sl, False, prev_b):
+            if self._check_stop(bid, self.cur_sl, False, prev_b, underlying_ltp=underlying_ltp):
                 exit_px = max(tick, round(bid - profile.exit_slip_ticks * tick, 4))
                 return (exit_px, ts_iso, "EXIT_OPT_SL")
             if self.tgt_px > 0 and bid >= self.tgt_px:
@@ -264,6 +284,8 @@ class ShadowEvaluator:
             peak=trade.entry_fill,
             last_live=trade.entry_fill,
             tgt_px=tgt_px,
+            side=trade.side.value,
+            underlying_sl=float(getattr(trade, "underlying_sl", 0.0) or 0.0),
         )
 
     def _replay_variant_with_state(
@@ -291,8 +313,8 @@ class ShadowEvaluator:
 
         tracker = self._build_tracker(trade, variant_id, vspec)
         exited: Optional[Tuple[float, str, str]] = None
-        for ts_iso, bid, _ in trade.tick_trail:
-            exited = tracker.step_tick(bid, ts_iso)
+        for ts_iso, bid, u_ltp in trade.tick_trail:
+            exited = tracker.step_tick(bid, ts_iso, underlying_ltp=float(u_ltp or 0.0))
             if exited is not None:
                 break
 
@@ -349,8 +371,7 @@ class ShadowEvaluator:
             "shadow_tags": list(trade.shadow_tags),
             "variants": variants_out,
         }
-        with self._shadow_file.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec) + "\n")
+        append_jsonl_locked(self._shadow_file, rec)
         if added_pending:
             self.persist_state()
         return rec
@@ -361,7 +382,13 @@ class ShadowEvaluator:
     def has_pending_for(self, instrument_key: str) -> bool:
         return any(pv.contract_key == instrument_key for pv in self.pending_variants.values())
 
-    def on_tick(self, instrument_key: str, bid: float, now: datetime) -> List[Tuple[str, str, Dict[str, object]]]:
+    def on_tick(
+        self,
+        instrument_key: str,
+        bid: float,
+        now: datetime,
+        underlying_ltp: float = 0.0,
+    ) -> List[Tuple[str, str, Dict[str, object]]]:
         """Advances all post-exit pending variants on instrument_key and persists any completed exits."""
         if bid <= 0 or not self.pending_variants:
             return []
@@ -372,7 +399,7 @@ class ShadowEvaluator:
         for key, pv in list(self.pending_variants.items()):
             if pv.contract_key != instrument_key:
                 continue
-            exited = pv.step_tick(bid, ts_iso)
+            exited = pv.step_tick(bid, ts_iso, underlying_ltp=underlying_ltp)
             if exited is not None:
                 exit_px, exit_ts, exit_rsn = exited
                 res = pv.build_result(exit_px, exit_ts, exit_rsn)
@@ -450,53 +477,66 @@ class ShadowEvaluator:
         return closed
 
     def _apply_shadow_updates(self, updates_by_trade: Dict[str, Dict[str, Dict[str, object]]]) -> None:
-        """Atomically updates finalized variant outcomes in shadow_trades.jsonl without creating duplicate lines."""
+        """Atomically updates finalized variant outcomes in shadow_trades.jsonl under per-path lock."""
         if not self._shadow_file.is_file() or not updates_by_trade:
             return
         try:
-            lines = self._shadow_file.read_text(encoding="utf-8").splitlines()
-            # Map each trade_id to its last occurrence index so we update the canonical record
-            last_idx: Dict[str, int] = {}
-            parsed: List[Optional[Dict[str, Any]]] = []
-            for idx, ln in enumerate(lines):
-                if not ln.strip():
-                    parsed.append(None)
-                    continue
-                try:
-                    rec = json.loads(ln)
-                    parsed.append(rec)
-                    tid = str(rec.get("trade_id") or "")
-                    if tid in updates_by_trade:
-                        last_idx[tid] = idx
-                except Exception:
-                    parsed.append(None)
+            lock = get_path_lock(self._shadow_file)
+            with lock:
+                if not self._shadow_file.is_file():
+                    return
+                lines = self._shadow_file.read_text(encoding="utf-8").splitlines()
+                # Map each trade_id to its last occurrence index so we update the canonical record
+                last_idx: Dict[str, int] = {}
+                parsed: List[Optional[Dict[str, Any]]] = []
+                for idx, ln in enumerate(lines):
+                    if not ln.strip():
+                        parsed.append(None)
+                        continue
+                    try:
+                        rec = json.loads(ln)
+                        parsed.append(rec)
+                        tid = str(rec.get("trade_id") or "")
+                        if tid in updates_by_trade:
+                            last_idx[tid] = idx
+                    except Exception:
+                        parsed.append(None)
 
-            changed = False
-            for tid, var_updates in updates_by_trade.items():
-                idx = last_idx.get(tid)
-                if idx is None or parsed[idx] is None:
-                    continue
-                rec = parsed[idx]
-                assert rec is not None
-                variants = rec.setdefault("variants", {})
-                for vid, vres in var_updates.items():
-                    variants[vid] = vres
-                lines[idx] = json.dumps(rec)
-                changed = True
+                changed = False
+                for tid, var_updates in updates_by_trade.items():
+                    idx = last_idx.get(tid)
+                    if idx is None or parsed[idx] is None:
+                        continue
+                    rec = parsed[idx]
+                    assert rec is not None
+                    variants = rec.setdefault("variants", {})
+                    for vid, vres in var_updates.items():
+                        variants[vid] = vres
+                    lines[idx] = json.dumps(rec)
+                    changed = True
 
-            if changed:
-                tmp = self._shadow_file.with_suffix(".jsonl.tmp")
-                tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-                os.replace(tmp, self._shadow_file)
+                if changed:
+                    tmp = self._shadow_file.parent / f".{self._shadow_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                    try:
+                        with tmp.open("w", encoding="utf-8") as fh:
+                            fh.write("\n".join(lines) + "\n")
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                        os.replace(tmp, self._shadow_file)
+                    except Exception:
+                        try:
+                            if tmp.exists():
+                                tmp.unlink()
+                        except OSError:
+                            pass
+                        raise
         except Exception as exc:
             log.warning("Failed to update shadow_trades.jsonl with post-exit variants: %s", exc)
 
     def persist_state(self) -> None:
         try:
             payload = [asdict(pv) for pv in self.pending_variants.values()]
-            tmp = self._pending_file.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            os.replace(tmp, self._pending_file)
+            atomic_write_json(self._pending_file, payload, indent=2)
         except Exception as exc:
             log.warning("Failed persisting pending_exit_variants.json: %s", exc)
 

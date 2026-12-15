@@ -31,7 +31,8 @@ def to_ist(dt: Optional[datetime] = None) -> datetime:
 
 
 def hhmm(dt: datetime) -> int:
-    """Return HHMM integer (e.g. 930, 1525, 2335) for a datetime."""
+    """Return HHMM integer (e.g. 930, 1525, 2335) normalized to IST."""
+    dt = to_ist(dt)
     return dt.hour * 100 + dt.minute
 
 
@@ -69,6 +70,7 @@ def effective_entry_window(profile: cfg.AssetProfile, now: datetime) -> Tuple[in
     NSE stocks stay fixed year-round. MCX energy lanes shift +30m/+60m in US winter
     when configured for evening-only starts, and shift entry_end to winter cutoff.
     """
+    now = to_ist(now)
     start_hm = profile.entry_start_hhmm
     end_hm = profile.entry_end_hhmm
     if profile.exchange != "MCX_FO":
@@ -87,6 +89,7 @@ def effective_entry_window(profile: cfg.AssetProfile, now: datetime) -> Tuple[in
 
 def is_eia_blackout(symbol: str, now: datetime) -> bool:
     """Block MCX entries around weekly US EIA Crude (Wed) & Natural Gas (Thu) releases."""
+    now = to_ist(now)
     sym = symbol.upper()
     hm = hhmm(now)
     summer = is_us_dst(now)
@@ -103,6 +106,7 @@ def is_eia_flatten_window(symbol: str, now: datetime, *, active_rung: int = 0) -
     """Return True during the Wednesday EIA pre-release flatten window for unlocked CRUDEOIL."""
     if active_rung >= 1:
         return False
+    now = to_ist(now)
     if not symbol.upper().startswith("CRUDE") or now.weekday() != 2:
         return False
     hm = hhmm(now)
@@ -116,6 +120,7 @@ is_eia_flatten_time = is_eia_flatten_window
 
 def classify_session_bucket(exchange: str, dt: datetime) -> str:
     """Label intraday session regimes for analytics & Shadow Lab expectancy tracking."""
+    dt = to_ist(dt)
     hm = hhmm(dt)
     if exchange == "MCX_FO":
         us_open = cfg.MCX_ASIA_RANGE_END_HHMM_SUMMER if is_us_dst(dt) else cfg.MCX_ASIA_RANGE_END_HHMM_WINTER

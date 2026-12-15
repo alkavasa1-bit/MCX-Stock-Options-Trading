@@ -3,16 +3,20 @@ from __future__ import annotations
 
 from datetime import date, datetime
 import json
+import logging
 import os
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 import uuid
 
 from core import clock
 from core import config as cfg
+from core.io_utils import append_jsonl_locked, atomic_write_json
 from core import models as m
 from execution.execution_engine import compute_order_charges, round_to_tick
 from strategy import exits
+
+log = logging.getLogger("expansion.position_manager")
 
 
 def evaluate_three_rung_management(
@@ -138,6 +142,7 @@ class PositionManager:
             entry_charges_inr=fill.charges_inr,
             setup_reason=sig.setup_reason,
             shadow_tags=sig.shadow_tags,
+            entry_telemetry=dict(sig.entry_telemetry),
         )
         self.open_positions[trade_id] = pos
         self.persist_open_positions()
@@ -153,6 +158,7 @@ class PositionManager:
         require_2tick_peak: bool = True,
         opt_micro: Optional[object] = None,
         executable_bid: Optional[float] = None,
+        count_underlying_breach: bool = True,
     ) -> Optional[str]:
         """Evaluates live tick for 2-tick confirmed peak, Unified/3-Rung + dynamic OFI floors, catastrophic SL, and underlying SL."""
         pos = self.open_positions.get(trade_id)
@@ -190,8 +196,8 @@ class PositionManager:
         if r3_exit is not None:
             return r3_exit
 
-        # Dynamic Microstructure-Aware Profit Lock (tightens to 85% keep on live option OFI exhaustion for extended runners >= 1.50R)
-        if opt_micro is not None and pos.active_rung >= 2 and pos.mfe_r >= 1.50:
+        # Dynamic Microstructure-Aware Profit Lock: Stage-2 85% lock (>=1.50R) + Mid-Zone G2R Shield (>=0.70R & bid >= BE)
+        if opt_micro is not None and ((pos.active_rung >= 2 and pos.mfe_r >= 1.50) or (pos.active_rung == 0 and pos.mfe_r >= 0.70)):
             dyn_stage, dyn_sl = exits.compute_dynamic_microstructure_floor(
                 entry_fill=pos.entry_fill,
                 confirmed_peak_bid=pos.peak_bid,
@@ -202,22 +208,28 @@ class PositionManager:
                 ofi_z=float(getattr(opt_micro, "ofi_z", 0.0)),
                 micro_skew_avg=float(getattr(opt_micro, "micro_skew_avg", 0.0)),
                 top3_flow_ratio=float(getattr(opt_micro, "top3_flow_ratio", 1.0)),
+                mfe_r=pos.mfe_r,
+                executable_bid=replay_bid,
             )
             if dyn_stage is not None and dyn_sl > pos.current_opt_sl:
                 pos.exit_stage = dyn_stage
                 pos.current_opt_sl = dyn_sl
+                if dyn_stage == "STAGE1_OFI_SHIELD":
+                    pos.active_rung = max(pos.active_rung, 1)
+                    pos.underlying_sl_active = False
+                    pos.state = m.PositionState.OPEN_LOCKED
 
         if pos.active_rung != prev_rung or pos.current_opt_sl > prev_sl:
             self.persist_open_positions()
 
-        # Check underlying health for micro-stub guard & structural stop
+        # Check underlying health for micro-stub guard & structural stop (never assume healthy when underlying_ltp is missing)
         u_breached = False
         if underlying_ltp > 0:
             u_breached = (
                 (pos.contract.side == m.Side.CE and underlying_ltp <= pos.underlying_sl)
                 or (pos.contract.side == m.Side.PE and underlying_ltp >= pos.underlying_sl)
             )
-        underlying_healthy = (underlying_ltp <= 0) or (not u_breached)
+        underlying_healthy = (underlying_ltp > 0) and (not u_breached)
 
         # Catastrophic underlying crash bypass (1.50R past underlying SL)
         if underlying_ltp > 0 and exits.is_catastrophic_underlying_breach(
@@ -256,7 +268,7 @@ class PositionManager:
             pos.sl_breach_ticks = max(0, pos.sl_breach_ticks - 1)
 
         # Underlying structural stop (active ONLY while active_rung == 0 and option is not green)
-        if pos.underlying_sl_active and pos.active_rung == 0 and underlying_ltp > 0:
+        if count_underlying_breach and pos.underlying_sl_active and pos.active_rung == 0 and underlying_ltp > 0:
             if u_breached and live_bid < pos.entry_fill:
                 pos.u_sl_breach_ticks += 1
                 if pos.u_sl_breach_ticks >= 2:
@@ -312,9 +324,9 @@ class PositionManager:
         return None
 
     def close_position(self, trade_id: str, exit_fill: m.FillEvent) -> m.ClosedTrade:
-        if exit_fill.filled_lots != self.open_positions[trade_id].lots or exit_fill.fill_price <= 0:
+        pos = self.open_positions[trade_id]
+        if exit_fill.filled_lots != pos.lots or exit_fill.fill_price <= 0:
             raise ValueError("Closing fill must cover the open position")
-        pos = self.open_positions.pop(trade_id)
         gross = round((exit_fill.fill_price - pos.entry_fill) * pos.total_units, 2)
         total_chg = round(pos.entry_charges_inr + exit_fill.charges_inr, 2)
         net = round(gross - total_chg, 2)
@@ -351,12 +363,15 @@ class PositionManager:
             exit_stage=pos.exit_stage,
             setup_reason=pos.setup_reason,
             shadow_tags=pos.shadow_tags,
+            entry_telemetry=dict(pos.entry_telemetry),
             tick_trail=tuple(pos.tick_trail) if pos.tick_trail_complete else (),
             tick_size=pos.tick_size,
         )
+        # Write-ahead to durable closed-trade ledger BEFORE removing from open_positions
+        self._append_closed_trade(closed)
+        self.open_positions.pop(trade_id, None)
         self.closed_trades.append(closed)
         self.persist_open_positions()
-        self._append_closed_trade(closed)
         return closed
 
     def persist_open_positions(self) -> None:
@@ -405,66 +420,96 @@ class PositionManager:
                 "setup_reason": p.setup_reason,
                 "pending_exit_reason": p.pending_exit_reason,
                 "shadow_tags": list(p.shadow_tags),
+                "entry_telemetry": dict(p.entry_telemetry),
             }
-        tmp = self._state_file.with_suffix(".tmp")
-        with tmp.open("w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, self._state_file)
+        atomic_write_json(self._state_file, payload, indent=2)
+
+    def _closed_trade_ids_on_disk(self) -> Set[str]:
+        closed_ids: Set[str] = set()
+        if not self._trades_file.is_file():
+            return closed_ids
+        try:
+            for line in self._trades_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                    tid = rec.get("trade_id") if isinstance(rec, dict) else None
+                    if tid:
+                        closed_ids.add(str(tid))
+                except Exception:
+                    continue
+        except Exception as exc:
+            log.warning("Failed scanning trades ledger for closed IDs: %s", exc)
+        return closed_ids
 
     def load_open_positions(self) -> int:
         if not self._state_file.is_file():
             return 0
-        raw = json.loads(self._state_file.read_text(encoding="utf-8"))
+        try:
+            raw = json.loads(self._state_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            log.warning("Corrupt open_positions.json (%s); starting with empty open positions", exc)
+            return 0
+        if not isinstance(raw, dict):
+            log.warning("Invalid open_positions.json root type %s; ignoring", type(raw).__name__)
+            return 0
+        closed_ids = self._closed_trade_ids_on_disk()
         self.open_positions.clear()
         for tid, d in raw.items():
-            cd = d["contract"]
-            c = m.Contract(
-                symbol=cd["symbol"],
-                exchange=cd["exchange"],
-                instrument_key=cd["instrument_key"],
-                trading_symbol=cd["trading_symbol"],
-                side=m.Side(cd["side"]),
-                strike=float(cd["strike"]),
-                expiry=date.fromisoformat(cd["expiry"]),
-                lot_size=int(cd["lot_size"]),
-                tick_size=float(cd["tick_size"]),
-                freeze_qty=int(cd.get("freeze_qty", 0)),
-            )
-            self.open_positions[tid] = m.Position(
-                trade_id=d["trade_id"],
-                lane=m.Lane(d["lane"]),
-                profile_key=d["profile_key"],
-                symbol=d["symbol"],
-                contract=c,
-                lots=int(d["lots"]),
-                entry_ts=datetime.fromisoformat(d["entry_ts"]),
-                entry_fill=float(d["entry_fill"]),
-                initial_opt_sl=float(d["initial_opt_sl"]),
-                current_opt_sl=float(d["current_opt_sl"]),
-                opt_risk_pts=float(d["opt_risk_pts"]),
-                underlying_entry=float(d["underlying_entry"]),
-                underlying_sl=float(d["underlying_sl"]),
-                underlying_sl_active=bool(d["underlying_sl_active"]),
-                state=m.PositionState(d["state"]),
-                peak_bid=float(d["peak_bid"]),
-                last_live_bid=float(d["last_live_bid"]) if d.get("last_live_bid") is not None else float(d["peak_bid"]),
-                exit_stage=str(d.get("exit_stage", "OPEN_RISK")),
-                active_rung=int(d["active_rung"]),
-                bars_held=int(d["bars_held"]),
-                bars_since_peak=int(d["bars_since_peak"]),
-                mfe_r=float(d["mfe_r"]),
-                mae_r=float(d["mae_r"]),
-                sl_breach_ticks=int(d.get("sl_breach_ticks", 0)),
-                u_sl_breach_ticks=int(d.get("u_sl_breach_ticks", 0)),
-                entry_charges_inr=float(d["entry_charges_inr"]),
-                entry_iv=float(d["entry_iv"]) if d.get("entry_iv") is not None else None,
-                setup_reason=str(d.get("setup_reason", "")),
-                pending_exit_reason=str(d.get("pending_exit_reason", "")),
-                tick_trail_complete=False,
-                shadow_tags=tuple(d.get("shadow_tags", ())),
-            )
+            if str(tid) in closed_ids:
+                continue
+            try:
+                cd = d["contract"]
+                c = m.Contract(
+                    symbol=cd["symbol"],
+                    exchange=cd["exchange"],
+                    instrument_key=cd["instrument_key"],
+                    trading_symbol=cd["trading_symbol"],
+                    side=m.Side(cd["side"]),
+                    strike=float(cd["strike"]),
+                    expiry=date.fromisoformat(cd["expiry"]),
+                    lot_size=int(cd["lot_size"]),
+                    tick_size=float(cd["tick_size"]),
+                    freeze_qty=int(cd.get("freeze_qty", 0)),
+                )
+                self.open_positions[tid] = m.Position(
+                    trade_id=d["trade_id"],
+                    lane=m.Lane(d["lane"]),
+                    profile_key=d["profile_key"],
+                    symbol=d["symbol"],
+                    contract=c,
+                    lots=int(d["lots"]),
+                    entry_ts=datetime.fromisoformat(d["entry_ts"]),
+                    entry_fill=float(d["entry_fill"]),
+                    initial_opt_sl=float(d["initial_opt_sl"]),
+                    current_opt_sl=float(d["current_opt_sl"]),
+                    opt_risk_pts=float(d["opt_risk_pts"]),
+                    underlying_entry=float(d["underlying_entry"]),
+                    underlying_sl=float(d["underlying_sl"]),
+                    underlying_sl_active=bool(d["underlying_sl_active"]),
+                    state=m.PositionState(d["state"]),
+                    peak_bid=float(d["peak_bid"]),
+                    last_live_bid=float(d["last_live_bid"]) if d.get("last_live_bid") is not None else float(d["peak_bid"]),
+                    exit_stage=str(d.get("exit_stage", "OPEN_RISK")),
+                    active_rung=int(d["active_rung"]),
+                    bars_held=int(d["bars_held"]),
+                    bars_since_peak=int(d["bars_since_peak"]),
+                    mfe_r=float(d["mfe_r"]),
+                    mae_r=float(d["mae_r"]),
+                    sl_breach_ticks=int(d.get("sl_breach_ticks", 0)),
+                    u_sl_breach_ticks=int(d.get("u_sl_breach_ticks", 0)),
+                    entry_charges_inr=float(d["entry_charges_inr"]),
+                    entry_iv=float(d["entry_iv"]) if d.get("entry_iv") is not None else None,
+                    setup_reason=str(d.get("setup_reason", "")),
+                    pending_exit_reason=str(d.get("pending_exit_reason", "")),
+                    tick_trail_complete=False,
+                    shadow_tags=tuple(d.get("shadow_tags", ())),
+                    entry_telemetry=dict(d.get("entry_telemetry") or {}),
+                )
+            except Exception as exc:
+                log.warning("Skipping corrupt open position record %s: %s", tid, exc)
         return len(self.open_positions)
 
     def _append_closed_trade(self, t: m.ClosedTrade) -> None:
@@ -494,8 +539,8 @@ class PositionManager:
             "active_rung_reached": t.active_rung_reached,
             "setup_reason": t.setup_reason,
             "shadow_tags": list(t.shadow_tags),
+            "entry_telemetry": dict(t.entry_telemetry),
             "strategy_version": cfg.STRATEGY_VERSION,
             "checkpoint": cfg.STRATEGY_CHECKPOINT,
         }
-        with self._trades_file.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec) + "\n")
+        append_jsonl_locked(self._trades_file, rec)

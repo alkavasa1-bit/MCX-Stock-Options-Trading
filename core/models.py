@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import Enum
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 
 class Lane(str, Enum):
@@ -196,6 +196,7 @@ class Signal:
     opt_risk_pts: float
     underlying_sl: float
     shadow_tags: Tuple[str, ...] = ()
+    entry_telemetry: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -288,6 +289,7 @@ class Position:
     tick_trail: List[Tuple[str, float, float]] = field(default_factory=list)
     pending_exit_reason: str = ""
     tick_trail_complete: bool = True
+    entry_telemetry: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def tick_size(self) -> float:
@@ -332,3 +334,4 @@ class ClosedTrade:
     shadow_tags: Tuple[str, ...] = ()
     tick_trail: Tuple[Tuple[str, float, float], ...] = ()
     tick_size: Optional[float] = None
+    entry_telemetry: Dict[str, Any] = field(default_factory=dict)

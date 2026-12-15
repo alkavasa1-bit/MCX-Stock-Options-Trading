@@ -3783,3 +3783,7 @@
 {"ts": "2026-12-14T11:35:19.674415+05:30", "level": "INFO", "title": "MCX Paper Feed Resumed", "message": "Fresh ticks resumed; entries auto-resumed."}
 {"ts": "2026-12-14T18:35:32.364081+05:30", "level": "WARNING", "title": "MCX Paper Feed Paused", "message": "Circuit breaker armed: FEED_STALE (31s)"}
 {"ts": "2026-12-14T18:37:57.864058+05:30", "level": "INFO", "title": "MCX Paper Feed Resumed", "message": "Fresh ticks resumed; entries auto-resumed."}
+{"ts": "2026-12-15T08:55:07.104856+05:30", "level": "CRITICAL", "title": "Upstox Access Token Expired", "message": "Upstox WS auth rejected (HTTP 401): access token expired or invalid. Refresh UPSTOX_ACCESS_TOKEN in Core Files/.env."}
+{"ts": "2026-12-15T09:00:30.656288+05:30", "level": "WARNING", "title": "MCX Paper Feed Paused", "message": "Circuit breaker armed: WS_DISCONNECTED (30s)"}
+{"ts": "2026-12-15T09:05:07.464491+05:30", "level": "CRITICAL", "title": "Upstox Access Token Expired", "message": "Upstox WS auth rejected (HTTP 401): access token expired or invalid. Refresh UPSTOX_ACCESS_TOKEN in Core Files/.env."}
+{"ts": "2026-12-15T09:11:07.992093+05:30", "level": "INFO", "title": "MCX Paper Feed Resumed", "message": "Fresh ticks resumed; entries auto-resumed."}

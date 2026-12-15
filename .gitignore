@@ -12,8 +12,9 @@ __pycache__/
 *.swp
 *.swo
 
-# Runtime locks, logs & environment secrets
+# Runtime locks, logs, backups & environment secrets
 .daemon.lock
 .env
 .env.*
 *.log
+_backups/

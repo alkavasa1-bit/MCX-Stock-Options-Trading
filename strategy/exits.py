@@ -331,9 +331,15 @@ def compute_dynamic_microstructure_floor(
     ofi_z: float,
     micro_skew_avg: float,
     top3_flow_ratio: float,
+    mfe_r: float = 0.0,
+    executable_bid: Optional[float] = None,
 ) -> Tuple[Optional[str], float]:
-    """Dynamic Microstructure-Aware Profit Lock: tightens stop floor to OFI_EXIT_TIGHT_KEEP (85%) on OFI exhaustion."""
-    if active_rung < 1 or confirmed_peak_bid <= entry_fill:
+    """Dynamic Microstructure-Aware Profit Lock:
+    - Stage 2 runners (active_rung >= 1): tightens stop floor to OFI_EXIT_TIGHT_KEEP (85%) on OFI exhaustion.
+    - Mid-zone G2R Shield (active_rung == 0 and mfe_r >= 0.70): arms cost-aware breakeven floor ONLY when
+      executable_bid >= entry_fill + be_buf_pts so thin-bid books cannot lock in net red exits.
+    """
+    if confirmed_peak_bid <= entry_fill:
         return None, prev_floor
     exhausted = (
         ofi_z <= cfg.OFI_EXIT_EXHAUST_Z
@@ -342,6 +348,15 @@ def compute_dynamic_microstructure_floor(
     if not exhausted:
         return None, prev_floor
     gain = confirmed_peak_bid - entry_fill
+    if active_rung < 1:
+        shield_px = round_to_tick(entry_fill + be_buf_pts, tick_size)
+        if mfe_r < 0.70 or gain < be_buf_pts:
+            return None, prev_floor
+        if executable_bid is not None and executable_bid > 0 and executable_bid < shield_px:
+            return None, prev_floor
+        if shield_px > prev_floor:
+            return "STAGE1_OFI_SHIELD", shield_px
+        return None, prev_floor
     tight_px = round_to_tick(entry_fill + max(be_buf_pts, cfg.OFI_EXIT_TIGHT_KEEP * gain), tick_size)
     if tight_px > prev_floor:
         return "STAGE2_OFI_LOCK", tight_px

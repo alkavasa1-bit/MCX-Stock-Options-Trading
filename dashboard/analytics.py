@@ -6,11 +6,14 @@ from __future__ import annotations
 
 from collections import defaultdict
 import json
+import logging
 import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from core import config as cfg
+
+log = logging.getLogger(__name__)
 
 RF_ANNUAL = 0.07
 TRADING_DAYS_YEAR = 252.0
@@ -27,7 +30,8 @@ def load_closed_trades(reports_dir: Optional[Path] = None) -> List[Dict[str, Any
             continue
         try:
             out.append(json.loads(line))
-        except Exception:
+        except Exception as exc:
+            log.warning("Skipping malformed trade record in %s: %s", fp, exc)
             continue
     return out
 

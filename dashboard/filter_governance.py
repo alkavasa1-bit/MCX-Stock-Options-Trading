@@ -17,12 +17,12 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime
 import json
-import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core import clock
 from core import config as cfg
+from core.io_utils import atomic_write_json
 
 PROFILES_ORDER: Tuple[str, ...] = ("CRUDEOIL", "NATGASMINI", "NSE_STOCK")
 
@@ -102,13 +102,11 @@ def load_experiments(rdir: Path) -> Dict[str, Any]:
 def save_experiments(rdir: Path, state: Dict[str, Any]) -> None:
     rdir.mkdir(parents=True, exist_ok=True)
     fp = _experiments_path(rdir)
-    tmp = fp.with_suffix(".json.tmp")
     payload = {
         "active": state.get("active") or {},
         "history": (state.get("history") or [])[-100:],
     }
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp, fp)
+    atomic_write_json(fp, payload, indent=2)
 
 
 def effective_filter_mode(

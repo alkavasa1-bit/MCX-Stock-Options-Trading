@@ -135,69 +135,15 @@ class TestAuditFixes(unittest.TestCase):
             self.assertEqual(rsn, "EXIT_STALL_TIME")
 
     # -------------------------------------------------------------------------
-    # 3. OFI_EARLY_IGNITION enforces EMA trend, ADX min, and NSE RS filter
+    # 3. OFI_EARLY_IGNITION purged in Phase 1 (closed-bar-only architecture)
     # -------------------------------------------------------------------------
-    def test_ofi_early_ignition_enforces_ema_adx_and_rs_gates(self) -> None:
+    def test_ofi_early_ignition_purged_from_strategy_engine(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             md = MarketDataStore()
             res = InstrumentResolver(cache_dir=Path(td))
             rm = RiskManager()
             eng = StrategyEngine(md, res, rm, reports_dir=Path(td))
-            now = datetime(2026, 12, 10, 10, 15, tzinfo=clock.IST)
-            key = "NSE_EQ|SBIN_TEST"
-
-            # 1) Downtrending bars (EMA9 < EMA21): bullish CE ignition MUST be rejected
-            bars_dn = _make_bars(key, 5, 30, start_px=1200.0, step=-1.5, vol=1000.0, start_ts=now - timedelta(minutes=155))
-            md.seed_bars(key, 5, bars_dn)
-            high_6 = max(b.high for b in bars_dn[-6:])
-            q_ce = m.Quote(key, now, high_6 + 0.1, high_6 + 0.05, high_6 + 0.15, atp=high_6 - 1.0)
-            md.quotes[key] = q_ce
-            with patch.object(md, "microstructure", return_value=MicrostructureSnapshot(
-                instrument_key=key, ofi_z=2.5, micro_skew_avg=0.25, tape_delta_60s=500.0, ticks_seen=50, atp=high_6 - 1.0,
-            )):
-                ev, sig, _ = eng.evaluate_intrabar_ignition("NSE_STOCK", "SBIN", key, q_ce, now, True, now, {})
-            self.assertIsNone(sig, "CE ignition should be blocked when EMA9 < EMA21")
-            self.assertIsNone(ev)
-
-            # 2) Low ADX (choppy sideways bars with 0 < adx14 < adx_min): ignition MUST be rejected
-            flat_key = "NSE_EQ|FLAT_TEST"
-            flat_bars = []
-            t0 = now - timedelta(minutes=180)
-            for i in range(35):
-                bump = 0.08 if i % 2 == 0 else -0.08
-                flat_bars.append(m.Bar(flat_key, 5, t0 + timedelta(minutes=5 * i), 100.0, 100.5 + bump, 99.5 + bump, 100.0 + bump * 0.5, 1000.0))
-            md.seed_bars(flat_key, 5, flat_bars)
-            snap_flat = md.snapshot(flat_key, 5)
-            self.assertGreater(snap_flat.adx14, 0.0)
-            self.assertLess(snap_flat.adx14, cfg.PROFILES["NSE_STOCK"].adx_min)
-            q_flat = m.Quote(flat_key, now, 100.62, 100.60, 100.65, atp=100.0)
-            md.quotes[flat_key] = q_flat
-            with patch.object(md, "microstructure", return_value=MicrostructureSnapshot(
-                instrument_key=flat_key, ofi_z=2.5, micro_skew_avg=0.25, tape_delta_60s=500.0, ticks_seen=50, atp=100.0,
-            )):
-                ev_f, sig_f, _ = eng.evaluate_intrabar_ignition("NSE_STOCK", "FLAT", flat_key, q_flat, now, True, now, {})
-            self.assertIsNone(sig_f, "Ignition should be blocked when ADX < adx_min")
-            self.assertIsNone(ev_f)
-
-            # 3) COUNTER_NIFTY_WEAK_RS: uptrending stock (+0.1% intraday) while NIFTY 15m EMA is bearish -> CE blocked
-            rs_key = "NSE_EQ|RS_TEST"
-            rs_bars = _make_bars(rs_key, 5, 30, start_px=100.0, step=0.5, vol=1000.0, start_ts=now - timedelta(minutes=155))
-            md.seed_bars(rs_key, 5, rs_bars)
-            # NIFTY 15m bearish downtrend (25 bars)
-            nif_bars = _make_bars(cfg.NIFTY_SPOT_KEY, 15, 25, start_px=24500.0, step=-15.0, vol=5000.0, start_ts=now - timedelta(minutes=390))
-            md.seed_bars(cfg.NIFTY_SPOT_KEY, 15, nif_bars)
-            md.quotes[cfg.NIFTY_SPOT_KEY] = m.Quote(
-                cfg.NIFTY_SPOT_KEY, now, 24000.0, 23999.0, 24001.0, session_open=24020.0,
-            )  # NIFTY -0.08%
-            rs_high = max(b.high for b in rs_bars[-6:])
-            q_rs = m.Quote(rs_key, now, rs_high + 0.05, rs_high + 0.02, rs_high + 0.08, atp=rs_high - 1.0, session_open=rs_high)  # +0.04% -> RS = +0.12% < 0.35%
-            md.quotes[rs_key] = q_rs
-            with patch.object(md, "microstructure", return_value=MicrostructureSnapshot(
-                instrument_key=rs_key, ofi_z=2.5, micro_skew_avg=0.25, tape_delta_60s=500.0, ticks_seen=50, atp=rs_high - 1.0,
-            )):
-                ev_r, sig_r, _ = eng.evaluate_intrabar_ignition("NSE_STOCK", "RSTEST", rs_key, q_rs, now, True, now, {})
-            self.assertIsNone(sig_r, "CE ignition should be blocked by COUNTER_NIFTY_WEAK_RS")
-            self.assertIsNone(ev_r)
+            self.assertFalse(hasattr(eng, "evaluate_intrabar_ignition"))
 
     # -------------------------------------------------------------------------
     # 4. RiskManager: consec_loss_limit on 3rd loss & multi-lot flat brokerage
@@ -273,7 +219,8 @@ class TestAuditFixes(unittest.TestCase):
                 ),
             )
             ev = ShadowEvaluator(reports_dir=rdir)
-            res = ev._replay_variant(ct, cfg.SHADOW_VARIANTS["V4_UNIFIED_TIGHT"])
+            tight_spec = {"mode": "UNIFIED_2STAGE", "s1_r": 0.45, "s2_r": 0.85, "base_keep": 0.55, "max_keep": 0.78}
+            res = ev._replay_variant(ct, tight_spec)
             self.assertEqual(res["exit_reason"], "EXIT_PROFIT_LOCK")
 
             # ShadowLab._update_session_ranges tolerates missing bars using wall-clock timestamp
@@ -481,51 +428,57 @@ class TestAuditFixes(unittest.TestCase):
                     ((t0 + timedelta(minutes=10)).isoformat(), 108.0, 7630.0),
                 ),
             )
-            ev = ShadowEvaluator(reports_dir=rdir)
-            out = ev.evaluate_closed_trade(ct, track_open=True)
-            self.assertEqual(out["variants"]["V3_FIXED_20R"]["exit_reason"], "TRACKING_POST_EXIT")
-            self.assertEqual(out["variants"]["V5_NO_TRAIL_EOD"]["exit_reason"], "TRACKING_POST_EXIT")
-            self.assertIn(("T_POST", "V3_FIXED_20R"), ev.pending_variants)
-            self.assertIn(("T_POST", "V5_NO_TRAIL_EOD"), ev.pending_variants)
-            self.assertIn("MCX_FO|CRD_POST", ev.active_contract_keys())
+            test_variants = {
+                "V0_BASELINE": {"mode": "BASELINE"},
+                "V3_FIXED_20R": {"mode": "FIXED_TARGET", "target_r": 2.0},
+                "V5_NO_TRAIL_EOD": {"mode": "NO_TRAIL_EOD"},
+            }
+            with patch.dict(cfg.SHADOW_VARIANTS, test_variants, clear=True):
+                ev = ShadowEvaluator(reports_dir=rdir)
+                out = ev.evaluate_closed_trade(ct, track_open=True)
+                self.assertEqual(out["variants"]["V3_FIXED_20R"]["exit_reason"], "TRACKING_POST_EXIT")
+                self.assertEqual(out["variants"]["V5_NO_TRAIL_EOD"]["exit_reason"], "TRACKING_POST_EXIT")
+                self.assertIn(("T_POST", "V3_FIXED_20R"), ev.pending_variants)
+                self.assertIn(("T_POST", "V5_NO_TRAIL_EOD"), ev.pending_variants)
+                self.assertIn("MCX_FO|CRD_POST", ev.active_contract_keys())
 
-            # Dashboard summary must report tracking count separately from paired count & censored
-            rows_now = [json.loads(line) for line in (rdir / "shadow_trades.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
-            self.assertEqual(len(rows_now), 1)
-            summ = _summarize_shadow(rdir / "shadow_trades.jsonl")
-            self.assertEqual(summ["V3_FIXED_20R"]["count"], 0)
-            self.assertEqual(summ["V3_FIXED_20R"]["tracking"], 1)
+                # Dashboard summary must report tracking count separately from paired count & censored
+                rows_now = [json.loads(line) for line in (rdir / "shadow_trades.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertEqual(len(rows_now), 1)
+                summ = _summarize_shadow(rdir / "shadow_trades.jsonl")
+                self.assertEqual(summ["V3_FIXED_20R"]["count"], 0)
+                self.assertEqual(summ["V3_FIXED_20R"]["tracking"], 1)
 
-            # Live tick reaches 120.5 (+2.05R) -> V3_FIXED_20R hits EXIT_FIXED_TARGET, V5 stays open
-            ev.on_tick("MCX_FO|CRD_POST", 120.5, t0 + timedelta(minutes=15))
-            self.assertNotIn(("T_POST", "V3_FIXED_20R"), ev.pending_variants)
-            self.assertIn(("T_POST", "V5_NO_TRAIL_EOD"), ev.pending_variants)
+                # Live tick reaches 120.5 (+2.05R) -> V3_FIXED_20R hits EXIT_FIXED_TARGET, V5 stays open
+                ev.on_tick("MCX_FO|CRD_POST", 120.5, t0 + timedelta(minutes=15))
+                self.assertNotIn(("T_POST", "V3_FIXED_20R"), ev.pending_variants)
+                self.assertIn(("T_POST", "V5_NO_TRAIL_EOD"), ev.pending_variants)
 
-            # Verify shadow_trades.jsonl updated in place (still 1 row, zero duplicates)
-            rows_after = [json.loads(line) for line in (rdir / "shadow_trades.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
-            self.assertEqual(len(rows_after), 1)
-            self.assertEqual(rows_after[0]["variants"]["V3_FIXED_20R"]["exit_reason"], "EXIT_FIXED_TARGET")
-            self.assertGreater(rows_after[0]["variants"]["V3_FIXED_20R"]["net_pnl_inr"], 1500.0)
-            self.assertEqual(rows_after[0]["variants"]["V5_NO_TRAIL_EOD"]["exit_reason"], "TRACKING_POST_EXIT")
+                # Verify shadow_trades.jsonl updated in place (still 1 row, zero duplicates)
+                rows_after = [json.loads(line) for line in (rdir / "shadow_trades.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertEqual(len(rows_after), 1)
+                self.assertEqual(rows_after[0]["variants"]["V3_FIXED_20R"]["exit_reason"], "EXIT_FIXED_TARGET")
+                self.assertGreater(rows_after[0]["variants"]["V3_FIXED_20R"]["net_pnl_inr"], 1500.0)
+                self.assertEqual(rows_after[0]["variants"]["V5_NO_TRAIL_EOD"]["exit_reason"], "TRACKING_POST_EXIT")
 
-            # Persist state and restore into a brand new ShadowEvaluator (simulating restart)
-            ev.persist_state()
-            ev2 = ShadowEvaluator(reports_dir=rdir)
-            self.assertIn(("T_POST", "V5_NO_TRAIL_EOD"), ev2.pending_variants)
-            self.assertNotIn(("T_POST", "V3_FIXED_20R"), ev2.pending_variants)
+                # Persist state and restore into a brand new ShadowEvaluator (simulating restart)
+                ev.persist_state()
+                ev2 = ShadowEvaluator(reports_dir=rdir)
+                self.assertIn(("T_POST", "V5_NO_TRAIL_EOD"), ev2.pending_variants)
+                self.assertNotIn(("T_POST", "V3_FIXED_20R"), ev2.pending_variants)
 
-            # EOD flatten resolves remaining variant at current bid minus exit slippage
-            md = MarketDataStore()
-            md.quotes["MCX_FO|CRD_POST"] = m.Quote("MCX_FO|CRD_POST", t0 + timedelta(hours=2), 115.0, 115.0, 115.5)
-            closed_cnt = ev2.flatten_all("EXIT_EOD", md, t0 + timedelta(hours=2), force_mark=True)
-            self.assertGreaterEqual(closed_cnt, 1)
-            self.assertEqual(len(ev2.pending_variants), 0)
+                # EOD flatten resolves remaining variant at current bid minus exit slippage
+                md = MarketDataStore()
+                md.quotes["MCX_FO|CRD_POST"] = m.Quote("MCX_FO|CRD_POST", t0 + timedelta(hours=2), 115.0, 115.0, 115.5)
+                closed_cnt = ev2.flatten_all("EXIT_EOD", md, t0 + timedelta(hours=2), force_mark=True)
+                self.assertGreaterEqual(closed_cnt, 1)
+                self.assertEqual(len(ev2.pending_variants), 0)
 
-            rows_final = [json.loads(line) for line in (rdir / "shadow_trades.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
-            self.assertEqual(len(rows_final), 1)
-            self.assertEqual(rows_final[0]["variants"]["V5_NO_TRAIL_EOD"]["exit_reason"], "EXIT_EOD")
-            expected_eod_px = round(115.0 - cfg.PROFILES["CRUDEOIL"].exit_slip_ticks * 0.1, 4)
-            self.assertAlmostEqual(rows_final[0]["variants"]["V5_NO_TRAIL_EOD"]["exit_price"], expected_eod_px, places=2)
+                rows_final = [json.loads(line) for line in (rdir / "shadow_trades.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+                self.assertEqual(len(rows_final), 1)
+                self.assertEqual(rows_final[0]["variants"]["V5_NO_TRAIL_EOD"]["exit_reason"], "EXIT_EOD")
+                expected_eod_px = round(115.0 - cfg.PROFILES["CRUDEOIL"].exit_slip_ticks * 0.1, 4)
+                self.assertAlmostEqual(rows_final[0]["variants"]["V5_NO_TRAIL_EOD"]["exit_price"], expected_eod_px, places=2)
 
     # -------------------------------------------------------------------------
     # 13. Observation Freeze hard-locks /api/params/apply & rollback (HTTP 423)
@@ -575,7 +528,9 @@ class TestAuditFixes(unittest.TestCase):
     def test_decision_advisor_emits_field_key_and_proposed_value(self) -> None:
         from dashboard.analytics import compute_decision_advisor, describe_exit_variant
 
-        v_meta = describe_exit_variant("V4_UNIFIED_TIGHT")
+        tight_v4 = {"mode": "UNIFIED_2STAGE", "s1_r": 0.45, "s2_r": 0.85, "base_keep": 0.55, "max_keep": 0.78}
+        with patch.dict(cfg.SHADOW_VARIANTS, {"V4_UNIFIED_TIGHT": tight_v4}, clear=False):
+            v_meta = describe_exit_variant("V4_UNIFIED_TIGHT")
         editable_v = [ch for ch in v_meta["changes"] if ch["param"] in v_meta.get("target_fields", [])]
         self.assertGreaterEqual(len(editable_v), 2)
         for ch in editable_v:

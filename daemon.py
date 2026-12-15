@@ -27,6 +27,7 @@ if str(PKG_DIR) not in sys.path:
 
 from core import clock
 from core import config as cfg
+from core.io_utils import append_jsonl_locked, atomic_write_json
 from core import models as m
 from dashboard.analytics import get_performance_summary, load_closed_trades
 from dashboard.paper_dashboard import create_app
@@ -35,6 +36,7 @@ from execution.position_manager import PositionManager
 from execution.risk_manager import RiskManager
 from feed.instrument_resolver import InstrumentResolver
 from feed.market_data import MarketDataStore
+from feed.upstox_broker_api import UpstoxBrokerAPI
 from feed.v3_feed import UpstoxV3FeedClient, read_access_token_readonly
 from shadow.shadow_evaluator import ShadowEvaluator
 from shadow.shadow_lab import (
@@ -102,8 +104,7 @@ def send_desktop_alert(
         "message": message,
     }
     try:
-        with alert_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec) + "\n")
+        append_jsonl_locked(alert_path, rec)
     except Exception as exc:
         log.warning("Failed writing daemon_alerts.jsonl: %s", exc)
 
@@ -219,7 +220,9 @@ def _fetch_v3_candles(instrument_key: str, unit: str, interval: str, days_back: 
                 req = urllib.request.Request(url, headers=headers)
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
-                for c in data.get("data", {}).get("candles", []):
+                data_obj = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else {}
+                candles = data_obj.get("candles") if isinstance(data_obj.get("candles"), list) else []
+                for c in candles:
                     raw_map[str(c[0])] = c
                 break
             except urllib.error.HTTPError as exc:
@@ -284,7 +287,15 @@ class ExpansionDaemon:
 
         self._underlying_map: Dict[str, tuple[str, str]] = {}  # key -> (profile_key, symbol)
         self._symbol_to_ukey: Dict[str, str] = {}
+        self._symbol_to_futkey: Dict[str, str] = {}
         self._subscribed_keys: Set[str] = set()
+        self.broker_api = UpstoxBrokerAPI()
+        self._broker_market_telemetry: Dict[str, Any] = {
+            "date": None,
+            "timings": None,
+            "status": {"NSE": None, "MCX": None},
+            "last_checked_ts": None,
+        }
         self._last_5m_eval_bucket: Dict[str, datetime] = {}    # trade_id/shadow_id -> last 5m bucket evaluated
         self._bootstrap_day: Optional[str] = None
         self._nse_shadow_flattened_day: Optional[str] = None
@@ -440,8 +451,50 @@ class ExpansionDaemon:
             "shadow_sessions": summarize_shadow_sessions(cfg.REPORTS_DIR, exit_day=day),
             "shadow_ghosts": summarize_shadow_ghosts(cfg.REPORTS_DIR, exit_day=day),
         }
-        out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        atomic_write_json(out_path, payload, indent=2)
         return out_path
+
+    def _refresh_broker_market_telemetry(self, now: Optional[datetime] = None) -> Dict[str, Any]:
+        """Refreshes live Upstox market timings & exchange status (read-only; returns None on error, zero fabrication)."""
+        dt = now or clock.now_ist()
+        today_iso = dt.date().isoformat()
+        timings: Optional[Any] = None
+        statuses: Dict[str, Optional[Any]] = {"NSE": None, "MCX": None}
+        try:
+            resp = self.broker_api.get_market_timings(today_iso)
+            timings = resp.get("data", resp) if isinstance(resp, dict) else resp
+        except Exception as exc:
+            log.warning("Upstox market timings fetch failed (%s); leaving None", exc)
+        for exch in ("NSE", "MCX"):
+            try:
+                sresp = self.broker_api.get_market_status(exch)
+                statuses[exch] = sresp.get("data", sresp) if isinstance(sresp, dict) else sresp
+            except Exception as exc:
+                log.warning("Upstox market status(%s) fetch failed (%s); leaving None", exch, exc)
+        self._broker_market_telemetry = {
+            "date": today_iso,
+            "timings": timings,
+            "status": statuses,
+            "last_checked_ts": dt.isoformat(),
+        }
+        return dict(self._broker_market_telemetry)
+
+    def check_brokerage_calibration(
+        self,
+        instrument_key: str,
+        quantity: int,
+        price: float,
+        *,
+        product: str = "I",
+        transaction_type: str = "BUY",
+    ) -> Optional[Dict[str, Any]]:
+        """Queries official Upstox /v2/charges/brokerage for calibration (returns None on failure, zero fabrication)."""
+        try:
+            resp = self.broker_api.get_brokerage(instrument_key, quantity, product, transaction_type, price)
+            return resp.get("data", resp) if isinstance(resp, dict) else None
+        except Exception as exc:
+            log.warning("Upstox brokerage calibration query failed (%s): %s", instrument_key, exc)
+            return None
 
     def build_dashboard_state(self) -> Dict[str, object]:
         with self._state_lock:
@@ -609,6 +662,8 @@ class ExpansionDaemon:
                     else (m.Lane.MCX_NATGAS.value if prof_key == "NATGASMINI" else m.Lane.NSE_STOCKS.value)
                 )
                 umicro = self.md.microstructure(ukey)
+                fkey_sym = self._symbol_to_futkey.get(sym)
+                fmicro = self.md.microstructure(fkey_sym) if fkey_sym else umicro
                 gate_prox = self._compute_gate_proximity(prof, sym, snap, ltp, now_ist, market_closed)
                 row = {
                     "symbol": sym,
@@ -626,7 +681,9 @@ class ExpansionDaemon:
                     "ofi_z": 0.0 if market_closed else round(umicro.ofi_z, 2),
                     "micro_skew": 0.0 if market_closed else round(umicro.micro_skew_avg, 2),
                     "tape_delta_60s": 0.0 if market_closed else round(umicro.tape_delta_60s, 0),
-                    "oi_delta_5m": 0.0 if market_closed else round(umicro.oi_delta_5m, 0),
+                    "oi_delta_5m": 0.0 if market_closed else round(fmicro.oi_delta_5m, 0),
+                    "fut_oi_delta_15m": None if market_closed else fmicro.oi_delta_15m,
+                    "oi_regime": None if market_closed else fmicro.oi_regime,
                     "er_13": 0.0 if market_closed else round(snap.er_13, 2),
                     "adx14": 0.0 if market_closed else round(snap.adx14, 1),
                     "atr14": 0.0 if market_closed else round(snap.atr14, 2),
@@ -667,6 +724,8 @@ class ExpansionDaemon:
                     "micro_skew": 0.0,
                     "tape_delta_60s": 0.0,
                     "oi_delta_5m": 0.0,
+                    "fut_oi_delta_15m": None,
+                    "oi_regime": None,
                     "er_13": 0.0,
                     "adx14": 0.0,
                     "atr14": 0.0,
@@ -722,6 +781,8 @@ class ExpansionDaemon:
             "tick_age_sec": tick_age,
             "feed_diagnostics": self.feed.diagnostics(),
             "cache_status": self.resolver.cache_status(),
+            "broker_market_telemetry": dict(self._broker_market_telemetry),
+            "nse_futures_subscribed": len(self._symbol_to_futkey),
             "tickers": tickers,
             "radar": radar,
             "open_positions": open_list,
@@ -784,6 +845,7 @@ class ExpansionDaemon:
             lane_pause_handler=self.toggle_lane_pause,
             flatten_handler=self.manual_flatten_position,
             flatten_all_handler=self.manual_flatten_all,
+            state_lock=self._state_lock,
         )
         th = threading.Thread(
             target=lambda: app.run(
@@ -803,14 +865,22 @@ class ExpansionDaemon:
         trades_file = cfg.REPORTS_DIR / "trades.jsonl"
         if not trades_file.is_file():
             return 0
+        prev_paused = set(getattr(self.risk, "_manual_lane_paused", set()))
         self.risk = RiskManager()
         self.strategy.risk = self.risk
+        for lk in prev_paused:
+            self.risk.set_lane_paused(lk, True)
         replayed = 0
+        prior_pnl = 0.0
         for line in trades_file.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             try:
                 rec = json.loads(line)
+                exit_day = str(rec.get("exit_ts") or rec.get("entry_ts") or "")[:10]
+                if len(exit_day) == 10 and exit_day < today_iso:
+                    prior_pnl += float(rec.get("net_pnl_inr", 0.0) or 0.0)
+                    continue
                 if not str(rec.get("exit_ts", "")).startswith(today_iso):
                     continue
                 lane = m.Lane(rec["lane"])
@@ -846,6 +916,7 @@ class ExpansionDaemon:
                 replayed += 1
             except Exception as exc:
                 log.warning("Skipping malformed trades.jsonl row during risk restore: %s", exc)
+        self.risk.set_prior_realized_pnl(prior_pnl)
         return replayed
 
     def _bootstrap_instruments_and_candles(self) -> tuple[List[str], List[str]]:
@@ -858,12 +929,14 @@ class ExpansionDaemon:
         self.resolver.refresh_holidays_from_upstox()
         n_rec = self.resolver.refresh_bod_master()
         self.resolver.refresh_ban_and_earnings()
+        self._refresh_broker_market_telemetry(now_ist)
 
         nse_open = not self.resolver.is_exchange_holiday(today, "NSE_FO")
         mcx_open = not self.resolver.is_exchange_holiday(today, "MCX_FO")
 
         new_underlying_map: Dict[str, tuple[str, str]] = {}
         new_symbol_to_ukey: Dict[str, str] = {}
+        new_symbol_to_futkey: Dict[str, str] = {}
         sub_keys: List[str] = [cfg.NIFTY_SPOT_KEY]
         stock_prof = cfg.PROFILES["NSE_STOCK"]
         stf = stock_prof.signal_timeframe_min
@@ -879,6 +952,11 @@ class ExpansionDaemon:
                 new_underlying_map[ekey] = ("NSE_STOCK", sym)
                 new_symbol_to_ukey[sym] = ekey
                 sub_keys.append(ekey)
+                nse_fut = self.resolver.nearest_future(sym, as_of=today, min_dte=1)
+                if nse_fut:
+                    _, nse_fkey, _, _, _ = nse_fut
+                    new_symbol_to_futkey[sym] = nse_fkey
+                    sub_keys.append(nse_fkey)
                 stock_entries.append((sym, ekey))
                 fetch_specs.append((ekey, "minutes", "1", 1))
                 fetch_specs.append((ekey, "minutes", str(stf), 5 if stf == 5 else 7))
@@ -893,6 +971,7 @@ class ExpansionDaemon:
                 sym_name = mcx_sym if prof_key == "CRUDEOIL" else "NATGASMINI"
                 new_underlying_map[fkey] = (prof_key, sym_name)
                 new_symbol_to_ukey[sym_name] = fkey
+                new_symbol_to_futkey[sym_name] = fkey
                 sub_keys.append(fkey)
                 mtf = prof.signal_timeframe_min
                 need_60m = prof.require_daily_trend or (
@@ -920,6 +999,7 @@ class ExpansionDaemon:
             self._bootstrap_day = today_iso
             self._underlying_map = new_underlying_map
             self._symbol_to_ukey = new_symbol_to_ukey
+            self._symbol_to_futkey = new_symbol_to_futkey
             loaded_pos = self.positions.load_open_positions()
             replayed = self._restore_risk_from_trades_ledger(today_iso)
             self.execution.prune_old_orders(today)
@@ -1086,10 +1166,11 @@ class ExpansionDaemon:
 
     def _evaluate_5m_clock_guards(self, now: datetime) -> None:
         """Phase 4 fix #1: Drives PositionManager & ShadowLab on_5m_bar_close on the 5m clock
-        so illiquid options with zero prints cannot bypass EXIT_DEAD_TRADE, EXIT_IV_CRUSH_STALL, or EXIT_STALL_TIME."""
+        so illiquid options with zero prints cannot bypass EXIT_DEAD_TRADE, EXIT_IV_CRUSH_STALL, or EXIT_STALL_TIME.
+        Requires >=240s elapsed since entry before first bar increment so late-bucket entries are not penalized."""
         bucket = now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
         for tid, pos in list(self.positions.open_positions.items()):
-            if bucket <= pos.entry_ts:
+            if bucket <= pos.entry_ts or (now - pos.entry_ts).total_seconds() < 240.0:
                 continue
             if self._last_5m_eval_bucket.get(tid) == bucket:
                 continue
@@ -1102,7 +1183,7 @@ class ExpansionDaemon:
                 self._execute_exit(tid, rsn, now)
 
         for sid, sp in list(self.shadow_lab.open_shadows.items()):
-            if bucket <= sp.entry_ts:
+            if bucket <= sp.entry_ts or (now - sp.entry_ts).total_seconds() < 240.0:
                 continue
             if self._last_5m_eval_bucket.get(sid) == bucket:
                 continue
@@ -1146,9 +1227,15 @@ class ExpansionDaemon:
                             u_ltp = u_q.ltp if u_q and u_q.is_fresh(now, cfg.MAX_FEED_AGE_SEC) else 0.0
                             opt_micro = self.md.microstructure(pos.contract.instrument_key)
                             sized_bid = book_price(quote, pos.contract, m.OrderSide.SELL, pos.lots)
-                            eval_bid = quote.bid if quote.bid > 0 else (sized_bid or quote.ltp)
+                            eval_bid = sized_bid if (sized_bid is not None and sized_bid > 0) else (quote.bid if quote.bid > 0 else quote.ltp)
                             rsn = pos.pending_exit_reason or self.positions.on_tick(
-                                tid, eval_bid, u_ltp, now, opt_micro=opt_micro, executable_bid=sized_bid or 0.0
+                                tid,
+                                eval_bid,
+                                u_ltp,
+                                now,
+                                opt_micro=opt_micro,
+                                executable_bid=sized_bid or 0.0,
+                                count_underlying_breach=not bool(u_key and u_key in self._subscribed_keys),
                             )
                             if rsn:
                                 self._execute_exit(tid, rsn, now)
@@ -1164,12 +1251,15 @@ class ExpansionDaemon:
                                 )
                                 opt_q = self.md.latest_quote(pos.contract.instrument_key)
                                 ref_bid = (opt_q.bid if (opt_q and opt_q.bid > 0) else pos.last_live_bid) or pos.entry_fill
+                                prev_u_breach = pos.u_sl_breach_ticks
                                 if u_breached and ref_bid < pos.entry_fill:
                                     pos.u_sl_breach_ticks += 1
                                     if pos.u_sl_breach_ticks >= 2:
                                         self._execute_exit(tid, "EXIT_UNDERLYING_SL", now)
                                 else:
                                     pos.u_sl_breach_ticks = 0
+                                if pos.u_sl_breach_ticks != prev_u_breach and tid in self.positions.open_positions:
+                                    self.positions.persist_open_positions()
 
                     # 1b. Manage open Shadow Lab positions (with opt_micro for OFI exit parity)
                     shadow_bid = 0.0
@@ -1182,7 +1272,7 @@ class ExpansionDaemon:
                                 u_q = self.md.latest_quote(u_key)
                                 u_ltp_sh = u_q.ltp if u_q and u_q.is_fresh(now, cfg.MAX_FEED_AGE_SEC) else 0.0
                                 sized_sh = book_price(quote, sp.contract, m.OrderSide.SELL, 1)
-                                shadow_bid = quote.bid if quote.bid > 0 else (sized_sh or quote.ltp or 0.0)
+                                shadow_bid = sized_sh if (sized_sh is not None and sized_sh > 0) else (quote.bid if quote.bid > 0 else (quote.ltp or 0.0))
                                 sh_micro = self.md.microstructure(sp.contract.instrument_key)
                                 break
                         closed_sh = self.shadow_lab.on_tick(quote.instrument_key, shadow_bid, u_ltp_sh, now, opt_micro=sh_micro)
@@ -1193,9 +1283,18 @@ class ExpansionDaemon:
                     if self.shadow.has_pending_for(quote.instrument_key):
                         pv_bid = quote.bid if quote.bid > 0 else (quote.ltp or 0.0)
                         if pv_bid > 0:
-                            self.shadow.on_tick(quote.instrument_key, pv_bid, now)
+                            pv_u_ltp = 0.0
+                            for pv in self.shadow.pending_variants.values():
+                                if pv.contract_key == quote.instrument_key:
+                                    pv_ukey = self._symbol_to_ukey.get(pv.symbol, "")
+                                    pv_uq = self.md.latest_quote(pv_ukey)
+                                    if pv_uq and pv_uq.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
+                                        pv_u_ltp = pv_uq.ltp
+                                    break
+                            self.shadow.on_tick(quote.instrument_key, pv_bid, now, underlying_ltp=pv_u_ltp)
 
-                    # 1c. Zero-Lag Intrabar Early-Ignition (Primary + Shadow Lab)
+                    # 1c. Proactive strike pre-subscription when spot drifts into an unsubscribed strike step
+                    # (OFI_EARLY_IGNITION intrabar trigger purged — closed 5m bars only)
                     trade_age = (now - quote.trade_ts).total_seconds()
                     if (
                         quote.instrument_key in self._underlying_map
@@ -1205,55 +1304,17 @@ class ExpansionDaemon:
                         and 0 < quote.bid <= quote.ask
                     ):
                         u_prof_key, u_sym = self._underlying_map[quote.instrument_key]
-                        p_ev, p_sig, p_verdict = self.strategy.evaluate_intrabar_ignition(
-                            profile_key=u_prof_key,
-                            symbol=u_sym,
-                            underlying_key=quote.instrument_key,
-                            quote=quote,
-                            now=now,
-                            ws_connected=self.feed.connected,
-                            last_tick_ts=self.feed.last_tick_ts,
-                            open_positions=self.positions.open_positions,
-                            feed_paused=self.feed_paused,
-                        )
-                        if p_ev is not None and p_ev.reason_code in ("OPT_QUOTE_STALE", "NO_QUOTE"):
-                            u_prof = cfg.PROFILES[u_prof_key]
-                            u_exp = self.resolver.nearest_valid_expiry(u_sym, u_prof.min_dte_trading_days, now.date())
-                            if u_exp is not None:
-                                for opt_side in (m.Side.CE, m.Side.PE):
-                                    for oc in self.resolver.resolve_strikes(u_sym, quote.ltp, opt_side, u_exp):
-                                        if oc is not None and oc.instrument_key not in self._subscribed_keys:
-                                            self._subscribed_keys.add(oc.instrument_key)
-                                            self.md.ensure_series(oc.instrument_key, 5)
-                                            sub_to_add.append(oc.instrument_key)
-                        if p_sig is not None and p_verdict is not None and p_verdict.approved:
-                            pq = self.md.latest_quote(p_sig.contract.instrument_key)
-                            if pq is not None:
-                                fill = self.execution.submit_paper_order(
-                                    lane=p_sig.lane,
-                                    profile=cfg.PROFILES[u_prof_key],
-                                    symbol=p_sig.symbol,
-                                    contract=p_sig.contract,
-                                    order_side=m.OrderSide.BUY,
-                                    lots=p_verdict.lots,
-                                    quote=pq,
-                                    now=now,
-                                )
-                                if fill.filled_lots:
-                                    self.positions.open_position(p_sig, fill)
-                                    self.md.ensure_series(p_sig.contract.instrument_key, 5)
-                                    sub_to_add.append(p_sig.contract.instrument_key)
-                                    log.info("OPENED PAPER [OFI_IGNITION] %s %s @ %.2f (%dL)", p_sig.symbol, p_sig.contract.trading_symbol, fill.fill_price, p_verdict.lots)
+                        u_prof = cfg.PROFILES[u_prof_key]
+                        u_exp = self.resolver.nearest_valid_expiry(u_sym, u_prof.min_dte_trading_days, now.date())
+                        if u_exp is not None and quote.ltp > 0:
+                            for opt_side in (m.Side.CE, m.Side.PE):
+                                for oc in self.resolver.resolve_strikes(u_sym, quote.ltp, opt_side, u_exp):
+                                    if oc is not None and oc.instrument_key not in self._subscribed_keys:
+                                        self._subscribed_keys.add(oc.instrument_key)
+                                        self.md.ensure_series(oc.instrument_key, 5)
+                                        sub_to_add.append(oc.instrument_key)
 
-                        ign_sp = self.shadow_lab.evaluate_intrabar_ignition(
-                            u_prof_key, u_sym, quote.instrument_key, quote, self.md, self.resolver, now
-                        )
-                        if ign_sp is not None and ign_sp.contract.instrument_key not in self._subscribed_keys:
-                            self._subscribed_keys.add(ign_sp.contract.instrument_key)
-                            self.md.ensure_series(ign_sp.contract.instrument_key, 5)
-                            sub_to_add.append(ign_sp.contract.instrument_key)
-
-                    # 2. Handle completed 5m/15m bars
+                    # 2. Handle completed 5m/15m bars (strictly closed bars — rolling_5m_bar purged)
                     has_5m_close = {b.instrument_key for b in closed_bars if b.timeframe_min == 5}
                     if has_5m_close:
                         self._evaluate_5m_clock_guards(now)
@@ -1265,14 +1326,9 @@ class ExpansionDaemon:
                                 continue
                             prof_key, sym = self._underlying_map[bar.instrument_key]
                             prof = cfg.PROFILES[prof_key]
+                            if bar.timeframe_min != prof.signal_timeframe_min:
+                                continue
                             eval_bar = bar
-                            if bar.timeframe_min == 1:
-                                if prof.signal_timeframe_min != 5 or bar.instrument_key in has_5m_close:
-                                    continue
-                                rbar = self.md.rolling_5m_bar(bar.instrument_key)
-                                if rbar is None:
-                                    continue
-                                eval_bar = rbar
                             exp = self.resolver.nearest_valid_expiry(sym, prof.min_dte_trading_days, now.date())
                             if exp is not None:
                                 for opt_side in (m.Side.CE, m.Side.PE):
@@ -1297,7 +1353,7 @@ class ExpansionDaemon:
                                         sub_to_add.append(sp.contract.instrument_key)
 
                             # Primary Paper Strategy + Pillar B Blocked-Filter Ghosts
-                            ev, sig, verdict = self.strategy.evaluate_bar_close(
+                            _ev, sig, verdict = self.strategy.evaluate_bar_close(
                                 profile_key=prof_key,
                                 symbol=sym,
                                 underlying_key=bar.instrument_key,
@@ -1307,6 +1363,7 @@ class ExpansionDaemon:
                                 last_tick_ts=self.feed.last_tick_ts,
                                 open_positions=self.positions.open_positions,
                                 feed_paused=self.feed_paused,
+                                fut_key=self._symbol_to_futkey.get(sym),
                             )
                             if sig is not None and verdict is not None and verdict.approved:
                                 q = self.md.latest_quote(sig.contract.instrument_key)
@@ -1356,6 +1413,7 @@ class ExpansionDaemon:
                         log.warning("Holiday refresh warning: %s", exc)
                     if is_trading_day(now, self.resolver):
                         log.info("Trading day %s active; refreshing BOD master, candles, and subscriptions", today_iso)
+                        self._bootstrapping = True
                         try:
                             sub_keys, stale_keys = await asyncio.to_thread(self._bootstrap_instruments_and_candles)
                             if stale_keys:
@@ -1363,6 +1421,8 @@ class ExpansionDaemon:
                             await self.feed.subscribe(sub_keys, mode="full")
                         except Exception as exc:
                             log.error("Daily rollover bootstrap failed: %s", exc)
+                        finally:
+                            self._bootstrapping = False
 
                 with self._state_lock:
                     # 5m clock-driven dead-trade / IV-crush / stall guard

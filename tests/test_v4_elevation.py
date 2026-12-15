@@ -96,7 +96,7 @@ class TestV4Elevation(unittest.TestCase):
     # PHASE 2: 1-FILE SSOT CONTROL PLANE & SHARED CLOCK
     # =========================================================================
     def test_core_config_dynamic_proxy_and_clock_helpers(self) -> None:
-        self.assertEqual(cfg.STRATEGY_VERSION, "v4.0")
+        self.assertEqual(cfg.STRATEGY_VERSION, "v4.1")
         self.assertTrue(cfg.DAEMON_STANDBY_24X7)
         self.assertEqual(cfg.MCX_CRUDE_MORNING_CAP_RS, 30_000.0)
         self.assertEqual(cfg.MCX_NATGAS_MORNING_CAP_RS, 20_000.0)
@@ -116,7 +116,7 @@ class TestV4Elevation(unittest.TestCase):
         ng_prof = cfg.PROFILES["NATGASMINI"]
         # freeze_qty=500 units with lot_size=250 -> max 2 lots even if risk budget allows 3!
         ng_c = m.Contract("NATGASMINI", "MCX_FO", "MCX_FO|NG_FRZ", "NG295CE", m.Side.CE, 295.0, date(2026, 12, 23), 250, 0.05, freeze_qty=500)
-        sig = m.Signal("S_FRZ", m.Lane.MCX_NATGAS, "NATGASMINI", "NATGASMINI", m.Side.CE, now, 295.0, 2.0, "DONCHIAN_5M", ng_c, 25.0, 0.5, 2.5, 291.0)
+        sig = m.Signal("S_FRZ", m.Lane.MCX_NATGAS, "NATGASMINI", "NATGASMINI", m.Side.CE, now, 295.0, 2.0, "DONCHIAN_5M", ng_c, 25.0, 0.5, 3.0, 291.0)
         v = rm.evaluate(sig, ng_prof, {}, 75.0, now)
         self.assertTrue(v.approved)
         self.assertEqual(v.lots, 2)
@@ -177,19 +177,19 @@ class TestV4Elevation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             rdir = Path(td)
             pm = PositionManager(reports_dir=rdir)
-            c = m.Contract("ICICIBANK", "NSE_FO", "NSE_FO|ICICI_PERS", "ICICI1670PE", m.Side.PE, 1670.0, date(2026, 12, 29), 700, 0.05)
-            now = datetime(2026, 12, 9, 10, 30, tzinfo=clock.IST)
-            sig = m.Signal("S_PERS", m.Lane.NSE_STOCKS, "NSE_STOCK", "ICICIBANK", m.Side.PE, now, 1665.0, 5.0, "OFI_EARLY_IGNITION", c, 25.0, -0.45, 2.0, 1672.5)
-            fill = m.FillEvent("O_P", "T_P", m.Lane.NSE_STOCKS, "ICICIBANK", c, m.OrderSide.BUY, 1, 25.0, 40.0, now)
+            # Use CRUDEOIL (opt_stop_confirm_ticks=3) to verify multi-tick breach persistence across restart
+            c = m.Contract("CRUDEOIL", "MCX_FO", "MCX_FO|CRD_PERS", "CRUDE6000CE", m.Side.CE, 6000.0, date(2026, 12, 29), 100, 0.10)
+            now = datetime(2026, 12, 9, 18, 30, tzinfo=clock.IST)
+            sig = m.Signal("S_PERS", m.Lane.MCX_CRUDE, "CRUDEOIL", "CRUDEOIL", m.Side.CE, now, 6000.0, 20.0, "DONCHIAN_5M", c, 100.0, 0.50, 10.0, 5970.0)
+            fill = m.FillEvent("O_P", "T_P", m.Lane.MCX_CRUDE, "CRUDEOIL", c, m.OrderSide.BUY, 1, 100.0, 40.0, now)
             pos = pm.open_position(sig, fill)
-            # Trigger 2 minor breach ticks (initial SL = 23.00)
-            self.assertIsNone(pm.on_tick(pos.trade_id, 22.95, 1666.0, now + timedelta(seconds=1)))
-            self.assertIsNone(pm.on_tick(pos.trade_id, 22.95, 1666.0, now + timedelta(seconds=2)))
-            self.assertEqual(pos.sl_breach_ticks, 2)
+            # Trigger 1 minor breach tick (CRUDEOIL opt_stop_confirm_ticks=2 -> 1 tick holds & persists)
+            self.assertIsNone(pm.on_tick(pos.trade_id, 89.90, 5995.0, now + timedelta(seconds=1)))
+            self.assertEqual(pos.sl_breach_ticks, 1)
 
             pm2 = PositionManager(reports_dir=rdir)
             self.assertEqual(pm2.load_open_positions(), 1)
-            self.assertEqual(pm2.open_positions[pos.trade_id].sl_breach_ticks, 2)
+            self.assertEqual(pm2.open_positions[pos.trade_id].sl_breach_ticks, 1)
 
     def test_shadow_lab_hard_profit_target_and_1tick_profit_lock_parity(self) -> None:
         with tempfile.TemporaryDirectory() as td:

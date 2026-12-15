@@ -26,6 +26,7 @@ from flask import Flask, Response, jsonify, render_template, request
 
 from core import clock
 from core import config as cfg
+from core.io_utils import append_jsonl_locked, atomic_write_json, atomic_write_text
 from core import models as m
 from dashboard.analytics import (
     compute_breakdown_matrices,
@@ -42,6 +43,7 @@ from dashboard.filter_governance import (
     graduate_experiment,
     load_experiments,
     record_filter_change_experiments,
+    save_experiments,
 )
 from execution.execution_engine import compute_order_charges
 from execution.risk_manager import RiskManager
@@ -53,6 +55,20 @@ ROOT_DIR = DASH_DIR.parent
 log = logging.getLogger("mcx_dashboard")
 IST = clock.IST
 _CODE_WATCH_EXCLUDES = {"MarketDataFeed_pb2.py"}
+_PARSE_ERRORS_LOCK = threading.Lock()
+_PARSE_ERRORS = 0
+
+
+def _record_parse_error(path: Path, exc: Exception) -> None:
+    global _PARSE_ERRORS
+    with _PARSE_ERRORS_LOCK:
+        _PARSE_ERRORS += 1
+    log.debug("Malformed JSONL row in %s: %s", path.name, exc)
+
+
+def get_parse_errors() -> int:
+    with _PARSE_ERRORS_LOCK:
+        return int(_PARSE_ERRORS)
 
 # 1-Month Paper -> Live Go/No-Go Promotion Criteria
 GONOGO_MIN_TRADES = 50
@@ -93,7 +109,8 @@ def _read_jsonl_all(path: Path) -> List[Dict[str, Any]]:
             continue
         try:
             out.append(json.loads(ln))
-        except Exception:
+        except Exception as exc:
+            _record_parse_error(path, exc)
             continue
     return out
 
@@ -104,9 +121,12 @@ def _read_jsonl_tail(path: Path, limit: int = 50) -> List[Dict[str, Any]]:
     lines = path.read_text(encoding="utf-8").splitlines()[-limit:]
     out: List[Dict[str, Any]] = []
     for ln in reversed(lines):
+        if not ln.strip():
+            continue
         try:
             out.append(json.loads(ln))
-        except Exception:
+        except Exception as exc:
+            _record_parse_error(path, exc)
             continue
     return out
 
@@ -932,13 +952,14 @@ def _compute_capital_summary(
         session_pool_display = f"{pool_k} Shared"
         session_pool_sub = f"MCX: Crude ≤{crude_k} · Gas ≤{ng_k} · NSE off"
 
-    max_acct_loss = float(cfg.ACCOUNT_MAX_DAILY_LOSS_RS)
+    max_acct_loss = cfg.compute_account_max_daily_loss_rs(starting_capital)
     loss_used = abs(min(0.0, today_realised_pnl))
     account_loss_remaining_rs = round(max(0.0, max_acct_loss - loss_used), 2)
     account_loss_used_pct = round(min(100.0, (loss_used / max(1.0, max_acct_loss)) * 100.0), 1)
 
     return {
         "base_capital": base_capital,
+        "account_max_daily_loss_pct": round(float(getattr(cfg, "ACCOUNT_MAX_DAILY_LOSS_PCT", 0.08)) * 100.0, 2),
         "account_max_daily_loss_rs": round(max_acct_loss, 2),
         "account_loss_remaining_rs": account_loss_remaining_rs,
         "account_loss_used_pct": account_loss_used_pct,
@@ -1004,6 +1025,7 @@ def _filter_trades(rows: List[Dict[str, Any]], args: Dict[str, str]) -> List[Dic
 
 _EDITABLE_SCALARS = {
     "ACCOUNT_CAPITAL_RS": float,
+    "ACCOUNT_MAX_DAILY_LOSS_PCT": float,
     "ACCOUNT_MAX_DAILY_LOSS_RS": float,
     "MCX_CRUDE_MORNING_CAP_RS": float,
     "MCX_NATGAS_MORNING_CAP_RS": float,
@@ -1067,7 +1089,15 @@ def _render_updated_params_source(orig_src: str, updates: Dict[str, Any]) -> str
         if name not in _EDITABLE_SCALARS:
             continue
         caster = _EDITABLE_SCALARS[name]
-        casted = bool(val) if caster is bool else caster(val)
+        if caster is bool:
+            if isinstance(val, str):
+                casted = val.strip().lower() in ("true", "1", "yes", "on")
+            else:
+                casted = bool(val)
+        else:
+            casted = caster(val)
+            if isinstance(casted, float) and not math.isfinite(casted):
+                raise ValueError(f"Non-finite float value for {name}: {val}")
         lit = "True" if (caster is bool and casted) else ("False" if caster is bool else repr(casted))
         pattern = re.compile(rf"^({re.escape(name)}\s*(?::[^=]+)?=\s*)([^\n#]+)", re.MULTILINE)
         src, n = pattern.subn(rf"\g<1>{lit}", src, count=1)
@@ -1114,13 +1144,20 @@ def _render_updated_params_source(orig_src: str, updates: Dict[str, Any]) -> str
             new_fap_body = "\n" + "\n".join(lines_out)
             src = src[: m_fap.start(2)] + new_fap_body + src[m_fap.end(2) :]
 
-    # 3. SYMBOL_HARD_TARGET_PTS entries
-    for sym, pts in (updates.get("symbol_hard_target_pts") or {}).items():
-        pts_f = round(float(pts), 2)
-        if pts_f < 0:
-            raise ValueError(f"Negative hard target for {sym}")
-        pattern = re.compile(rf'("{re.escape(sym)}"\s*:\s*)([0-9]+(?:\.[0-9]+)?)')
-        src, _ = pattern.subn(rf"\g<1>{pts_f}", src, count=1)
+    # 3. SYMBOL_HARD_TARGET_PTS entries (scoped strictly inside SYMBOL_HARD_TARGET_PTS block)
+    if updates.get("symbol_hard_target_pts"):
+        sht_pat = re.compile(r"(SYMBOL_HARD_TARGET_PTS\s*(?::[^=]+)?=\s*\{)(.*?)(\n\})", re.DOTALL)
+        m_sht = sht_pat.search(src)
+        if m_sht:
+            sht_body = m_sht.group(2)
+            for sym, pts in (updates.get("symbol_hard_target_pts") or {}).items():
+                pts_raw = float(pts)
+                if not math.isfinite(pts_raw) or pts_raw < 0:
+                    raise ValueError(f"Invalid hard target for {sym}: {pts}")
+                pts_f = round(pts_raw, 2)
+                pattern = re.compile(rf'("{re.escape(sym)}"\s*:\s*)([0-9]+(?:\.[0-9]+)?)')
+                sht_body, _ = pattern.subn(rf"\g<1>{pts_f}", sht_body, count=1)
+            src = src[: m_sht.start(2)] + sht_body + src[m_sht.end(2) :]
 
     # 4. PROFILE_CONFIGS per-profile fields (scoped strictly inside PROFILE_CONFIGS block)
     if updates.get("profiles"):
@@ -1141,6 +1178,8 @@ def _render_updated_params_source(orig_src: str, updates: Dict[str, Any]) -> str
                         continue
                     caster = _EDITABLE_PROFILE_KEYS[field_name]
                     casted = caster(fval)
+                    if isinstance(casted, float) and not math.isfinite(casted):
+                        raise ValueError(f"Non-finite float value for {pk}.{field_name}: {fval}")
                     fpat = re.compile(rf'("{re.escape(field_name)}"\s*:\s*)([0-9eE._+-]+)')
                     blk_body, _ = fpat.subn(rf"\g<1>{repr(casted)}", blk_body, count=1)
                 pc_body = pc_body[: m_blk.start(2)] + blk_body + pc_body[m_blk.end(2) :]
@@ -1149,6 +1188,32 @@ def _render_updated_params_source(orig_src: str, updates: Dict[str, Any]) -> str
     # Verify valid Python syntax before returning
     ast.parse(src)
     return src
+
+
+def _validate_params_source(src: str) -> None:
+    """Statically parses and validates candidate trading_params.py via AST before writing to disk."""
+    tree = ast.parse(src)
+    found_dicts = set()
+    for node in tree.body:
+        target_name = None
+        value_node = None
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target_name = node.targets[0].id
+            value_node = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            target_name = node.target.id
+            value_node = node.value
+        if target_name is not None and value_node is not None:
+            for sub in ast.walk(value_node):
+                if isinstance(sub, ast.Name) and sub.id.lower() in ("nan", "inf"):
+                    raise ValueError(f"Non-finite identifier {sub.id!r} in {target_name}")
+            if target_name in ("PROFILE_CONFIGS", "FILTER_ACTION", "SYMBOL_HARD_TARGET_PTS"):
+                if not isinstance(value_node, ast.Dict):
+                    raise ValueError(f"Candidate trading_params.py {target_name} must be a dict literal")
+                found_dicts.add(target_name)
+    for req_dict in ("PROFILE_CONFIGS", "FILTER_ACTION", "SYMBOL_HARD_TARGET_PTS"):
+        if req_dict not in found_dicts:
+            raise ValueError(f"Candidate trading_params.py missing dict {req_dict}")
 
 
 def _list_checkpoints(rdir: Path) -> List[Dict[str, Any]]:
@@ -1197,18 +1262,14 @@ def _dismiss_quant_brief_key(rdir: Path, version_key: str) -> List[str]:
         keys.append(version_key)
     keys = keys[-100:]
     state_file = bdir / ".read_state.json"
-    tmp = state_file.with_suffix(".json.tmp")
-    tmp.write_text(
-        json.dumps(
-            {
-                "dismissed_keys": keys,
-                "updated_at": clock.now_ist().isoformat(),
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
+    atomic_write_json(
+        state_file,
+        {
+            "dismissed_keys": keys,
+            "updated_at": clock.now_ist().isoformat(),
+        },
+        indent=2,
     )
-    os.replace(tmp, state_file)
     return keys
 
 
@@ -1370,6 +1431,7 @@ def _calc_trade_slice_stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     peak_r = 0.0
     max_dd_inr = 0.0
     max_dd_r = 0.0
+    win_gross_pnl = 0.0
 
     for t in chrono:
         g = float(t.get("gross_pnl_inr", 0.0) or 0.0)
@@ -1388,6 +1450,7 @@ def _calc_trade_slice_stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         if npnl > 0:
             wins += 1
             gross_wins += npnl
+            win_gross_pnl += g if g > 0 else (npnl + ch)
         elif npnl < 0:
             gross_losses += abs(npnl)
             neg_inr_sq.append(npnl * npnl)
@@ -1425,8 +1488,8 @@ def _calc_trade_slice_stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     rest = sum(nets[top_k:])
     exp_r = sum_r / n
     pf = (gross_wins / gross_losses) if gross_losses > 0 else (99.0 if gross_wins > 0 else 0.0)
-    fee_drag = (charges / gross * 100.0) if gross > 0 else 0.0
-    acct_cap = max(1.0, float(getattr(cfg, "ACCOUNT_MAX_DAILY_LOSS_RS", 150000.0) or 150000.0))
+    fee_drag = (charges / win_gross_pnl * 100.0) if win_gross_pnl > 0 else 0.0
+    acct_cap = max(1.0, float(cfg.compute_account_max_daily_loss_rs()))
     max_dd_pct_cap = (max_dd_inr / acct_cap) * 100.0
     peak_giveback_inr = max(0.0, peak_inr - net) if peak_inr > 0 else 0.0
     peak_giveback_pct = (peak_giveback_inr / peak_inr * 100.0) if peak_inr > 0 else 0.0
@@ -1446,7 +1509,7 @@ def _calc_trade_slice_stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "gross_pnl_inr": round(gross, 2),
         "charges_inr": round(charges, 2),
         "net_pnl_inr": round(net, 2),
-        "fee_drag_pct": round(fee_drag, 1),
+        "fee_drag_pct": round(fee_drag, 2),
         "fee_per_trade_inr": round(charges / n, 1),
         "sum_net_r": round(sum_r, 2),
         "expectancy_r": round(exp_r, 3),
@@ -1974,6 +2037,7 @@ def create_app(
     lane_pause_handler: Optional[Callable[[str, bool], Dict[str, Any]]] = None,
     flatten_handler: Optional[Callable[[str, str], Dict[str, Any]]] = None,
     flatten_all_handler: Optional[Callable[[str], Dict[str, Any]]] = None,
+    state_lock: Optional[threading.RLock] = None,
 ) -> Flask:
     """Creates the local Flask 6-tab Decision-Cockpit dashboard app."""
     rdir = reports_dir or cfg.REPORTS_DIR
@@ -1992,12 +2056,17 @@ def create_app(
         resp.headers.setdefault("X-Frame-Options", "DENY")
         resp.headers.setdefault(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; object-src 'none'",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'",
         )
         return resp
 
-    # Shared 1.5s cached state builder (eliminates per-second per-client disk scans)
+    # Shared 1.5s cached state builder with single-flight build lock & SSE client cap
     _cache_lock = threading.Lock()
+    _build_lock = threading.Lock()
+    _sse_lock = threading.Lock()
+    _sse_clients = 0
+    _MAX_SSE_CLIENTS = 16
+    _config_lock = state_lock or cfg.PARAMS_LOCK
     _state_cache: Dict[str, Any] = {"ts": 0.0, "data": None}
     _gov_cache: Dict[str, Any] = {"sync_key": "", "alerts": [], "active_experiments": {}}
 
@@ -2037,84 +2106,95 @@ def create_app(
         with _cache_lock:
             if (not force) and _state_cache["data"] is not None and (now_m - _state_cache["ts"] < 1.5):
                 return _state_cache["data"]
-        st = dict(state_provider())
-        if "open_positions" not in st or st["open_positions"] is None:
-            st["open_positions"] = _load_open_positions_from_file(rdir)
-        if "open_shadows" not in st or st["open_shadows"] is None:
-            st["open_shadows"] = _load_open_shadows_from_file(rdir)
-            st["open_shadows_count"] = len(st["open_shadows"])
-        else:
-            st.setdefault("open_shadows_count", len(st["open_shadows"]))
-        if not st.get("lane_status"):
-            st["lane_status"] = _build_lane_status_from_trades(rdir, open_positions=st.get("open_positions", []))
-        if "lane_pnl" not in st or not isinstance(st["lane_pnl"], dict):
-            st["lane_pnl"] = {
-                k: float(v.get("day_pnl_inr", 0.0))
-                for k, v in st["lane_status"].items()
-                if isinstance(v, dict)
-            }
-        st.setdefault("tickers", [])
-        st.setdefault("radar", [])
-        st.setdefault("filter_action", dict(cfg.FILTER_ACTION))
-        st.setdefault("filter_action_by_profile", dict(cfg.FILTER_ACTION_BY_PROFILE))
-        st.setdefault("shadow_strategies_by_profile", {k: list(v) for k, v in cfg.SHADOW_STRATEGIES_BY_PROFILE.items()})
-        st["capital"] = _compute_capital_summary(rdir, st.get("open_positions", []))
-        st.setdefault("market_closed", st["capital"]["market_closed"])
-        st.setdefault("token_expiry_iso", clock.next_token_expiry_ist().isoformat())
-        st.setdefault("token_expiry_sec", int(clock.seconds_until_token_expiry()))
-        st["profiles_summary"] = _build_profiles_summary()
-        st["symbol_hard_target_pts"] = dict(cfg.SYMBOL_HARD_TARGET_PTS)
-        st["recent_alerts"] = _read_deduped_alerts_tail(rdir / "daemon_alerts.jsonl", 25)
-        sync_parts = []
-        for fn in ("trades.jsonl", "shadow_trades.jsonl", "shadow_entries.jsonl", "shadow_ghosts.jsonl", "checkpoints.jsonl"):
-            fp = rdir / fn
+        with _build_lock:
+            now_m = time.monotonic()
+            with _cache_lock:
+                if (not force) and _state_cache["data"] is not None and (now_m - _state_cache["ts"] < 1.5):
+                    return _state_cache["data"]
+            st = dict(state_provider())
+            if "open_positions" not in st or st["open_positions"] is None:
+                st["open_positions"] = _load_open_positions_from_file(rdir)
+            if "open_shadows" not in st or st["open_shadows"] is None:
+                st["open_shadows"] = _load_open_shadows_from_file(rdir)
+                st["open_shadows_count"] = len(st["open_shadows"])
+            else:
+                st.setdefault("open_shadows_count", len(st["open_shadows"]))
+            if not st.get("lane_status"):
+                st["lane_status"] = _build_lane_status_from_trades(rdir, open_positions=st.get("open_positions", []))
+            if "lane_pnl" not in st or not isinstance(st["lane_pnl"], dict):
+                st["lane_pnl"] = {
+                    k: float(v.get("day_pnl_inr", 0.0))
+                    for k, v in st["lane_status"].items()
+                    if isinstance(v, dict)
+                }
+            st.setdefault("tickers", [])
+            st.setdefault("radar", [])
+            st.setdefault("filter_action", dict(cfg.FILTER_ACTION))
+            st.setdefault("filter_action_by_profile", dict(cfg.FILTER_ACTION_BY_PROFILE))
+            st.setdefault("shadow_strategies_by_profile", {k: list(v) for k, v in cfg.SHADOW_STRATEGIES_BY_PROFILE.items()})
+            st["capital"] = _compute_capital_summary(rdir, st.get("open_positions", []))
+            st.setdefault("market_closed", st["capital"]["market_closed"])
+            st.setdefault("token_expiry_iso", clock.next_token_expiry_ist().isoformat())
+            st.setdefault("token_expiry_sec", int(clock.seconds_until_token_expiry()))
+            st["profiles_summary"] = _build_profiles_summary()
+            st["symbol_hard_target_pts"] = dict(cfg.SYMBOL_HARD_TARGET_PTS)
+            st["recent_alerts"] = _read_deduped_alerts_tail(rdir / "daemon_alerts.jsonl", 25)
+            sync_parts = []
+            for fn in ("trades.jsonl", "shadow_trades.jsonl", "shadow_entries.jsonl", "shadow_ghosts.jsonl", "checkpoints.jsonl"):
+                fp = rdir / fn
+                try:
+                    s = fp.stat()
+                    sync_parts.append(f"{s.st_size}:{s.st_mtime_ns}")
+                except OSError:
+                    sync_parts.append("0:0")
             try:
-                s = fp.stat()
-                sync_parts.append(f"{s.st_size}:{s.st_mtime_ns}")
+                ps = (ROOT_DIR / "trading_params.py").stat()
+                p_part = f"{ps.st_size}:{ps.st_mtime_ns}"
             except OSError:
-                sync_parts.append("0:0")
-        try:
-            ps = (ROOT_DIR / "trading_params.py").stat()
-            p_part = f"{ps.st_size}:{ps.st_mtime_ns}"
-        except OSError:
-            p_part = "0:0"
-        try:
-            es = (rdir / "filter_experiments.json").stat()
-            p_part = f"{p_part},{es.st_size}:{es.st_mtime_ns}"
-        except OSError:
-            pass
-        sync_parts.append(p_part)
-        sync_key = "|".join(sync_parts)
-        st["advisor_sync_key"] = sync_key
-        # Cache filter governance alerts & active experiments by sync_key so SSE stays fast
-        if _gov_cache.get("sync_key") != sync_key:
+                p_part = "0:0"
             try:
-                _fg = evaluate_filter_governance(
-                    rdir,
-                    _read_jsonl_all(rdir / "trades.jsonl"),
-                    _read_jsonl_all(rdir / "shadow_ghosts.jsonl"),
-                )
-                _gov_cache["sync_key"] = sync_key
-                _gov_cache["alerts"] = _fg.get("alerts") or []
-                _gov_cache["active_experiments"] = (_fg.get("experiments") or {}).get("active") or {}
-            except Exception:
-                _gov_cache["alerts"] = []
-                _gov_cache["active_experiments"] = {}
-        st["filter_alerts"] = _gov_cache.get("alerts") or []
-        st["active_experiments"] = _gov_cache.get("active_experiments") or {}
-        st["quant_brief"] = _get_quant_brief_status(rdir)
-        st.update(_detect_code_changes(boot_mtimes, ROOT_DIR))
-        st["pid"] = os.getpid()
-        st["boot_ts"] = boot_ts
-        st["restart_supported"] = restart_handler is not None
-        st["controls_supported"] = lane_pause_handler is not None
-        st["code_freeze_until"] = str(getattr(cfg, "CODE_FREEZE_UNTIL", "") or "").strip()
-        st["freeze_active"] = bool(_active_freeze_until())
-        sanitized = _sanitize_json(st)
-        with _cache_lock:
-            _state_cache["ts"] = now_m
-            _state_cache["data"] = sanitized
-        return sanitized
+                es = (rdir / "filter_experiments.json").stat()
+                p_part = f"{p_part},{es.st_size}:{es.st_mtime_ns}"
+            except OSError:
+                pass
+            sync_parts.append(p_part)
+            sync_key = "|".join(sync_parts)
+            st["advisor_sync_key"] = sync_key
+            # Cache filter governance alerts & active experiments by sync_key so SSE stays fast
+            with _cache_lock:
+                need_gov = _gov_cache.get("sync_key") != sync_key
+            if need_gov:
+                try:
+                    _fg = evaluate_filter_governance(
+                        rdir,
+                        _read_jsonl_all(rdir / "trades.jsonl"),
+                        _read_jsonl_all(rdir / "shadow_ghosts.jsonl"),
+                    )
+                    with _cache_lock:
+                        _gov_cache["sync_key"] = sync_key
+                        _gov_cache["alerts"] = _fg.get("alerts") or []
+                        _gov_cache["active_experiments"] = (_fg.get("experiments") or {}).get("active") or {}
+                except Exception:
+                    with _cache_lock:
+                        _gov_cache["sync_key"] = sync_key
+                        _gov_cache["alerts"] = []
+                        _gov_cache["active_experiments"] = {}
+            with _cache_lock:
+                st["filter_alerts"] = _gov_cache.get("alerts") or []
+                st["active_experiments"] = _gov_cache.get("active_experiments") or {}
+            st["quant_brief"] = _get_quant_brief_status(rdir)
+            st.update(_detect_code_changes(boot_mtimes, ROOT_DIR))
+            st["pid"] = os.getpid()
+            st["boot_ts"] = boot_ts
+            st["restart_supported"] = restart_handler is not None
+            st["controls_supported"] = lane_pause_handler is not None
+            st["code_freeze_until"] = str(getattr(cfg, "CODE_FREEZE_UNTIL", "") or "").strip()
+            st["freeze_active"] = bool(_active_freeze_until())
+            sanitized = _sanitize_json(st)
+            with _cache_lock:
+                _state_cache["ts"] = time.monotonic()
+                _state_cache["data"] = sanitized
+            return sanitized
 
     @app.get("/")
     def index():
@@ -2140,6 +2220,7 @@ def create_app(
             "feed_paused": bool(st.get("feed_paused", False)),
             "open_positions": len(st.get("open_positions", [])),
             "open_shadows": int(st.get("open_shadows_count", 0)),
+            "parse_errors": get_parse_errors(),
         })
 
     @app.get("/api/state")
@@ -2148,7 +2229,14 @@ def create_app(
 
     @app.get("/api/stream")
     def api_stream():
+        nonlocal _sse_clients
+        with _sse_lock:
+            if _sse_clients >= _MAX_SSE_CLIENTS:
+                return jsonify({"ok": False, "error": "Too many concurrent SSE streams"}), 503
+            _sse_clients += 1
+
         def event_stream():
+            nonlocal _sse_clients
             last_err_log = 0.0
             try:
                 yield "retry: 2000\n\n"
@@ -2164,6 +2252,9 @@ def create_app(
                     time.sleep(1.5)
             except GeneratorExit:
                 return
+            finally:
+                with _sse_lock:
+                    _sse_clients = max(0, _sse_clients - 1)
 
         return Response(
             event_stream(),
@@ -2435,6 +2526,7 @@ def create_app(
         orig_src = params_path.read_text(encoding="utf-8")
         try:
             new_src = _render_updated_params_source(orig_src, body)
+            _validate_params_source(new_src)
         except Exception as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         if new_src == orig_src:
@@ -2447,16 +2539,16 @@ def create_app(
         backup_file = cp_dir / f"trading_params_{ts_tag}.py"
         shutil.copy2(params_path, backup_file)
 
-        tmp = params_path.with_suffix(".py.tmp")
-        tmp.write_text(new_src, encoding="utf-8")
-        os.replace(tmp, params_path)
-        try:
-            cfg.reload_params()
-            cfg.validate_config(check_env_exists=False)
-        except Exception as exc:
-            shutil.copy2(backup_file, params_path)
-            cfg.reload_params()
-            return jsonify({"ok": False, "error": f"Validation failed (rolled back): {exc}"}), 400
+        with _config_lock:
+            with cfg.PARAMS_LOCK:
+                atomic_write_text(params_path, new_src, encoding="utf-8")
+                try:
+                    cfg.reload_params()
+                    cfg.validate_config(check_env_exists=False)
+                except Exception as exc:
+                    atomic_write_text(params_path, backup_file.read_text(encoding="utf-8"), encoding="utf-8")
+                    cfg.reload_params()
+                    return jsonify({"ok": False, "error": f"Validation failed (rolled back): {exc}"}), 400
 
         exp_state = record_filter_change_experiments(
             rdir,
@@ -2473,8 +2565,7 @@ def create_app(
             "note": note,
             "backup_file": str(backup_file.relative_to(ROOT_DIR)),
         }
-        with (rdir / "checkpoints.jsonl").open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec) + "\n")
+        append_jsonl_locked(rdir / "checkpoints.jsonl", rec)
 
         with _cache_lock:
             _state_cache["ts"] = 0.0
@@ -2529,20 +2620,60 @@ def create_app(
             return jsonify({"ok": False, "error": "Invalid backup path"}), 400
         if not bpath.is_file():
             return jsonify({"ok": False, "error": "Backup file missing on disk"}), 404
+        backup_src = bpath.read_text(encoding="utf-8")
         try:
-            ast.parse(bpath.read_text(encoding="utf-8"))
+            _validate_params_source(backup_src)
         except Exception as exc:
             return jsonify({"ok": False, "error": f"Invalid backup syntax: {exc}"}), 400
         params_path = ROOT_DIR / "trading_params.py"
-        shutil.copy2(bpath, params_path)
-        cfg.reload_params()
+        prev_src = params_path.read_text(encoding="utf-8")
+        with _config_lock:
+            with cfg.PARAMS_LOCK:
+                atomic_write_text(params_path, backup_src, encoding="utf-8")
+                try:
+                    cfg.reload_params()
+                    cfg.validate_config(check_env_exists=False)
+                except Exception as exc:
+                    atomic_write_text(params_path, prev_src, encoding="utf-8")
+                    cfg.reload_params()
+                    return jsonify({"ok": False, "error": f"Rollback validation failed: {exc}"}), 400
+        # Reconcile active filter experiments created at or after the rolled-back checkpoint
+        try:
+            exp_state = load_experiments(rdir)
+            active_map = exp_state.get("active") or {}
+            history_list = exp_state.get("history") or []
+            target_ts = str(target.get("ts") or "")
+            rolled_keys = []
+            for ekey, exp in list(active_map.items()):
+                exp_cp = str(exp.get("checkpoint_id") or "")
+                exp_ts = str(exp.get("started_at") or "")
+                if exp_cp == cp_id or (exp_cp and exp_cp >= cp_id) or (target_ts and exp_ts >= target_ts):
+                    rolled_keys.append(ekey)
+            if rolled_keys:
+                now_iso = clock.now_ist().isoformat()
+                for ekey in rolled_keys:
+                    closed_exp = dict(active_map.pop(ekey))
+                    closed_exp["status"] = "ROLLED_BACK"
+                    closed_exp["ended_at"] = now_iso
+                    closed_exp["rolled_back_to"] = cp_id
+                    history_list.append(closed_exp)
+                exp_state["active"] = active_map
+                exp_state["history"] = history_list
+                save_experiments(rdir, exp_state)
+        except Exception as exc:
+            log.warning("Experiment reconciliation during rollback failed: %s", exc)
         with _cache_lock:
             _state_cache["ts"] = 0.0
+            _gov_cache["sync_key"] = ""
         return jsonify({"ok": True, "restored_id": cp_id})
 
     @app.get("/api/logs")
     def api_logs():
-        log_path = Path.home() / "Library" / "Logs" / "mcx-desk" / "mcx_daemon.log"
+        candidates = (
+            Path.home() / "Library" / "Logs" / "mcx-desk" / "mcx_daemon.log",
+            Path.home() / "Library" / "Logs" / "titanium_mcx_paper.log",
+        )
+        log_path = next((p for p in candidates if p.is_file()), candidates[0])
         lines: List[str] = []
         if log_path.is_file():
             try:

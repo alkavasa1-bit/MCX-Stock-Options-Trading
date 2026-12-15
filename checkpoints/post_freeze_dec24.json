@@ -1,0 +1,61 @@
+{
+  "note": "Post-freeze Dec 24 promotion: invert toxic SHADOW filters to LIVE, demote OVEREXTENDED, restore 9k daily loss circuit breaker, relax MCX trend-day cap",
+  "restart": true,
+  "freeze_until": "2026-12-24",
+  "evidence_basis": {
+    "live_trades_n": 107,
+    "blocked_ghosts_n": 274,
+    "filter_inversions": {
+      "VWAP_EXTENDED": "SHADOW -> LIVE (N=51, 41.2% WR, -17776.52 INR)",
+      "EVAPORATING_BID": "SHADOW -> LIVE (N=31, 35.5% WR, -12655.88 INR)",
+      "OPT_BELOW_ATP": "SHADOW -> LIVE (N=3, 0.0% WR, -5583.69 INR)",
+      "SPOOFED_BOOK": "SHADOW -> LIVE (N=15, 40.0% WR, -4926.65 INR)",
+      "OVEREXTENDED": "LIVE -> SHADOW (GHOST N=38, 55.3% WR, +392.86 INR; live reversals 75.0% WR, +2872.12 INR)"
+    },
+    "risk_gate_adjustments": {
+      "ACCOUNT_MAX_DAILY_LOSS_RS": "150000.0 -> 9000.0 (GHOST:RISK_ACCOUNT_DAILY_LOSS saved -11240.56 INR at 20.8% WR)",
+      "max_daily_trades": "CRUDEOIL/NATGASMINI 20 -> 24, NSE_STOCK 30 -> 36 (GHOST:RISK_MAX_DAILY_TRADES N=14, 64.3% WR, +8624.42 INR)"
+    }
+  },
+  "scalars": {
+    "ACCOUNT_MAX_DAILY_LOSS_RS": 9000.0
+  },
+  "filter_action": {
+    "OVEREXTENDED": "SHADOW",
+    "VWAP_EXTENDED": "LIVE",
+    "LUNCH_CHOP": "SHADOW",
+    "LOW_EFFICIENCY": "SHADOW",
+    "ADX_EXHAUSTION": "SHADOW",
+    "EVAPORATING_BID": "LIVE",
+    "SPOOFED_BOOK": "LIVE",
+    "OPT_BELOW_ATP": "LIVE"
+  },
+  "filter_action_by_profile": {
+    "CRUDEOIL": {
+      "LUNCH_CHOP": "OFF"
+    },
+    "NATGASMINI": {
+      "LUNCH_CHOP": "OFF"
+    },
+    "NSE_STOCK": {}
+  },
+  "profiles": {
+    "CRUDEOIL": {
+      "max_daily_trades": 24
+    },
+    "NATGASMINI": {
+      "max_daily_trades": 24
+    },
+    "NSE_STOCK": {
+      "max_daily_trades": 36
+    }
+  },
+  "manual_code_overrides_after_freeze": {
+    "note": "Not exposed in _EDITABLE_PROFILE_KEYS for /api/params/apply; update directly in trading_params.py after 2026-12-24 if desired",
+    "NSE_STOCK.max_trades_per_symbol_day": {
+      "from": 3,
+      "to": 5,
+      "evidence": "GHOST:RISK_SYMBOL_DAILY_CAP N=8, 62.5% WR, +5067.49 INR (+0.75R)"
+    }
+  }
+}

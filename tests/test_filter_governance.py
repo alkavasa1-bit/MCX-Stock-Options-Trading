@@ -278,8 +278,8 @@ class TestFilterGovernance(unittest.TestCase):
     def test_render_updated_params_source_filter_action_by_profile_ast_valid(self) -> None:
         sample_src = '''
 FILTER_ACTION = {
-    "VWAP_EXTENDED": "SHADOW",
-    "LOW_EFFICIENCY": "SHADOW",
+    "EVAPORATING_BID": "LIVE",
+    "OPT_BELOW_ATP": "SHADOW",
 }
 
 FILTER_ACTION_BY_PROFILE = {
@@ -294,20 +294,20 @@ FILTER_ACTION_BY_PROFILE = {
                 "filter_action_by_profile": {
                     "CRUDEOIL": {},
                     "NATGASMINI": {},
-                    "NSE_STOCK": {"LOW_EFFICIENCY": "LIVE"},
+                    "NSE_STOCK": {"OPT_BELOW_ATP": "LIVE"},
                 }
             },
         )
         tree = ast.parse(updated)
         ns: Dict[str, Any] = {}
         exec(compile(tree, "<test>", "exec"), ns)
-        self.assertEqual(ns["FILTER_ACTION_BY_PROFILE"]["NSE_STOCK"], {"LOW_EFFICIENCY": "LIVE"})
+        self.assertEqual(ns["FILTER_ACTION_BY_PROFILE"]["NSE_STOCK"], {"OPT_BELOW_ATP": "LIVE"})
         self.assertEqual(
-            effective_filter_mode("LOW_EFFICIENCY", "NSE_STOCK", ns["FILTER_ACTION"], ns["FILTER_ACTION_BY_PROFILE"]),
+            effective_filter_mode("OPT_BELOW_ATP", "NSE_STOCK", ns["FILTER_ACTION"], ns["FILTER_ACTION_BY_PROFILE"]),
             "LIVE",
         )
         self.assertEqual(
-            effective_filter_mode("LOW_EFFICIENCY", "CRUDEOIL", ns["FILTER_ACTION"], ns["FILTER_ACTION_BY_PROFILE"]),
+            effective_filter_mode("OPT_BELOW_ATP", "CRUDEOIL", ns["FILTER_ACTION"], ns["FILTER_ACTION_BY_PROFILE"]),
             "SHADOW",
         )
 

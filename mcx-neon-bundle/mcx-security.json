@@ -3,10 +3,19 @@
   "Trivy": {
     "Version": "0.77.0"
   },
-  "ReportID": "01a27674-34c2-76ba-8b6c-90085c6b187c",
-  "CreatedAt": "2026-12-15T02:57:36.898442+05:30",
+  "ReportID": "01a27ad4-171f-78a6-a836-9e38a5cc21b7",
+  "CreatedAt": "2026-12-15T23:20:49.631568+05:30",
+  "ArtifactID": "sha256:ce8167b296c0db6b3f9c10939d827a909b05d421b46c8d245886643a433fe6bc",
   "ArtifactName": ".",
-  "ArtifactType": "filesystem",
+  "ArtifactType": "repository",
+  "Metadata": {
+    "RepoURL": "https://github.com/alkavasa1-bit/MCX-Stock-Options-Trading.git",
+    "Branch": "main",
+    "Commit": "0609085ba9bedcb3cf52285b3b360378b94f032a",
+    "CommitMsg": "Initial commit: MCX \u0026 NSE Stock Options Trading Desk (v4.0)",
+    "Author": "rajvasa1989-svg \u003crajvasa1989@gmail.com\u003e",
+    "Committer": "rajvasa1989-svg \u003crajvasa1989@gmail.com\u003e"
+  },
   "Results": [
     {
       "Target": "checkpoints/2026-12-11_pre_security_hardening/requirements.txt",

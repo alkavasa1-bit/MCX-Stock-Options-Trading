@@ -11,6 +11,7 @@ import urllib.request
 
 from core.clock import IST, now_ist, today_ist
 from core import config as cfg
+from core.io_utils import atomic_write_bytes, atomic_write_json, atomic_write_text
 from core import models as m
 
 log = logging.getLogger("expansion.instrument_resolver")
@@ -188,9 +189,7 @@ class InstrumentResolver:
                     "MCX_FO": sorted(mcx_dates),
                     "dates": sorted(nse_dates | mcx_dates),
                 }
-                tmp = local_hol.with_suffix(".tmp")
-                tmp.write_text(json.dumps(stored, indent=2), encoding="utf-8")
-                tmp.replace(local_hol)
+                atomic_write_json(local_hol, stored, indent=2)
                 self._holidays_by_exchange["NSE_FO"] = {date.fromisoformat(d) for d in nse_dates}
                 self._holidays_by_exchange["MCX_FO"] = {date.fromisoformat(d) for d in mcx_dates}
                 self._holidays = self._holidays_by_exchange["NSE_FO"] | self._holidays_by_exchange["MCX_FO"]
@@ -256,6 +255,15 @@ class InstrumentResolver:
                     loaded += 1
                 continue
 
+            if seg == "NSE_FO" and itype in ("FUT", "FUTSTK") and name in target_stocks:
+                exp = _parse_expiry(row.get("expiry"))
+                if exp:
+                    lot = int(row.get("lot_size") or 1)
+                    tick = _normalize_tick_size(row.get("tick_size"), 0.05)
+                    self._futures_by_sym.setdefault(name, []).append((exp, ikey, tsym, lot, tick))
+                    loaded += 1
+                continue
+
             if seg in ("NSE_FO", "MCX_FO") and itype in ("CE", "PE"):
                 sym = name if name in target_stocks or name in target_mcx else ""
                 if not sym:
@@ -293,24 +301,28 @@ class InstrumentResolver:
         """Downloads Upstox BOD complete.json.gz once daily into local cache/ with offline fallback."""
         today = today or today_ist()
         today_file = self.cache_dir / f"bod_complete_{today.isoformat()}.json.gz"
+        records: Optional[List[Dict[str, object]]] = None
         if not today_file.is_file():
             try:
                 req = urllib.request.Request(BOD_JSON_URL, headers={"User-Agent": "Mozilla/5.0"})
                 with urllib.request.urlopen(req, timeout=30) as resp:
                     raw_gz = resp.read()
-                tmp = today_file.with_suffix(".tmp")
-                tmp.write_bytes(raw_gz)
-                tmp.replace(today_file)
+                parsed = json.loads(gzip.decompress(raw_gz).decode("utf-8"))
+                if not isinstance(parsed, list) or len(parsed) == 0:
+                    raise ValueError("Upstox BOD JSON payload is empty or not a list")
+                atomic_write_bytes(today_file, raw_gz)
+                records = parsed
                 log.info("Downloaded Upstox BOD JSON -> %s", today_file.name)
             except Exception as exc:
-                log.warning("BOD JSON download failed (%s); falling back to latest cached file", exc)
+                log.warning("BOD JSON download/validation failed (%s); falling back to latest cached file", exc)
                 cached = sorted(self.cache_dir.glob("bod_complete_*.json.gz"))
                 if not cached:
                     raise RuntimeError("No cached Upstox BOD JSON available and download failed") from exc
                 today_file = cached[-1]
 
-        with gzip.open(today_file, "rt", encoding="utf-8") as fh:
-            records = json.load(fh)
+        if records is None:
+            with gzip.open(today_file, "rt", encoding="utf-8") as fh:
+                records = json.load(fh)
         return self.load_records(records)
 
     def refresh_ban_and_earnings(self, today: Optional[date] = None) -> None:
@@ -322,7 +334,7 @@ class InstrumentResolver:
                 req = urllib.request.Request(NSE_BAN_URL, headers={"User-Agent": "Mozilla/5.0"})
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     text = resp.read().decode("utf-8", errors="ignore")
-                ban_file.write_text(text, encoding="utf-8")
+                atomic_write_text(ban_file, text, encoding="utf-8")
             except Exception as exc:
                 log.warning("NSE F&O ban fetch failed (%s); checking cache", exc)
                 cached = sorted(self.cache_dir.glob("nse_fo_ban_*.txt"))
@@ -361,8 +373,10 @@ class InstrumentResolver:
 
     def nearest_future(self, symbol: str, as_of: Optional[date] = None, min_dte: int = 2) -> Optional[Tuple[date, str, str, int, float]]:
         as_of = as_of or today_ist()
-        hols = self.holidays_for("MCX_FO")
-        for item in self._futures_by_sym.get(symbol.upper(), []):
+        sym = symbol.upper()
+        ex = "MCX_FO" if sym in ("CRUDEOIL", "CRUDEOILM", "NATURALGAS", "NATGASMINI") else "NSE_FO"
+        hols = self.holidays_for(ex)
+        for item in self._futures_by_sym.get(sym, []):
             if trading_days_between(as_of, item[0], hols) >= min_dte:
                 return item
         return None

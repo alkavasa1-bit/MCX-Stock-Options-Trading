@@ -229,8 +229,8 @@ class TestTitaniumParity(unittest.TestCase):
             self.assertEqual(len(port_json["go_no_go"]), 3)
             cfg_json = client.get("/api/config").get_json()
             self.assertTrue(cfg_json["paper_only_lock"])
-            self.assertEqual(len(cfg_json["shadow_variants"]), 6)
-            self.assertEqual(len(cfg_json["shadow_strategies"]), 13)
+            self.assertEqual(len(cfg_json["shadow_variants"]), 2)
+            self.assertEqual(len(cfg_json["shadow_strategies"]), 0)
             self.assertEqual(set(cfg_json["shadow_strategies_by_profile"].keys()), {"CRUDEOIL", "NATGASMINI", "NSE_STOCK"})
 
     def test_three_pillar_shadow_lab_and_6_exit_variants(self) -> None:
@@ -295,93 +295,32 @@ class TestTitaniumParity(unittest.TestCase):
             md.seed_bars("MCX_FO|CRUDEFUT", 15, bars, 9, 21)
             bo_bar = m.Bar("MCX_FO|CRUDEFUT", 15, now, 6008.0, 6040.0, 6006.0, 6038.0, 2200.0)
             md._series[("MCX_FO|CRUDEFUT", 15)].bars.append(bo_bar)
+            # Phase 1 disabled Pillar A shadow strategies by default
             spawned = lab.evaluate_alternative_strategies("CRUDEOIL", "CRUDEOIL", "MCX_FO|CRUDEFUT", bo_bar, md, res, now)
-            self.assertTrue(any(s.tag == "MCX_ASIA_RANGE_BO" for s in spawned))
-            # Ensure NSE strategies NEVER fire on MCX Crude
-            self.assertFalse(any(s.tag.startswith("NSE_") for s in spawned))
+            self.assertEqual(spawned, [])
 
-            # Pillar A (MCX NATGASMINI): MCX_NG_VWAP_SWEEP — 5m stop-hunt reclaim across VWAP at 19:00 IST
-            ng_now = datetime(2026, 12, 7, 19, 0, tzinfo=dmod.IST)
-            md.quotes["MCX_FO|NG250CE"] = m.Quote("MCX_FO|NG250CE", ng_now, 14.0, 13.9, 14.1,
-                                bid_depth=(m.DepthLevel(13.9, 1),), ask_depth=(m.DepthLevel(14.1, 1),), vtt=40_000, delta=0.52)
-            md.ensure_series("MCX_FO|NGFUT", 5, 9, 21)
-            ng_bars = []
-            for i in range(18):
-                bt = ng_now - timedelta(minutes=5 * (18 - i))
-                px = 252.0 if i < 12 else 248.0
-                ng_bars.append(m.Bar("MCX_FO|NGFUT", 5, bt, px - 0.3, px + 0.6, px - 0.6, px, 1000.0))
-            md.seed_bars("MCX_FO|NGFUT", 5, ng_bars, 9, 21)
-            ng_reclaim = m.Bar("MCX_FO|NGFUT", 5, ng_now, 248.5, 254.0, 248.2, 253.6, 2100.0)
-            md._series[("MCX_FO|NGFUT", 5)].bars.append(ng_reclaim)
-            ng_spawned = lab.evaluate_alternative_strategies("NATGASMINI", "NATGASMINI", "MCX_FO|NGFUT", ng_reclaim, md, res, ng_now)
-            self.assertTrue(any(s.tag == "MCX_NG_VWAP_SWEEP" for s in ng_spawned))
-
-            # Pillar A (NSE Single Stock): NSE_ORB_30M + NSE_RS_LEADER_BO + NSE_GAP_AND_GO at 10:00 IST
-            nse_now = datetime(2026, 12, 7, 10, 0, tzinfo=dmod.IST)
-            md.quotes["NSE_FO|REL1400CE"] = m.Quote("NSE_FO|REL1400CE", nse_now, 32.0, 31.9, 32.1,
-                                bid_depth=(m.DepthLevel(31.9, 500),), ask_depth=(m.DepthLevel(32.1, 500),), vtt=100_000, delta=0.55)
-            md.ensure_series(cfg.NIFTY_SPOT_KEY, 15, 9, 21)
-            nifty_bars = [
-                m.Bar(cfg.NIFTY_SPOT_KEY, 15, datetime(2026, 12, 7, 9, 15, tzinfo=dmod.IST) + timedelta(minutes=15 * i), 24000.0 + i * 5, 24015.0 + i * 5, 23995.0 + i * 5, 24010.0 + i * 5, 1000.0)
-                for i in range(4)
-            ]
-            prev_nifty = [
-                m.Bar(cfg.NIFTY_SPOT_KEY, 15, datetime(2026, 12, 4, 10, 0, tzinfo=dmod.IST) + timedelta(minutes=15 * i), 23800.0 + i * 8, 23820.0 + i * 8, 23790.0 + i * 8, 23815.0 + i * 8, 1000.0)
-                for i in range(20)
-            ]
-            md.seed_bars(cfg.NIFTY_SPOT_KEY, 15, prev_nifty + nifty_bars, 9, 21)
-
-            md.ensure_series("NSE_EQ|REL", 15, 9, 21)
-            md.set_daily_levels("NSE_EQ|REL", 1385.0, 1360.0, 1380.0, 1375.0)
-            rel_prev = [
-                m.Bar("NSE_EQ|REL", 15, datetime(2026, 12, 4, 10, 0, tzinfo=dmod.IST) + timedelta(minutes=15 * i), 1370.0, 1382.0, 1365.0, 1378.0, 1000.0)
-                for i in range(15)
-            ]
-            rel_today = [
-                m.Bar("NSE_EQ|REL", 15, datetime(2026, 12, 7, 9, 15, tzinfo=dmod.IST), 1395.0, 1402.0, 1392.0, 1399.0, 1200.0),
-                m.Bar("NSE_EQ|REL", 15, datetime(2026, 12, 7, 9, 30, tzinfo=dmod.IST), 1399.0, 1404.0, 1396.0, 1401.0, 1200.0),
-                m.Bar("NSE_EQ|REL", 15, datetime(2026, 12, 7, 9, 45, tzinfo=dmod.IST), 1401.0, 1405.0, 1398.0, 1403.0, 1200.0),
-            ]
-            md.seed_bars("NSE_EQ|REL", 15, rel_prev + rel_today, 9, 21)
-            rel_bo = m.Bar("NSE_EQ|REL", 15, nse_now, 1403.0, 1420.0, 1402.0, 1418.0, 2600.0)
-            md._series[("NSE_EQ|REL", 15)].bars.append(rel_bo)
-            nse_spawned = lab.evaluate_alternative_strategies("NSE_STOCK", "RELIANCE", "NSE_EQ|REL", rel_bo, md, res, nse_now)
-            nse_tags = {s.tag for s in nse_spawned}
-            self.assertIn("NSE_ORB_30M", nse_tags)
-            self.assertIn("NSE_RS_LEADER_BO", nse_tags)
-            self.assertIn("NSE_GAP_AND_GO", nse_tags)
-
-            # Pillar B: Blocked-filter Ghost
-            ghost = lab.spawn_blocked_ghost("OVEREXTENDED", "CRUDEOIL", "CRUDEOIL", m.Side.CE, now, 6038.0, 20.0, c, q, now)
+            # Pillar B: Blocked-filter Ghost (remains active for EVAPORATING_BID / OPT_BELOW_ATP audit)
+            ghost = lab.spawn_blocked_ghost("EVAPORATING_BID", "CRUDEOIL", "CRUDEOIL", m.Side.CE, now, 6038.0, 20.0, c, q, now)
             self.assertIsNotNone(ghost)
-            self.assertEqual(ghost.tag, "GHOST:OVEREXTENDED")
+            self.assertEqual(ghost.tag, "GHOST:EVAPORATING_BID")
 
-            # Live ticks push Crude into profit then flatten all at EOD
+            # Live ticks push Crude ghost into profit then flatten all at EOD
             lab.on_tick(c.instrument_key, 138.0, 6050.0, now + timedelta(minutes=5))
             lab.on_tick(c.instrument_key, 139.0, 6052.0, now + timedelta(minutes=6))
-            flat_time = ng_now + timedelta(minutes=10)
-            for key, old_quote in md.quotes.items():
-                md.quotes[key] = replace(old_quote, ts=flat_time)
+            flat_time = now + timedelta(minutes=15)
             md.quotes[c.instrument_key] = m.Quote(c.instrument_key, flat_time, 138.5, 138.0, 139.0,
                                                   bid_depth=(m.DepthLevel(138.0, 1),))
             n_flat = lab.flatten_all("EXIT_EOD", md, flat_time)
-            self.assertGreaterEqual(n_flat, 5)
+            self.assertEqual(n_flat, 1)
 
-            strat_sum = summarize_shadow_strategies(rdir)
-            crude_only = summarize_shadow_strategies(rdir, lane_filter="MCX_CRUDE")
             ghost_sum = summarize_shadow_ghosts(rdir)
-            self.assertIn("MCX_ASIA_RANGE_BO", strat_sum)
-            self.assertIn("MCX_NG_VWAP_SWEEP", strat_sum)
-            self.assertIn("NSE_ORB_30M", strat_sum)
-            self.assertIn("MCX_ASIA_RANGE_BO", crude_only)
-            self.assertNotIn("NSE_ORB_30M", crude_only)
-            self.assertIn("GHOST:OVEREXTENDED", ghost_sum)
-            self.assertGreater(ghost_sum["GHOST:OVEREXTENDED"]["net_pnl_inr"], 0.0)
+            self.assertIn("GHOST:EVAPORATING_BID", ghost_sum)
+            self.assertGreater(ghost_sum["GHOST:EVAPORATING_BID"]["net_pnl_inr"], 0.0)
 
-            # Pillar C: 6-variant exit counterfactuals including V4_UNIFIED_TIGHT & V5_NO_TRAIL_EOD
+            # Pillar C: 2-variant exit counterfactuals (V0_BASELINE & V1_CLASSIC_3RUNG)
             ev = ShadowEvaluator(reports_dir=rdir)
             ct = m.ClosedTrade(
-                "T_SH6", m.Lane.MCX_CRUDE, "CRUDEOIL", "CRUDEOIL", c.instrument_key, c.trading_symbol,
+                "T_SH2", m.Lane.MCX_CRUDE, "CRUDEOIL", "CRUDEOIL", c.instrument_key, c.trading_symbol,
                 m.Side.CE, 100, 1, now, now + timedelta(minutes=20), 120.0, 130.0, 15.0, "EXIT_EOD",
                 1000.0, 80.0, 920.0, 0.61, 1.5, -0.2, 4, 1,
                 tick_trail=[
@@ -393,8 +332,8 @@ class TestTitaniumParity(unittest.TestCase):
                 ],
             )
             out = ev.evaluate_closed_trade(ct)
-            self.assertEqual(set(out["variants"].keys()), set(cfg.SHADOW_VARIANTS.keys()))
-            self.assertEqual(len(out["variants"]), 6)
+            self.assertEqual(set(out["variants"].keys()), {"V0_BASELINE", "V1_CLASSIC_3RUNG"})
+            self.assertEqual(len(out["variants"]), 2)
 
     def test_mcx_dst_aware_entry_windows(self) -> None:
         from core.clock import effective_entry_window
@@ -405,12 +344,12 @@ class TestTitaniumParity(unittest.TestCase):
 
         summer = datetime(2026, 7, 15, 17, 15, tzinfo=dmod.IST)
         winter = datetime(2026, 12, 7, 17, 15, tzinfo=dmod.IST)
-        self.assertEqual(effective_entry_window(crude, summer), (930, 2200))
-        self.assertEqual(effective_entry_window(crude, winter), (930, 2230))
+        self.assertEqual(effective_entry_window(crude, summer), (1330, 2200))
+        self.assertEqual(effective_entry_window(crude, winter), (1330, 2230))
         self.assertEqual(effective_entry_window(ng, summer), (1330, 2230))
         self.assertEqual(effective_entry_window(ng, winter), (1330, 2300))
-        self.assertEqual(effective_entry_window(nse, summer), (930, 1445))
-        self.assertEqual(effective_entry_window(nse, winter), (930, 1445))
+        self.assertEqual(effective_entry_window(nse, summer), (945, 1445))
+        self.assertEqual(effective_entry_window(nse, winter), (945, 1445))
 
     def test_auto_shutdown_and_trading_day_guards(self) -> None:
         # Summer (July, US DST active -> MCX shutdown 23:40 IST)
@@ -511,16 +450,19 @@ class TestTitaniumParity(unittest.TestCase):
             md.quotes["MCX_FO|C6000CE"] = m.Quote("MCX_FO|C6000CE", t_asia + timedelta(seconds=11), 120.0, 119.8, 120.2,
                         bid_depth=(m.DepthLevel(119.8, 1),), ask_depth=(m.DepthLevel(120.2, 1),), vtt=50_000, delta=0.55)
 
-            # Case 1: Late chase at 6025 (+15 pts past PDH = 0.75 ATR > 0.35 ATR) -> MUST BE REJECTED
-            late_q = m.Quote(ukey, t_asia + timedelta(seconds=11), ltp=6025.0, bid=6024.9, ask=6025.0, ltq=80.0, atp=5998.0)
-            self.assertIsNone(lab.evaluate_intrabar_ignition("CRUDEOIL", "CRUDEOIL", ukey, late_q, md, res, t_asia + timedelta(seconds=11)))
-
-            # Case 2: Early ignition at 6014 (+4 pts past PDH = 0.20 ATR <= 0.35 ATR) during ASIA session -> FIRES!
+            # Default Phase 1 config disables shadow lab ignition
             early_q = m.Quote(ukey, t_asia + timedelta(seconds=12), ltp=6014.0, bid=6013.9, ask=6014.0, ltq=80.0, atp=5998.0)
-            sp = lab.evaluate_intrabar_ignition("CRUDEOIL", "CRUDEOIL", ukey, early_q, md, res, t_asia + timedelta(seconds=12))
-            self.assertIsNotNone(sp)
-            self.assertEqual(sp.tag, "MCX_CRUDE_OFI_IGNITION")
-            self.assertEqual(sp.session_bucket, "ASIA")
+            self.assertIsNone(lab.evaluate_intrabar_ignition("CRUDEOIL", "CRUDEOIL", ukey, early_q, md, res, t_asia + timedelta(seconds=12)))
+
+            # When explicitly enabled in shadow lab, anti-chase still rejects +0.75 ATR and fires <=0.35 ATR
+            crd_open = replace(cfg.PROFILES["CRUDEOIL"], entry_start_hhmm=930)
+            with patch.object(cfg, "SHADOW_STRATEGY_LAB_ENABLED", True), patch.dict(cfg.SHADOW_STRATEGIES_BY_PROFILE, {"CRUDEOIL": ("MCX_CRUDE_OFI_IGNITION",)}), patch.dict(cfg.PROFILES, {"CRUDEOIL": crd_open}):
+                late_q = m.Quote(ukey, t_asia + timedelta(seconds=11), ltp=6025.0, bid=6024.9, ask=6025.0, ltq=80.0, atp=5998.0)
+                self.assertIsNone(lab.evaluate_intrabar_ignition("CRUDEOIL", "CRUDEOIL", ukey, late_q, md, res, t_asia + timedelta(seconds=11)))
+                sp = lab.evaluate_intrabar_ignition("CRUDEOIL", "CRUDEOIL", ukey, early_q, md, res, t_asia + timedelta(seconds=12))
+                self.assertIsNotNone(sp)
+                self.assertEqual(sp.tag, "MCX_CRUDE_OFI_IGNITION")
+                self.assertEqual(sp.session_bucket, "ASIA")
 
             flat_time = t_asia + timedelta(minutes=15)
             md.quotes[sp.contract.instrument_key] = replace(md.quotes[sp.contract.instrument_key], ts=flat_time)

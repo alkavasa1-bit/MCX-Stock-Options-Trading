@@ -103,15 +103,11 @@
     { sym: "RELIANCE", label: "Reliance", lane: "NSE_STOCKS", tag: "NSE" },
     { sym: "HDFCBANK", label: "HDFC Bank", lane: "NSE_STOCKS", tag: "NSE" },
     { sym: "ICICIBANK", label: "ICICI Bank", lane: "NSE_STOCKS", tag: "NSE" },
-    { sym: "SBIN", label: "SBI", lane: "NSE_STOCKS", tag: "NSE" },
     { sym: "INFY", label: "Infosys", lane: "NSE_STOCKS", tag: "NSE" },
-    { sym: "TCS", label: "TCS", lane: "NSE_STOCKS", tag: "NSE" },
     { sym: "BHARTIARTL", label: "Bharti Airtel", lane: "NSE_STOCKS", tag: "NSE" },
     { sym: "LT", label: "L&T", lane: "NSE_STOCKS", tag: "NSE" },
     { sym: "BAJFINANCE", label: "Bajaj Finance", lane: "NSE_STOCKS", tag: "NSE" },
     { sym: "M&M", label: "M&M", lane: "NSE_STOCKS", tag: "NSE" },
-    { sym: "HAL", label: "HAL", lane: "NSE_STOCKS", tag: "NSE" },
-    { sym: "HINDALCO", label: "Hindalco", lane: "NSE_STOCKS", tag: "NSE" },
     { sym: "SUNPHARMA", label: "Sun Pharma", lane: "NSE_STOCKS", tag: "NSE" },
   ];
 
@@ -146,7 +142,7 @@
     lane: "ALL",
     version: "ALL",
     qview: "", // "" | WIN | LOSS | BIG_WIN | FULL_STOP | V4
-    symbol: "", // "" or one of the 12 underlying symbols
+    symbol: "", // "" or one of the 11 underlying symbols
     ledgerKey: "", // "" or clicked Daily/Weekly/Monthly row key
     query: "",
     sortKey: "exit_ts",
@@ -327,7 +323,7 @@
       // Navigation
       { group: "Navigate", label: "Nightly Quant Brief", sub: "Executive scorecard, slippage stress test & P&L waterfall", kbd: "B", run: () => openQuantBriefModal() },
       { group: "Navigate", label: "Live Desk", sub: "Capital, open positions, radar", kbd: "1", run: () => switchTab("live") },
-      { group: "Navigate", label: "Trades Ledger", sub: "Daily/Weekly/Monthly ledger & 12 instrument cards", kbd: "2", run: () => switchTab("trades") },
+      { group: "Navigate", label: "Trades Ledger", sub: "Daily/Weekly/Monthly ledger & 11 instrument cards", kbd: "2", run: () => switchTab("trades") },
       { group: "Navigate", label: "Analytics", sub: "Go/No-Go checklist & breakdowns", kbd: "3", run: () => switchTab("analytics") },
       { group: "Navigate", label: "Shadow Lab", sub: "Paired exit replay, filter impact, parallel tests", kbd: "4", run: () => switchTab("shadow") },
       { group: "Navigate", label: "Action Plan", sub: "Priority recommendations & anomalies", kbd: "5", run: () => switchTab("actions") },
@@ -1676,7 +1672,7 @@
             const pfCls = r.pf >= 1.35 ? "pos" : r.pf >= 1.0 ? "warn" : "neg";
             const fdCls = r.feeDrag >= 25 ? "neg" : r.feeDrag >= 15 ? "warn" : "muted";
             return `
-          <tr class="clickable ${active ? "ledger-row-active" : ""}" data-ledger-key="${esc(r.key)}" title="Click to filter trades & 12 instrument cards to this period">
+          <tr class="clickable ${active ? "ledger-row-active" : ""}" data-ledger-key="${esc(r.key)}" title="Click to filter trades & 11 instrument cards to this period">
             <td><strong>${esc(periodLabelForKey(r.key, ledgerGranularity))}</strong></td>
             <td class="num">${r.trades}</td>
             <td class="num"><span class="pos">${r.wins}W</span> / <span class="neg">${r.losses}L</span></td>
@@ -3107,7 +3103,7 @@
               body: JSON.stringify({ experiment_id: card.experiment_id }),
             });
             showToast(res.message || "Experiment graduated and slot unlocked");
-            await Promise.all([loadActionPlan(true), loadShadowLab(), loadState()]);
+            await Promise.all([loadActionPlan(true), loadShadowLab(), refreshOnce()]);
           } catch (err) {
             showToast(err.message || "Failed to graduate experiment");
             btn.disabled = false;
@@ -4215,6 +4211,7 @@
   // =========================================================================
   const SCALAR_LABELS = {
     ACCOUNT_CAPITAL_RS: "Account Capital (₹)",
+    ACCOUNT_MAX_DAILY_LOSS_PCT: "Account Max Daily Loss (% of Rolling Capital)",
     ACCOUNT_MAX_DAILY_LOSS_RS: "Account Max Daily Loss (₹)",
     MCX_CRUDE_MORNING_CAP_RS: "Crude Morning Cap (₹)",
     MCX_NATGAS_MORNING_CAP_RS: "NatGas Morning Cap (₹)",

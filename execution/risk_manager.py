@@ -33,6 +33,16 @@ class RiskManager:
         self._symbol_trades_today: Dict[str, int] = {}
         self._symbol_cooldown_until: Dict[str, datetime] = {}
         self._manual_lane_paused: Set[str] = set()
+        self._prior_realized_pnl_inr: float = 0.0
+
+    def set_prior_realized_pnl(self, pnl_inr: float) -> None:
+        self._prior_realized_pnl_inr = float(pnl_inr or 0.0)
+
+    def rolling_capital_rs(self) -> float:
+        return round(max(0.0, float(cfg.ACCOUNT_CAPITAL_RS) + self._prior_realized_pnl_inr), 2)
+
+    def effective_account_max_daily_loss_rs(self) -> float:
+        return cfg.compute_account_max_daily_loss_rs(self.rolling_capital_rs())
 
     def set_lane_paused(self, lane_key: str, paused: bool) -> None:
         lk = str(lane_key or "").upper()
@@ -47,6 +57,8 @@ class RiskManager:
     def reset_for_day(self, trading_day: date) -> None:
         if self._day == trading_day:
             return
+        if self._day is not None:
+            self._prior_realized_pnl_inr += sum(self._lane_pnl.values())
         self._day = trading_day
         self._lane_pnl.clear()
         self._lane_booked_high.clear()
@@ -261,8 +273,9 @@ class RiskManager:
         total_day_pnl = sum(self._lane_pnl.values())
         booked_high = self._lane_booked_high.get(lane_key, 0.0)
 
-        # 1. Hard Account-Level & Lane-Level Daily Loss Kill Switches
-        if total_day_pnl <= -cfg.ACCOUNT_MAX_DAILY_LOSS_RS:
+        # 1. Hard Account-Level & Lane-Level Daily Loss Kill Switches (8% of rolling capital)
+        max_acct_loss = self.effective_account_max_daily_loss_rs()
+        if total_day_pnl <= -max_acct_loss:
             return m.RiskVerdict(False, 0, "ACCOUNT_DAILY_LOSS")
         if day_pnl <= -profile.max_daily_loss_rs:
             return m.RiskVerdict(False, 0, "DAILY_LOSS")
@@ -324,12 +337,12 @@ class RiskManager:
             account_open_risk += at_risk
             if p.lane == signal.lane:
                 lane_open_risk += at_risk
-        account_room = cfg.ACCOUNT_MAX_DAILY_LOSS_RS + total_day_pnl - account_open_risk
+        account_room = max_acct_loss + total_day_pnl - account_open_risk
         lane_room = profile.max_daily_loss_rs + day_pnl - lane_open_risk
         if total_risk_1lot > account_room:
-            return m.RiskVerdict(False, 0, "ACCOUNT_DAILY_LOSS")
+            return m.RiskVerdict(False, 0, "ACCOUNT_OPEN_RISK_ROOM")
         if total_risk_1lot > lane_room:
-            return m.RiskVerdict(False, 0, "DAILY_LOSS")
+            return m.RiskVerdict(False, 0, "LANE_OPEN_RISK_ROOM")
         raw_lots = int(min(account_room, lane_room, profile.max_trade_risk_rs) // max(1.0, total_risk_1lot))
         lots = min(profile.max_lots_cap, raw_lots)
 
@@ -351,7 +364,7 @@ class RiskManager:
         lane_deployed = sum(p.entry_fill * p.total_units + p.entry_charges_inr for p in lane_open)
         total_deployed = sum(p.entry_fill * p.total_units + p.entry_charges_inr for p in open_positions.values())
         lane_avail = max(0.0, lane_cap + min(0.0, day_pnl) - lane_deployed)
-        acct_avail = max(0.0, cfg.ACCOUNT_CAPITAL_RS + min(0.0, total_day_pnl) - total_deployed)
+        acct_avail = max(0.0, self.rolling_capital_rs() + min(0.0, total_day_pnl) - total_deployed)
         avail_cap = min(lane_avail, acct_avail)
 
         worst_ask = signal.signal_ask + (cfg.MAX_CHASE_TICKS + profile.entry_slip_ticks) * signal.contract.tick_size

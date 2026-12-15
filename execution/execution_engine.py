@@ -2,44 +2,49 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-import json
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Dict, Optional
 import uuid
 
 from core import clock
 from core import config as cfg
+from core.io_utils import append_jsonl_locked
 from core import models as m
 
 
 def round_to_tick(price: float, tick_size: float) -> float:
     if tick_size <= 0:
         raise ValueError(f"Invalid tick_size: {tick_size}")
-    return round(round(price / tick_size) * tick_size, 4)
+    p = Decimal(str(price))
+    t = Decimal(str(tick_size))
+    ticks = (p / t).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    return float((ticks * t).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
 
 
 def compute_order_charges(exchange: str, side: str, total_units: int, price: float) -> Dict[str, float]:
     """Exact 2026 Upstox Plus option charges for one leg (BUY or SELL)."""
-    turnover = max(0.0, float(total_units) * float(price))
-    brokerage = cfg.BROKERAGE_PER_ORDER_RS
+    q2 = Decimal("0.01")
+    turnover = max(Decimal("0"), Decimal(str(total_units)) * Decimal(str(price)))
+    brokerage = Decimal(str(cfg.BROKERAGE_PER_ORDER_RS))
     if exchange == "MCX_FO":
-        stt_ctt = turnover * cfg.MCX_OPT_CTT_SELL if side.upper() == "SELL" else 0.0
-        txn = turnover * cfg.MCX_OPT_TXN_RATE
+        stt_ctt = turnover * Decimal(str(cfg.MCX_OPT_CTT_SELL)) if side.upper() == "SELL" else Decimal("0")
+        txn = turnover * Decimal(str(cfg.MCX_OPT_TXN_RATE))
     else:
-        stt_ctt = turnover * cfg.NSE_OPT_STT_SELL if side.upper() == "SELL" else 0.0
-        txn = turnover * cfg.NSE_OPT_TXN_RATE
-    sebi = turnover * cfg.SEBI_TURNOVER_RATE
-    stamp = turnover * cfg.OPT_STAMP_BUY if side.upper() == "BUY" else 0.0
-    gst = (brokerage + txn + sebi) * cfg.GST_RATE
-    total = round(brokerage + stt_ctt + txn + sebi + stamp + gst, 2)
+        stt_ctt = turnover * Decimal(str(cfg.NSE_OPT_STT_SELL)) if side.upper() == "SELL" else Decimal("0")
+        txn = turnover * Decimal(str(cfg.NSE_OPT_TXN_RATE))
+    sebi = turnover * Decimal(str(cfg.SEBI_TURNOVER_RATE))
+    stamp = turnover * Decimal(str(cfg.OPT_STAMP_BUY)) if side.upper() == "BUY" else Decimal("0")
+    gst = (brokerage + txn + sebi) * Decimal(str(cfg.GST_RATE))
+    total = (brokerage + stt_ctt + txn + sebi + stamp + gst).quantize(q2, rounding=ROUND_HALF_UP)
     return {
-        "brokerage": brokerage,
-        "stt_ctt": round(stt_ctt, 2),
-        "txn": round(txn, 2),
-        "sebi": round(sebi, 2),
-        "stamp": round(stamp, 2),
-        "gst": round(gst, 2),
-        "total": total,
+        "brokerage": float(brokerage),
+        "stt_ctt": float(stt_ctt.quantize(q2, rounding=ROUND_HALF_UP)),
+        "txn": float(txn.quantize(q2, rounding=ROUND_HALF_UP)),
+        "sebi": float(sebi.quantize(q2, rounding=ROUND_HALF_UP)),
+        "stamp": float(stamp.quantize(q2, rounding=ROUND_HALF_UP)),
+        "gst": float(gst.quantize(q2, rounding=ROUND_HALF_UP)),
+        "total": float(total),
     }
 
 
@@ -75,10 +80,16 @@ def book_price(quote: m.Quote, contract: m.Contract, side: m.OrderSide, lots: in
 class ExecutionEngine:
     """Owns the Order state machine. Strictly simulates fills in PAPER mode; zero live broker calls."""
 
-    def __init__(self, reports_dir: Optional[Path] = None, execution_mode: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        reports_dir: Optional[Path] = None,
+        execution_mode: Optional[str] = None,
+        broker_api: Optional[object] = None,
+    ) -> None:
         self.reports_dir = reports_dir or cfg.REPORTS_DIR
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         self.execution_mode = (execution_mode or cfg.EXECUTION_MODE).upper()
+        self.broker_api = broker_api
         self.orders: Dict[str, m.Order] = {}
 
     def prune_old_orders(self, keep_date: date) -> int:
@@ -108,8 +119,7 @@ class ExecutionEngine:
             "state": order.state.value,
             "ts": ts.isoformat(),
         }
-        with fp.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec) + "\n")
+        append_jsonl_locked(fp, rec)
 
     def submit_paper_order(
         self,

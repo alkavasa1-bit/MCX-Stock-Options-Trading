@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import importlib
 import os
 from pathlib import Path
+import threading
 from typing import Any, Dict, Optional, Tuple
 
 import trading_params as tp
@@ -28,12 +29,11 @@ def _resolve_env_file() -> Path:
         return Path(explicit)
     for cand in (
         PKG_DIR / ".env",
-        TITANIUM_CORE_DIR / "Core Files" / ".env",
         TITANIUM_CORE_DIR / ".env",
     ):
         if cand.is_file():
             return cand
-    return TITANIUM_CORE_DIR / "Core Files" / ".env"
+    return TITANIUM_CORE_DIR / ".env"
 
 
 ENV_FILE_PATH = _resolve_env_file()
@@ -115,12 +115,15 @@ class AssetProfile:
     unified_hard_target_min_r: float = 1.50
     dead_trade_max_bars: int = 4
     min_opt_risk_pct: float = 0.08
+    allowed_setups: Tuple[str, ...] = ()
+    evaporating_bid_ratio: float = 0.40
 
 
 def _build_profiles(params_mod: Any = tp) -> Dict[str, AssetProfile]:
     return {name: AssetProfile(**vals) for name, vals in params_mod.PROFILE_CONFIGS.items()}
 
 
+PARAMS_LOCK = threading.RLock()
 PROFILES: Dict[str, AssetProfile] = _build_profiles(tp)
 _RAW_MODE = os.getenv("EXPANSION_EXECUTION_MODE", "PAPER").strip().upper()
 EXECUTION_MODE = "PAPER" if tp.PAPER_ONLY_LOCK else _RAW_MODE
@@ -134,12 +137,13 @@ def __getattr__(name: str) -> Any:
 
 
 def reload_params() -> None:
-    """Reload trading_params.py and rebuild PROFILES / EXECUTION_MODE."""
+    """Reload trading_params.py and rebuild PROFILES / EXECUTION_MODE under PARAMS_LOCK."""
     global PROFILES, EXECUTION_MODE
-    importlib.reload(tp)
-    PROFILES = _build_profiles(tp)
-    raw_mode = os.getenv("EXPANSION_EXECUTION_MODE", "PAPER").strip().upper()
-    EXECUTION_MODE = "PAPER" if tp.PAPER_ONLY_LOCK else raw_mode
+    with PARAMS_LOCK:
+        importlib.reload(tp)
+        PROFILES = _build_profiles(tp)
+        raw_mode = os.getenv("EXPANSION_EXECUTION_MODE", "PAPER").strip().upper()
+        EXECUTION_MODE = "PAPER" if tp.PAPER_ONLY_LOCK else raw_mode
 
 
 def filter_action(name: str, profile_key: str = "") -> str:
@@ -150,6 +154,26 @@ def filter_action(name: str, profile_key: str = "") -> str:
         if override is not None:
             return str(override).upper()
     return str(tp.FILTER_ACTION.get(name, "OFF")).upper()
+
+
+def compute_account_max_daily_loss_rs(rolling_capital_rs: Optional[float] = None) -> float:
+    """Computes dynamic account max daily loss as ACCOUNT_MAX_DAILY_LOSS_PCT of rolling capital.
+
+    If ACCOUNT_MAX_DAILY_LOSS_RS was explicitly overridden (e.g. in tests or emergency override)
+    away from its derived base value, honors that explicit override.
+    """
+    base_cap = float(getattr(tp, "ACCOUNT_CAPITAL_RS", 150_000.0))
+    pct = float(getattr(tp, "ACCOUNT_MAX_DAILY_LOSS_PCT", 0.08))
+    derived_base = round(base_cap * pct, 2)
+    cur_rs = float(getattr(tp, "ACCOUNT_MAX_DAILY_LOSS_RS", derived_base))
+    # Also check module-level override on core.config (used by patch.object(cfg, "ACCOUNT_MAX_DAILY_LOSS_RS", ...))
+    mod_rs = globals().get("ACCOUNT_MAX_DAILY_LOSS_RS", cur_rs)
+    if abs(float(mod_rs) - derived_base) > 1e-2:
+        return round(max(0.0, float(mod_rs)), 2)
+    if abs(cur_rs - derived_base) > 1e-2:
+        return round(max(0.0, cur_rs), 2)
+    cap = base_cap if rolling_capital_rs is None else float(rolling_capital_rs)
+    return round(max(0.0, cap) * pct, 2)
 
 
 class ConfigValidationError(ValueError):
@@ -195,6 +219,9 @@ def validate_config(
         raise ConfigValidationError(f"Invalid PROFIT_LOCK_CONFIRM_TICKS={pm.PROFIT_LOCK_CONFIRM_TICKS}")
     if pm.ACCOUNT_CAPITAL_RS <= 0.0 or pm.ACCOUNT_MAX_DAILY_LOSS_RS <= 0.0:
         raise ConfigValidationError("Account capital and daily loss limit must be > 0")
+    acct_loss_pct = float(getattr(pm, "ACCOUNT_MAX_DAILY_LOSS_PCT", 0.08))
+    if not (0.0 < acct_loss_pct <= 1.0):
+        raise ConfigValidationError(f"ACCOUNT_MAX_DAILY_LOSS_PCT must be in (0, 1], got {acct_loss_pct}")
     for sym, pts in pm.SYMBOL_HARD_TARGET_PTS.items():
         if float(pts) <= 0.0:
             raise ConfigValidationError(f"Invalid SYMBOL_HARD_TARGET_PTS[{sym}]={pts}")
@@ -234,3 +261,5 @@ def validate_config(
             raise ConfigValidationError(f"{name}: invalid min/max opt_risk_pct ({p.min_opt_risk_pct}, {p.max_opt_risk_pct})")
         if not (0.0 < p.delta_bounds[0] < p.delta_bounds[1] <= 1.0):
             raise ConfigValidationError(f"{name}: invalid delta_bounds {p.delta_bounds}")
+        if p.evaporating_bid_ratio < 0.0 or p.evaporating_bid_ratio >= 1.0:
+            raise ConfigValidationError(f"{name}: invalid evaporating_bid_ratio {p.evaporating_bid_ratio}")

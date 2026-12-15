@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.titanium.mcx.paper</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/raj/Desktop/MCX &amp; Stock Options Trading/.venv/bin/python</string>
+        <string>/Users/raj/Desktop/MCX &amp; Stock Options Trading/daemon.py</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/raj/Desktop/MCX &amp; Stock Options Trading</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>EXPANSION_EXECUTION_MODE</key>
+        <string>PAPER</string>
+        <key>TITANIUM_ENV_FILE</key>
+        <string>/Users/raj/Desktop/Intraday Automated Trading/.env</string>
+        <key>PYTHONDONTWRITEBYTECODE</key>
+        <string>1</string>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <!-- Start automatically on login/boot and keep dashboard + 24/7 standby daemon online -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+
+    <key>StandardOutPath</key>
+    <string>/Users/raj/Library/Logs/mcx-desk/mcx_daemon.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/raj/Library/Logs/mcx-desk/mcx_daemon_err.log</string>
+</dict>
+</plist>

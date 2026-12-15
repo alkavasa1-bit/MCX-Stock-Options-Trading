@@ -138,7 +138,7 @@ class TestFeedExecutionAudit(unittest.TestCase):
             signal = replace(self.signal, lane=m.Lane.MCX_NATGAS, profile_key="NATGASMINI", symbol="NATGASMINI")
             with patch.object(cfg, "ACCOUNT_MAX_DAILY_LOSS_RS", 3000):
                 verdict = desk.risk.evaluate(signal, ng, desk.positions.open_positions, 80, self.now)
-            self.assertEqual(verdict.reason_code, "ACCOUNT_DAILY_LOSS")
+            self.assertEqual(verdict.reason_code, "ACCOUNT_OPEN_RISK_ROOM")
 
     def test_opening_range_and_rolling_bars_require_complete_intervals(self):
         md = MarketDataStore()

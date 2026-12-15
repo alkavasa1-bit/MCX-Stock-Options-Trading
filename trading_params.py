@@ -3,7 +3,7 @@ trading_params.py — Single Control Plane for ALL Editable MCX & NSE Stock Opti
 
 EDIT THIS FILE whenever you want to tune capital, risk, daily locks, per-lane specs
 (CRUDEOIL, NATGASMINI, NSE_STOCK), session timings, DST/EIA windows, entry filters,
-exit rules, or Shadow Lab (Strategies, Blocked Ghosts, and Exit Variants).
+exit rules, or Shadow Lab (Blocked Ghosts and Exit Variants).
 
 Do NOT put secrets, API tokens, or machine folder paths here (those stay in the
 read-only Core Files/.env). All other Python modules read strictly through
@@ -16,9 +16,9 @@ from typing import Dict, Tuple
 # =============================================================================
 # 1. DESK RUNTIME, PAPER-ONLY LOCK, AUTO-SCHEDULE & FEED RESILIENCE
 # =============================================================================
-STRATEGY_VERSION = "v4.0"
-STRATEGY_CHECKPOINT = "2026-12-09_v4.0_5day_freeze_until_2026-12-14"
-CODE_FREEZE_UNTIL = "2026-12-24"                           # 10-session observation freeze: no strategy/code edits until Dec 24, 2026 calibration
+STRATEGY_VERSION = "v4.1"
+STRATEGY_CHECKPOINT = "cp_20261215_phase1_purge_market_split"
+CODE_FREEZE_UNTIL = "2026-12-26"                           # 10-session observation window after Phase 1+2 upgrade
 PAPER_ONLY_LOCK = True                                     # Hard-locked PAPER mode for data gathering (blocks LIVE orders)
 DASHBOARD_HOST = "127.0.0.1"
 DASHBOARD_PORT = 8501                                      # Strictly separate from Index Desk (8500)
@@ -73,46 +73,42 @@ EIA_NATGAS_BLACKOUT_WINTER: Tuple[int, int] = (2045, 2115) # Thursday US EST (21
 NIFTY_SPOT_KEY = "NSE_INDEX|Nifty 50"
 
 # =============================================================================
-# 3. UNIVERSE & PER-STOCK HARD PROFIT TARGETS
+# 3. UNIVERSE (11 INSTRUMENTS: 2 MCX + 9 NSE) & PER-STOCK HARD PROFIT TARGETS
 # =============================================================================
+# Tier-3 stocks purged (0/16 wins, -Rs 27,078): SBIN, HAL, HINDALCO, TCS
 STOCK_UNIVERSE: Tuple[str, ...] = (
     "RELIANCE",
     "HDFCBANK",
     "ICICIBANK",
-    "SBIN",
     "INFY",
-    "TCS",
     "BHARTIARTL",
     "LT",
     "BAJFINANCE",
     "M&M",
-    "HAL",
-    "HINDALCO",
     "SUNPHARMA",
 )
 
+# Per-symbol blocked setup overrides (empirical bleed guards)
+SYMBOL_BLOCKED_SETUPS: Dict[str, Tuple[str, ...]] = {
+    "BHARTIARTL": ("VWAP_RECLAIM_REV",),
+}
+
 # Per-stock precise hard profit-booking targets (option premium points above entry).
-# Calibrated to each stock's lot size, ATM option premium, and intraday MFE distribution.
 SYMBOL_HARD_TARGET_PTS: Dict[str, float] = {
     "RELIANCE":    3.50,                                   # Lot 500 -> Rs 1,750/lot (Rs 3,500 on 2L)
     "HDFCBANK":    2.25,                                   # Lot 650 -> Rs 1,463/lot (Rs 2,925 on 2L)
     "ICICIBANK":   3.20,                                   # Lot 700 -> Rs 2,240/lot (Rs 4,480 on 2L)
-    "SBIN":        3.15,                                   # Lot 750 -> Rs 2,363/lot (Rs 4,725 on 2L)
     "INFY":        4.75,                                   # Lot 400 -> Rs 1,900/lot (Rs 3,800 on 2L)
-    "TCS":        10.00,                                   # Lot 225 -> Rs 2,250/lot (Rs 4,500 on 2L)
     "BHARTIARTL":  4.75,                                   # Lot 475 -> Rs 2,256/lot (Rs 4,513 on 2L)
     "LT":         11.50,                                   # Lot 175 -> Rs 2,013/lot (Rs 4,025 on 2L)
     "BAJFINANCE":  3.00,                                   # Lot 750 -> Rs 2,250/lot (Rs 4,500 on 2L)
     "M&M":        11.00,                                   # Lot 200 -> Rs 2,200/lot (Rs 4,400 on 2L)
-    "HAL":        15.00,                                   # Lot 150 -> Rs 2,250/lot (Rs 4,500 on 2L)
-    "HINDALCO":    3.20,                                   # Lot 700 -> Rs 2,240/lot (Rs 4,480 on 2L)
     "SUNPHARMA":   6.40,                                   # Lot 350 -> Rs 2,240/lot (Rs 4,480 on 2L)
 }
 
 # =============================================================================
 # 4. UNIFIED 2-STAGE CONVEXITY EXIT & CATASTROPHIC STOP DEFAULTS
 # =============================================================================
-# Per-lane Unified 2-Stage Convexity Exit thresholds live directly inside PROFILE_CONFIGS below (no shadowed globals).
 UNIFIED_EXIT_ENABLED_BY_PROFILE: Dict[str, bool] = {
     "CRUDEOIL": True,                                      # Unified 2-stage convexity trail + hard target (2.25R / Rs 3,500 cap)
     "NATGASMINI": True,                                    # Unified 2-stage convexity trail + hard target (2.00R / Rs 2,000 cap)
@@ -139,11 +135,12 @@ MICRO_STUB_ENTRY_FRAC = 0.05                               # Ignore 1-tick stub 
 # 5. ACCOUNT-LEVEL RISK, CAPITAL POOL & STEPDOWN SAFEGUARDS
 # =============================================================================
 ACCOUNT_CAPITAL_RS = 150_000.0                             # Total shared capital pool (Rs 1.5 Lakh across NSE morning + MCX evening)
-ACCOUNT_MAX_DAILY_LOSS_RS = 150_000.0                      # Unrestricted paper-research mode until Dec 24 calibration (was 9_000.0)
+ACCOUNT_MAX_DAILY_LOSS_PCT = 0.08                          # 8% of start-of-day rolling capital (auto-scales daily)
+ACCOUNT_MAX_DAILY_LOSS_RS = round(ACCOUNT_CAPITAL_RS * ACCOUNT_MAX_DAILY_LOSS_PCT, 2)
 NSE_SESSION_END_HHMM = 1525                                # Before 15:25 NSE gets priority; after 15:25 MCX unlocks full pool
 MCX_CRUDE_MORNING_CAP_RS = 30_000.0                        # Soft cap for MCX Crude before NSE_SESSION_END_HHMM
 MCX_NATGAS_MORNING_CAP_RS = 20_000.0                       # Soft cap for MCX NatGas before NSE_SESSION_END_HHMM
-MIN_OPT_RISK_PCT = 0.08                                    # Global fallback floor (per-lane min_opt_risk_pct in PROFILE_CONFIGS takes precedence)
+MIN_OPT_RISK_PCT = 0.08                                    # Global fallback floor (per-lane min_opt_risk_pct takes precedence)
 INTRADAY_R_STEPDOWN_THRESH = -1.5                          # Intraday R drawdown telemetry threshold
 INTRADAY_CONSEC_LOSS_STEPDOWN = 2                          # Consecutive-loss telemetry threshold
 INTRADAY_STEPDOWN_LOT_MULT = 1.00                          # Keep fixed 2-lot sizing (no 2L -> 1L stepdown cut)
@@ -153,36 +150,31 @@ ROLLING_LOSS_MIN_TRADES = 2
 MIN_WIN_RESET_INR = 0.0                                    # Any net-profitable trade (> Rs 0) resets consecutive loss streak
 
 # =============================================================================
-# 6. IGNITION, MICROSTRUCTURE & FILTER GOVERNANCE MATRIX (LIVE / SHADOW / OFF)
+# 6. MICROSTRUCTURE & CLEAN FILTER GOVERNANCE (2 NON-REDUNDANT FILTERS)
 # =============================================================================
-IGNITION_ER_WINDOW = 13                                    # Rolling 13-bar Kaufman Efficiency Ratio
-IGNITION_ER_MIN = 0.28                                     # Minimum directional efficiency
-IGNITION_ADX_MAX = 38.0                                    # Upper ADX cap to reject exhausted late trends
-PE_BREAK_EXT_BONUS_ATR = 0.15                              # Extra ATR extension allowance on fast PE downside breakdowns
+IGNITION_ER_WINDOW = 13                                    # Rolling 13-bar Kaufman ER (telemetry only)
+IGNITION_ER_MIN = 0.28                                     # Telemetry reference only (filter purged)
+IGNITION_ADX_MAX = 38.0                                    # Telemetry reference only (filter purged)
+PE_BREAK_EXT_BONUS_ATR = 0.15
 
-# Orderbook Flow & Anti-Spoof Shields
-BOOK_EVAPORATING_BID_RATIO = 0.70                          # Top-3 bid/ask ratio < 0.70 -> evaporating bid
-SPOOF_TBQ_TSQ_MIN = 1.25                                   # Deep book bullish while top-3 near-touch is seller-heavy
-SPOOF_TOP3_FLOW_MAX = 0.65
-BLOCK_WALL_CONCENTRATION_PCT = 0.65                        # Single ask level >= 65% of top-5 ask qty
+# Orderbook Flow Guard (SPOOFED_BOOK merged into per-profile EVAPORATING_BID threshold)
+BOOK_EVAPORATING_BID_RATIO = 0.40                          # Default top-3 bid/ask ratio floor
+SPOOF_TBQ_TSQ_MIN = 1.25
+SPOOF_TOP3_FLOW_MAX = 0.35
+BLOCK_WALL_CONCENTRATION_PCT = 0.65
 BLOCK_WALL_VS_TOP3_BID_MULT = 3.5
 
 # Filter Governance: LIVE = enforce & log ghost; SHADOW = log tag without blocking; OFF = skip
+# Purged after 0->100 & 100->0 ablation: VWAP_EXTENDED, LUNCH_CHOP, LOW_EFFICIENCY, ADX_EXHAUSTION, OVEREXTENDED, SPOOFED_BOOK
 FILTER_ACTION: Dict[str, str] = {
-    "OVEREXTENDED":        "LIVE",                         # 1 LIVE guardrail: blocks late chase entries > max_break_ext_atr past breakout level
-    "VWAP_EXTENDED":       "SHADOW",                       # Shadow-auditing entries > max_vwap_ext_atr from VWAP (lets MCX evening trends trade & collect data)
-    "LUNCH_CHOP":          "SHADOW",                       # Shadow-auditing NSE Stocks 11:30-13:00 ADX/ER guard
-    "LOW_EFFICIENCY":      "SHADOW",                       # Shadow-auditing low-efficiency entries (Kaufman ER < IGNITION_ER_MIN)
-    "ADX_EXHAUSTION":      "SHADOW",                       # ADX > IGNITION_ADX_MAX (shadow-auditing before promotion)
-    "EVAPORATING_BID":     "SHADOW",                       # Shadow-auditing top-3 bid/ask ratio
-    "SPOOFED_BOOK":        "SHADOW",                       # Shadow-auditing deep book vs near-touch divergence
-    "OPT_BELOW_ATP":       "SHADOW",                       # Shadow-auditing option LTP < 98% of live exchange ATP
+    "EVAPORATING_BID":     "LIVE",                         # Blocks entries with collapsing top-3 bid/ask ratio (per-profile threshold)
+    "OPT_BELOW_ATP":       "LIVE",                         # Blocks option entries with LTP < 98% of live exchange ATP
 }
 
 FILTER_ACTION_BY_PROFILE: Dict[str, Dict[str, str]] = {
-    "CRUDEOIL": {"LUNCH_CHOP": "OFF"},
-    "NATGASMINI": {"LUNCH_CHOP": "OFF"},
-    "NSE_STOCK": {},
+    "CRUDEOIL":   {"EVAPORATING_BID": "LIVE", "OPT_BELOW_ATP": "OFF"},
+    "NATGASMINI": {"EVAPORATING_BID": "OFF",  "OPT_BELOW_ATP": "OFF"},
+    "NSE_STOCK":  {"EVAPORATING_BID": "LIVE", "OPT_BELOW_ATP": "LIVE"},
 }
 
 # =============================================================================
@@ -192,13 +184,15 @@ PROFILE_CONFIGS: Dict[str, dict] = {
     "CRUDEOIL": {
         "lane": "MCX_CRUDE",
         "exchange": "MCX_FO",
-        "entry_start_hhmm": 930,
+        "entry_start_hhmm": 1330,                          # Skip dead Asia session (10t +Rs 9)
         "entry_end_hhmm": 2200,
         "eod_flatten_hhmm_summer": 2315,
         "eod_flatten_hhmm_winter": 2335,
         "min_dte_trading_days": 2,
         "signal_timeframe_min": 5,
         "setup_mode": "PDHL",
+        "allowed_setups": ("DONCHIAN_5M", "PDHL_5M"),
+        "evaporating_bid_ratio": 0.35,                     # Captures exact SPOOFED_BOOK sharp cutoff without cutting winners
         "ema_fast": 9,
         "ema_slow": 21,
         "adx_min": 12.0,
@@ -237,10 +231,10 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "capital_rs": 110_000.0,
         "min_trade_risk_rs": 100.0,
         "max_trade_risk_rs": 4_000.0,
-        "max_daily_loss_rs": 150_000.0,                    # Unrestricted until Dec 24 calibration (was 6_000.0)
-        "day_lock_start_rs": 0.0,                          # Disabled until Dec 24 calibration (was 4_500.0)
-        "day_lock_keep_pct": 0.0,                          # Disabled until Dec 24 calibration (was 0.65)
-        "daily_profit_halt_rs": 0.0,                       # Disabled until Dec 24 quant calibration
+        "max_daily_loss_rs": 6_000.0,                      # Real per-lane cap (prevents cross-lane bleed)
+        "day_lock_start_rs": 0.0,
+        "day_lock_keep_pct": 0.0,
+        "daily_profit_halt_rs": 0.0,
         "max_lots_cap": 2,
         "max_concurrent": 1,
         "max_daily_trades": 20,
@@ -264,13 +258,15 @@ PROFILE_CONFIGS: Dict[str, dict] = {
     "NATGASMINI": {
         "lane": "MCX_NATGAS",
         "exchange": "MCX_FO",
-        "entry_start_hhmm": 1330,                          # Europe/US session only; Shadow Lab still collects ASIA from 09:30
+        "entry_start_hhmm": 1330,                          # Europe/US session only
         "entry_end_hhmm": 2230,
         "eod_flatten_hhmm_summer": 2315,
         "eod_flatten_hhmm_winter": 2335,
         "min_dte_trading_days": 2,
         "signal_timeframe_min": 5,
         "setup_mode": "DONCHIAN_5M",
+        "allowed_setups": ("DONCHIAN_5M", "VWAP_RECLAIM_REV"),
+        "evaporating_bid_ratio": 0.0,                      # OFF on NatGas (all filters hurt clean NatGas)
         "ema_fast": 9,
         "ema_slow": 21,
         "adx_min": 12.0,
@@ -307,12 +303,12 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "stall_max_bars": 7,
         "stall_min_mfe_r": 0.35,
         "capital_rs": 50_000.0,
-        "min_trade_risk_rs": 100.0,
+        "min_trade_risk_rs": 650.0,                        # Kills 20% brokerage fee drag on tiny-premium strikes
         "max_trade_risk_rs": 2_500.0,
-        "max_daily_loss_rs": 150_000.0,                    # Unrestricted until Dec 24 calibration (was 4_000.0)
-        "day_lock_start_rs": 0.0,                          # Disabled until Dec 24 calibration (was 3_000.0)
-        "day_lock_keep_pct": 0.0,                          # Disabled until Dec 24 calibration (was 0.65)
-        "daily_profit_halt_rs": 0.0,                       # Disabled until Dec 24 quant calibration
+        "max_daily_loss_rs": 4_000.0,                      # Real per-lane cap
+        "day_lock_start_rs": 0.0,
+        "day_lock_keep_pct": 0.0,
+        "daily_profit_halt_rs": 0.0,
         "max_lots_cap": 2,
         "max_concurrent": 1,
         "max_daily_trades": 20,
@@ -336,13 +332,15 @@ PROFILE_CONFIGS: Dict[str, dict] = {
     "NSE_STOCK": {
         "lane": "NSE_STOCKS",
         "exchange": "NSE_FO",
-        "entry_start_hhmm": 930,
+        "entry_start_hhmm": 945,                           # Skip 09:30-09:45 opening chop
         "entry_end_hhmm": 1445,
         "eod_flatten_hhmm_summer": 1525,                   # SEBI CAS 2.0: 5m before 15:30 equity CAS; F&O closes 15:45
         "eod_flatten_hhmm_winter": 1525,
         "min_dte_trading_days": 3,
         "signal_timeframe_min": 5,
         "setup_mode": "PDHL",
+        "allowed_setups": ("PDHL_5M", "FAILED_BO_REV", "EMA_PULLBACK", "VWAP_RECLAIM_REV"),
+        "evaporating_bid_ratio": 0.40,
         "ema_fast": 9,
         "ema_slow": 21,
         "adx_min": 12.0,
@@ -352,7 +350,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "require_nifty_15m_ema": False,
         "require_opt_vwap_confirm": False,
         "min_opt_vol_ratio": 0.0,
-        "max_trades_per_symbol_day": 3,
+        "max_trades_per_symbol_day": 2,                    # Capped at 2/symbol/day to prevent over-trading chop
         "min_body_ratio": 0.30,
         "min_vol_ratio": 0.95,
         "max_break_ext_atr": 0.85,
@@ -366,7 +364,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "sl_atr_mult": 1.50,
         "min_opt_risk_pct": 0.06,
         "max_opt_risk_pct": 0.28,
-        "opt_stop_confirm_ticks": 3,
+        "opt_stop_confirm_ticks": 1,                       # Eliminates -Rs 3,299 NSE SL overshoot (0/48 winners hit -1R MAE)
         "entry_slip_ticks": 1,
         "exit_slip_ticks": 1,
         "rung1_arm_r": 0.60,
@@ -381,13 +379,13 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "capital_rs": 120_000.0,
         "min_trade_risk_rs": 100.0,
         "max_trade_risk_rs": 4_500.0,
-        "max_daily_loss_rs": 150_000.0,                    # Unrestricted until Dec 24 calibration (was 7_500.0)
-        "day_lock_start_rs": 0.0,                          # Disabled until Dec 24 calibration (was 5_000.0)
-        "day_lock_keep_pct": 0.0,                          # Disabled until Dec 24 calibration (was 0.65)
-        "daily_profit_halt_rs": 0.0,                       # Disabled until Dec 24 quant calibration
+        "max_daily_loss_rs": 7_500.0,                      # Real per-lane cap (NSE cannot shut down evening MCX)
+        "day_lock_start_rs": 0.0,
+        "day_lock_keep_pct": 0.0,
+        "daily_profit_halt_rs": 0.0,
         "max_lots_cap": 2,
         "max_concurrent": 3,
-        "max_daily_trades": 30,
+        "max_daily_trades": 24,
         "consec_loss_limit": 2,
         "consec_loss_cooldown_min": 15,
         "post_loss_cooldown_bars": 2,
@@ -408,80 +406,40 @@ PROFILE_CONFIGS: Dict[str, dict] = {
 }
 
 # =============================================================================
-# 8. 3-PILLAR MARKET-NATIVE SHADOW LAB + ZERO-LAG MICROSTRUCTURE
+# 8. SHADOW LAB (PILLAR A & CARTRIDGES PURGED; PILLAR B GHOSTS + V0/V1 ONLY)
 # =============================================================================
-SHADOW_STRATEGY_LAB_ENABLED = True
-SHADOW_GHOST_LAB_ENABLED = True
+SHADOW_STRATEGY_LAB_ENABLED = False                        # Purged 13 bleeding Pillar A shadow strategies + 3 cartridges
+SHADOW_GHOST_LAB_ENABLED = True                            # Keep Pillar B ghost tracking for the 2 LIVE filters + risk gates
 SHADOW_MAX_TRADES_PER_STRAT_SYM_DAY = 2
 
-# Full-Day MCX Session Shadow Experiment (compares ASIA 09:30-13:30 vs EUROPE 13:30-17:30 vs US 17:30-22:30)
-SHADOW_MCX_FULL_DAY_ENABLED = True
+SHADOW_MCX_FULL_DAY_ENABLED = False
 SHADOW_MCX_FULL_DAY_START_HHMM = 930
 
-# Zero-Lag Microstructure & Early-Ignition Thresholds
-OFI_IGNITION_Z_MIN = 1.50                                  # Rolling 60s Order-Flow Imbalance Z-score for early breakout
-MICRO_SKEW_IGNITION_MIN = 0.10                             # Rolling L1 micro-price skew in direction of breakout
-EARLY_IGNITION_MAX_EXT_ATR = 0.35                          # Enter within first 35% of 1 ATR
+# Microstructure Exit Thresholds
+OFI_IGNITION_Z_MIN = 1.50
+MICRO_SKEW_IGNITION_MIN = 0.10
+EARLY_IGNITION_MAX_EXT_ATR = 0.35
 OFI_EXIT_EXHAUST_Z = -1.80                                 # Negative option OFI Z-score -> tighten profit lock immediately
 OFI_EXIT_TIGHT_KEEP = 0.85                                 # Lock 85% of peak gain when option order-flow flips bearish
 IV_CRUSH_EXIT_DROP_PCT = 8.0                               # Tighten exit if option IV drops >= 8% while trade stalls
 
-# Market-Native Strategy Thresholds (MCX Commodity vs NSE Single-Stock)
-NSE_RS_MIN_DIFF_PCT = 0.35                                 # Stock must beat/lag NIFTY 50 by >= 0.35% intraday for RS breakout
-NSE_GAP_MIN_PCT = 0.70                                     # Stock must gap >= 0.70% vs prior close for Gap-and-Go
-MCX_ASIA_RANGE_END_HHMM_SUMMER = 1700                      # Asia/Europe session range (09:00-17:00 IST) before NYMEX open
-MCX_ASIA_RANGE_END_HHMM_WINTER = 1730                      # Asia/Europe session range (09:00-17:30 IST) in US EST winter
+# Market-Native Reference Thresholds
+NSE_RS_MIN_DIFF_PCT = 0.35
+NSE_GAP_MIN_PCT = 0.70
+MCX_ASIA_RANGE_END_HHMM_SUMMER = 1700
+MCX_ASIA_RANGE_END_HHMM_WINTER = 1730
 
-# Pillar A: 13 Market-Native Alternative Entry Strategies
+# Pillar A purged (empty tuples — zero dead shadow strategy noise)
 SHADOW_STRATEGIES_BY_PROFILE: Dict[str, Tuple[str, ...]] = {
-    "CRUDEOIL": (
-        "MCX_CRUDE_OFI_IGNITION",
-        "MCX_ASIA_RANGE_BO",
-        "MCX_US_VWAP_PULLBACK",
-        "MCX_COIL_IGNITION",
-    ),
-    "NATGASMINI": (
-        "MCX_NG_OFI_IGNITION",
-        "MCX_NG_VWAP_SWEEP",
-        "MCX_NG_RANGE_IGNITION",
-        "MCX_NG_EMA_PULLBACK",
-    ),
-    "NSE_STOCK": (
-        "NSE_OFI_EARLY_IGNITION",
-        "NSE_RS_LEADER_BO",
-        "NSE_ORB_30M",
-        "NSE_GAP_AND_GO",
-        "NSE_VWAP_PULLBACK",
-    ),
+    "CRUDEOIL": (),
+    "NATGASMINI": (),
+    "NSE_STOCK": (),
 }
 
-SHADOW_STRATEGIES: Tuple[str, ...] = tuple(
-    s for group in SHADOW_STRATEGIES_BY_PROFILE.values() for s in group
-)
+SHADOW_STRATEGIES: Tuple[str, ...] = ()
 
-# Pillar C: 6 Head-to-Head Exit Counterfactuals replayed on every closed primary trade
+# Pillar C: Purged V2, V3, V4, V5 (synthetic artifact) — keep ONLY V0_BASELINE vs V1_CLASSIC_3RUNG
 SHADOW_VARIANTS: Dict[str, Dict[str, object]] = {
     "V0_BASELINE": {"mode": "BASELINE"},
     "V1_CLASSIC_3RUNG": {"mode": "CLASSIC_3RUNG"},
-    "V2_WIDE_RUNNER": {
-        "mode": "WIDE_RUNNER",
-        "be_r": WIDE_RUNNER_BE_R,
-        "be_lock_r": WIDE_RUNNER_BE_LOCK_R,
-        "trail_arm_r": WIDE_RUNNER_TRAIL_ARM_R,
-        "trail_dist_r": WIDE_RUNNER_TRAIL_DIST_R,
-        "trail_tight_at_r": WIDE_RUNNER_TRAIL_TIGHT_AT_R,
-        "trail_tight_dist_r": WIDE_RUNNER_TRAIL_TIGHT_DIST_R,
-    },
-    "V3_FIXED_20R": {"mode": "FIXED_TARGET", "target_r": 2.00},
-    "V4_UNIFIED_TIGHT": {
-        "mode": "UNIFIED_2STAGE",
-        "s1_r": 0.45,
-        "s1_cap_inr": 1200.0,
-        "s2_r": 0.85,
-        "s2_cap_inr": 2000.0,
-        "base_keep": 0.50,
-        "slope": 0.14,
-        "max_keep": 0.85,
-    },
-    "V5_NO_TRAIL_EOD": {"mode": "NO_TRAIL_EOD"},
 }

@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 from datetime import datetime
-import json
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core import clock
 from core import config as cfg
+from core.io_utils import append_jsonl_locked
 from core import models as m
 from execution.execution_engine import compute_order_charges, round_to_tick
 from execution.risk_manager import RiskManager
@@ -114,8 +114,7 @@ class StrategyEngine:
                 "strategy_version": cfg.STRATEGY_VERSION,
                 "checkpoint": cfg.STRATEGY_CHECKPOINT,
             }
-            with fp.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec) + "\n")
+            append_jsonl_locked(fp, rec)
         return ev
 
     @staticmethod
@@ -147,6 +146,7 @@ class StrategyEngine:
         open_positions: Dict[str, m.Position],
         *,
         feed_paused: bool = False,
+        fut_key: Optional[str] = None,
     ) -> Tuple[m.DecisionEvent, Optional[m.Signal], Optional[m.RiskVerdict]]:
         profile = cfg.PROFILES[profile_key]
         lane = m.Lane(profile.lane)
@@ -167,8 +167,10 @@ class StrategyEngine:
 
         snap = self.md.snapshot(underlying_key, profile.signal_timeframe_min, closed=True)
         feed_age = (now - last_tick_ts).total_seconds() if last_tick_ts else 999.0
+        u_quote = self.md.latest_quote(underlying_key)
+        u_stale = u_quote is not None and not u_quote.is_fresh(now, cfg.MAX_FEED_AGE_SEC)
         min_bars = cfg.WARMUP_15M_BARS if profile.signal_timeframe_min == 15 else cfg.WARMUP_5M_BARS
-        if (not ws_connected) or feed_age > cfg.MAX_FEED_AGE_SEC or snap.bars_count < min_bars:
+        if (not ws_connected) or feed_age > cfg.MAX_FEED_AGE_SEC or u_stale or snap.bars_count < min_bars:
             return self._emit(
                 m.DecisionEvent(now, lane, symbol, bar.ts, m.DecisionStatus.REJECTED_ELIGIBILITY, "FEED_STALE")
             ), None, None
@@ -194,19 +196,9 @@ class StrategyEngine:
                     m.DecisionEvent(now, lane, symbol, bar.ts, m.DecisionStatus.REJECTED_ELIGIBILITY, "EARNINGS_BLACKOUT")
                 ), None, None
 
-        # G3: HTF Trend & Regime Filter (handles both closed 5m bars and rolling 5m bars without stale vol/prev_bar desync)
-        is_rolling = snap.last_bar is not None and bar.ts > snap.last_bar.ts
-        ref_prev = snap.last_bar if is_rolling else snap.prev_bar
-        if is_rolling:
-            minute = self.md.snapshot(underlying_key, 1, closed=True)
-            if minute.last_bar is not None and minute.last_bar.ts == bar.ts and minute.vwap > 0:
-                snap.vwap = minute.vwap
-            s_tf = self.md._series.get((underlying_key, profile.signal_timeframe_min))
-            prior_vols = [b.volume for b in list(s_tf.bars)[-20:]] if (s_tf is not None and s_tf.bars) else []
-            avg_v = (sum(prior_vols) / len(prior_vols)) if prior_vols else 0.0
-            eff_vol_ratio = (bar.volume / avg_v) if avg_v > 0 else 1.0
-        else:
-            eff_vol_ratio = snap.vol_ratio
+        # G3: HTF Trend & Regime Filter (strictly closed 5m/15m bars — no mixed-timestamp rolling state)
+        ref_prev = snap.prev_bar
+        eff_vol_ratio = snap.vol_ratio
 
         if snap.atr14 <= 0 or ref_prev is None:
             return self._emit(
@@ -226,7 +218,7 @@ class StrategyEngine:
                 breakout_lvl = snap.pdl
 
         if side is None:
-            dh, dl = self.md.donchian_levels(underlying_key, profile.signal_timeframe_min, profile.breakout_lookback, include_latest=is_rolling)
+            dh, dl = self.md.donchian_levels(underlying_key, profile.signal_timeframe_min, profile.breakout_lookback, include_latest=False)
             low_adx_breakout = False
             if snap.adx14 >= profile.adx_min:
                 if snap.ema_fast > snap.ema_slow and bar.close > snap.vwap and dh > 0 and bar.close > dh:
@@ -313,6 +305,13 @@ class StrategyEngine:
                     ), None, None
                 return m.DecisionEvent(now, lane, symbol, bar.ts, m.DecisionStatus.NO_SIGNAL, "NO_TRIGGER"), None, None
 
+        # Market-Split Setup Allowlist & Per-Symbol Setup Blocklist
+        if profile.allowed_setups and setup_reason not in profile.allowed_setups:
+            return m.DecisionEvent(now, lane, symbol, bar.ts, m.DecisionStatus.NO_SIGNAL, "SETUP_DISABLED", detail=setup_reason), None, None
+        blocked_for_sym = getattr(cfg, "SYMBOL_BLOCKED_SETUPS", {}).get(symbol, ())
+        if setup_reason in blocked_for_sym:
+            return m.DecisionEvent(now, lane, symbol, bar.ts, m.DecisionStatus.NO_SIGNAL, "SYMBOL_SETUP_BLOCKED", detail=setup_reason), None, None
+
         if profile.require_nifty_15m_ema:
             nif = self.md.snapshot(cfg.NIFTY_SPOT_KEY, 15)
             if nif.bars_count < 21:
@@ -372,214 +371,18 @@ class StrategyEngine:
                 m.DecisionEvent(now, lane, symbol, bar.ts, m.DecisionStatus.NO_SIGNAL, "LOW_VOL", detail=f"vol={eff_vol_ratio:.2f}<{profile.min_vol_ratio:.2f}")
             ), None, None
 
-        # Idempotency key
-        sig_id = f"{lane.value}:{symbol}:{side.value}:{bar.ts.isoformat()}"
+        # Idempotency key normalized to signal timeframe bucket (prevents rolling-5m duplicate signal/ghost storms)
+        tf_bucket = max(1, profile.signal_timeframe_min)
+        norm_ts = bar.ts.replace(minute=(bar.ts.minute // tf_bucket) * tf_bucket, second=0, microsecond=0)
+        sig_id = f"{lane.value}:{symbol}:{side.value}:{norm_ts.isoformat()}"
         if sig_id in self._seen_keys:
             return m.DecisionEvent(now, lane, symbol, bar.ts, m.DecisionStatus.NO_SIGNAL, "DUPLICATE_BAR"), None, None
 
-        # G5: Extension & Ignition / Regime Filter Funnel (LIVE / SHADOW / OFF)
-        lunch_lo, lunch_hi = cfg.NSE_LUNCH_WINDOW_HHMM
-        in_lunch = (
-            profile.exchange == "NSE_FO"
-            and (lunch_lo <= hm < lunch_hi)
-            and (snap.adx14 > 0 and snap.adx14 < profile.adx_lunch_min)
-            and (snap.er_13 < 0.35)
-        )
-        if self._apply_filter("LUNCH_CHOP", profile_key, in_lunch, shadow_tags):
-            self._maybe_spawn_ghost("LUNCH_CHOP", profile_key, symbol, side, bar, snap, now)
-            return self._emit(
-                m.DecisionEvent(now, lane, symbol, bar.ts, m.DecisionStatus.REJECTED_ELIGIBILITY, "LUNCH_CHOP", shadow_tags=tuple(shadow_tags))
-            ), None, None
-
-        if snap.er_13 < cfg.IGNITION_ER_MIN:
-            if setup_reason in ("VWAP_RECLAIM_REV", "FAILED_BO_REV"):
-                shadow_tags.append("LOW_EFFICIENCY")
-            elif self._apply_filter("LOW_EFFICIENCY", profile_key, True, shadow_tags):
-                self._maybe_spawn_ghost("LOW_EFFICIENCY", profile_key, symbol, side, bar, snap, now)
-                return self._emit(
-                    m.DecisionEvent(now, lane, symbol, bar.ts, m.DecisionStatus.REJECTED_ELIGIBILITY, "LOW_EFFICIENCY", detail=f"er={snap.er_13:.2f}", shadow_tags=tuple(shadow_tags))
-                ), None, None
-
-        if self._apply_filter("ADX_EXHAUSTION", profile_key, snap.adx14 > cfg.IGNITION_ADX_MAX, shadow_tags):
-            self._maybe_spawn_ghost("ADX_EXHAUSTION", profile_key, symbol, side, bar, snap, now)
-            return self._emit(
-                m.DecisionEvent(now, lane, symbol, bar.ts, m.DecisionStatus.REJECTED_ELIGIBILITY, "ADX_EXHAUSTION", detail=f"adx={snap.adx14:.1f}", shadow_tags=tuple(shadow_tags))
-            ), None, None
-
-        ext_cap_atr = profile.max_break_ext_atr + (cfg.PE_BREAK_EXT_BONUS_ATR if side == m.Side.PE else 0.0)
-        if abs(bar.close - breakout_lvl) > ext_cap_atr * snap.atr14:
-            if setup_reason in ("VWAP_RECLAIM_REV", "FAILED_BO_REV"):
-                shadow_tags.append("OVEREXTENDED")
-            elif self._apply_filter("OVEREXTENDED", profile_key, True, shadow_tags):
-                self._maybe_spawn_ghost("OVEREXTENDED", profile_key, symbol, side, bar, snap, now)
-                return self._emit(
-                    m.DecisionEvent(now, lane, symbol, bar.ts, m.DecisionStatus.REJECTED_ELIGIBILITY, "OVEREXTENDED", shadow_tags=tuple(shadow_tags))
-                ), None, None
-
-        if self._apply_filter("VWAP_EXTENDED", profile_key, abs(bar.close - snap.vwap) > profile.max_vwap_ext_atr * snap.atr14, shadow_tags):
-            self._maybe_spawn_ghost("VWAP_EXTENDED", profile_key, symbol, side, bar, snap, now)
-            return self._emit(
-                m.DecisionEvent(now, lane, symbol, bar.ts, m.DecisionStatus.REJECTED_ELIGIBILITY, "VWAP_EXTENDED", shadow_tags=tuple(shadow_tags))
-            ), None, None
-
+        # G5: Dead/contradictory filters purged (VWAP_EXTENDED, LOW_EFFICIENCY, ADX_EXHAUSTION, OVEREXTENDED, LUNCH_CHOP)
+        # Option-side EVAPORATING_BID and OPT_BELOW_ATP are evaluated uniformly in G7 below.
         return self._finalize_entry(
-            profile_key, symbol, side, bar, snap, setup_reason, sig_id, shadow_tags, open_positions, now
-        )
-
-    def evaluate_intrabar_ignition(
-        self,
-        profile_key: str,
-        symbol: str,
-        underlying_key: str,
-        quote: m.Quote,
-        now: datetime,
-        ws_connected: bool,
-        last_tick_ts: Optional[datetime],
-        open_positions: Dict[str, m.Position],
-        *,
-        feed_paused: bool = False,
-    ) -> Tuple[Optional[m.DecisionEvent], Optional[m.Signal], Optional[m.RiskVerdict]]:
-        """Zero-lag intrabar early-ignition using Upstox V3 live OFI Z-score + Tape Delta + Micro-Price Skew + ATP."""
-        profile = cfg.PROFILES[profile_key]
-        lane = m.Lane(profile.lane)
-        if feed_paused or not ws_connected:
-            return None, None, None
-        feed_age = (now - last_tick_ts).total_seconds() if last_tick_ts else 999.0
-        if feed_age > cfg.MAX_FEED_AGE_SEC:
-            return None, None, None
-
-        hm = clock.hhmm(now)
-        entry_start, entry_end = clock.effective_entry_window(profile, now)
-        if hm < entry_start or hm > entry_end:
-            return None, None, None
-        if profile.exchange == "MCX_FO" and clock.is_eia_blackout(symbol, now):
-            return None, None, None
-        if profile.exchange == "NSE_FO":
-            if self.resolver.is_in_fo_ban(symbol) or self.resolver.is_in_earnings_blackout(symbol, now.date()):
-                return None, None, None
-
-        snap = self.md.snapshot(underlying_key, profile.signal_timeframe_min)
-        min_bars = cfg.WARMUP_15M_BARS if profile.signal_timeframe_min == 15 else cfg.WARMUP_5M_BARS
-        if snap.atr14 <= 0 or snap.bars_count < min_bars:
-            return None, None, None
-
-        micro = self.md.microstructure(underlying_key)
-        if micro.ticks_seen < 5:
-            return None, None, None
-        ltp = quote.ltp
-        ref_vwap = micro.atp if micro.atp > 0 else snap.vwap
-        if ltp <= 0 or ref_vwap <= 0:
-            return None, None, None
-
-        dh, dl = self.md.donchian_levels(underlying_key, profile.signal_timeframe_min, profile.breakout_lookback, include_latest=True)
-        hi_levels = [v for v in (snap.pdh, dh) if v > 0]
-        lo_levels = [v for v in (snap.pdl, dl) if v > 0]
-        max_ext = cfg.EARLY_IGNITION_MAX_EXT_ATR * snap.atr14
-
-        side: Optional[m.Side] = None
-        if (
-            micro.ofi_z >= cfg.OFI_IGNITION_Z_MIN
-            and micro.tape_delta_60s > 0
-            and micro.micro_skew_avg >= cfg.MICRO_SKEW_IGNITION_MIN
-            and ltp > ref_vwap
-            and any(0.0 < (ltp - lvl) <= max_ext for lvl in hi_levels)
-        ):
-            side = m.Side.CE
-        elif (
-            micro.ofi_z <= -cfg.OFI_IGNITION_Z_MIN
-            and micro.tape_delta_60s < 0
-            and micro.micro_skew_avg <= -cfg.MICRO_SKEW_IGNITION_MIN
-            and ltp < ref_vwap
-            and any(0.0 < (lvl - ltp) <= max_ext for lvl in lo_levels)
-        ):
-            side = m.Side.PE
-
-        if side is None:
-            return None, None, None
-
-        # Align intrabar early-ignition with core trend, ADX, and NIFTY relative-strength gates
-        if snap.ema_fast > 0 and snap.ema_slow > 0:
-            if side == m.Side.CE and not (snap.ema_fast > snap.ema_slow):
-                return None, None, None
-            if side == m.Side.PE and not (snap.ema_fast < snap.ema_slow):
-                return None, None, None
-        if snap.adx14 > 0 and snap.adx14 < profile.adx_min:
-            return None, None, None
-
-        tf = max(1, profile.signal_timeframe_min)
-        bucket_ts = now.replace(minute=(now.minute // tf) * tf, second=0, microsecond=0)
-        sig_id = f"{lane.value}:{symbol}:{side.value}:{bucket_ts.isoformat()}"
-        if sig_id in self._seen_keys:
-            return None, None, None
-
-        if profile.require_nifty_15m_ema:
-            nif = self.md.snapshot(cfg.NIFTY_SPOT_KEY, 15)
-            if nif.bars_count < 21:
-                return None, None, None
-            if (side == m.Side.CE and not (nif.ema_fast > nif.ema_slow)) or (
-                side == m.Side.PE and not (nif.ema_fast < nif.ema_slow)
-            ):
-                return None, None, None
-        elif profile.exchange == "NSE_FO":
-            nif = self.md.snapshot(cfg.NIFTY_SPOT_KEY, 15)
-            if nif.bars_count >= 21 and nif.ema_fast > 0 and nif.ema_slow > 0:
-                rs_val = self.md.relative_strength_vs(underlying_key, cfg.NIFTY_SPOT_KEY, 15)
-                if rs_val is not None:
-                    if side == m.Side.CE and nif.ema_fast < nif.ema_slow and rs_val < cfg.NSE_RS_MIN_DIFF_PCT:
-                        return None, None, None
-                    if side == m.Side.PE and nif.ema_fast > nif.ema_slow and rs_val > -cfg.NSE_RS_MIN_DIFF_PCT:
-                        return None, None, None
-
-        if profile.require_daily_trend:
-            s60 = self.md.snapshot(underlying_key, 60)
-            if s60.bars_count < 21 or snap.daily_ema20 <= 0:
-                return None, None, None
-            if side == m.Side.CE and not (s60.ema_fast > s60.ema_slow and snap.daily_close > snap.daily_ema20):
-                return None, None, None
-            if side == m.Side.PE and not (s60.ema_fast < s60.ema_slow and snap.daily_close < snap.daily_ema20):
-                return None, None, None
-
-        syn_bar = m.Bar(underlying_key, profile.signal_timeframe_min, bucket_ts, ltp, ltp, ltp, ltp, 0.0)
-        ign_tags: List[str] = []
-        lunch_lo, lunch_hi = cfg.NSE_LUNCH_WINDOW_HHMM
-        in_lunch = (
-            profile.exchange == "NSE_FO"
-            and (lunch_lo <= hm < lunch_hi)
-            and (snap.adx14 > 0 and snap.adx14 < profile.adx_lunch_min)
-            and (snap.er_13 < 0.35)
-        )
-        if self._apply_filter("LUNCH_CHOP", profile_key, in_lunch, ign_tags):
-            if not self._should_emit_reject(sig_id, "LUNCH_CHOP", True):
-                return None, None, None
-            self._maybe_spawn_ghost("LUNCH_CHOP", profile_key, symbol, side, syn_bar, snap, now)
-            return self._emit(
-                m.DecisionEvent(now, lane, symbol, bucket_ts, m.DecisionStatus.REJECTED_ELIGIBILITY, "LUNCH_CHOP", shadow_tags=tuple(ign_tags))
-            ), None, None
-        if self._apply_filter("LOW_EFFICIENCY", profile_key, snap.er_13 < cfg.IGNITION_ER_MIN, ign_tags):
-            if not self._should_emit_reject(sig_id, "LOW_EFFICIENCY", True):
-                return None, None, None
-            self._maybe_spawn_ghost("LOW_EFFICIENCY", profile_key, symbol, side, syn_bar, snap, now)
-            return self._emit(
-                m.DecisionEvent(now, lane, symbol, bucket_ts, m.DecisionStatus.REJECTED_ELIGIBILITY, "LOW_EFFICIENCY", detail=f"er={snap.er_13:.2f}", shadow_tags=tuple(ign_tags))
-            ), None, None
-        if self._apply_filter("ADX_EXHAUSTION", profile_key, snap.adx14 > cfg.IGNITION_ADX_MAX, ign_tags):
-            if not self._should_emit_reject(sig_id, "ADX_EXHAUSTION", True):
-                return None, None, None
-            self._maybe_spawn_ghost("ADX_EXHAUSTION", profile_key, symbol, side, syn_bar, snap, now)
-            return self._emit(
-                m.DecisionEvent(now, lane, symbol, bucket_ts, m.DecisionStatus.REJECTED_ELIGIBILITY, "ADX_EXHAUSTION", detail=f"adx={snap.adx14:.1f}", shadow_tags=tuple(ign_tags))
-            ), None, None
-        if self._apply_filter("VWAP_EXTENDED", profile_key, abs(ltp - ref_vwap) > profile.max_vwap_ext_atr * snap.atr14, ign_tags):
-            if not self._should_emit_reject(sig_id, "VWAP_EXTENDED", True):
-                return None, None, None
-            self._maybe_spawn_ghost("VWAP_EXTENDED", profile_key, symbol, side, syn_bar, snap, now)
-            return self._emit(
-                m.DecisionEvent(now, lane, symbol, bucket_ts, m.DecisionStatus.REJECTED_ELIGIBILITY, "VWAP_EXTENDED", shadow_tags=tuple(ign_tags))
-            ), None, None
-
-        return self._finalize_entry(
-            profile_key, symbol, side, syn_bar, snap, "OFI_EARLY_IGNITION", sig_id, ign_tags, open_positions, now,
-            dedupe_rejects=True,
+            profile_key, symbol, side, bar, snap, setup_reason, sig_id, shadow_tags, open_positions, now,
+            underlying_key=underlying_key, fut_key=fut_key,
         )
 
     def _should_emit_reject(self, sig_id: str, reason_code: str, dedupe_rejects: bool) -> bool:
@@ -592,6 +395,74 @@ class StrategyEngine:
             self._seen_intrabar_rejects.clear()
         self._seen_intrabar_rejects.add(key)
         return True
+
+    def _build_entry_telemetry(
+        self,
+        profile_key: str,
+        symbol: str,
+        side: m.Side,
+        underlying_key: str,
+        fut_key: Optional[str],
+        expiry: Any,
+        underlying_ltp: float,
+        chosen_contract: m.Contract,
+        chosen_quote: m.Quote,
+    ) -> Dict[str, Any]:
+        """Captures strictly observed OI, option-band, IV/Greeks, and RS telemetry (log-only, zero fabricated values)."""
+        profile = cfg.PROFILES[profile_key]
+        oi_key = fut_key or (underlying_key if profile.exchange == "MCX_FO" and underlying_key else None)
+        fut_oi: Optional[int] = None
+        fut_oi_delta_5m: Optional[int] = None
+        fut_oi_delta_15m: Optional[int] = None
+        oi_regime: Optional[str] = None
+        if oi_key:
+            f_ms = self.md.microstructure(oi_key)
+            f_q = self.md.latest_quote(oi_key)
+            raw_foi = f_q.oi if (f_q is not None and f_q.oi > 0) else f_ms.oi
+            if raw_foi > 0:
+                fut_oi = int(raw_foi)
+                if f_ms.ticks_seen >= 2:
+                    fut_oi_delta_5m = int(f_ms.oi_delta_5m)
+            fut_oi_delta_15m = f_ms.oi_delta_15m
+            oi_regime = f_ms.oi_regime
+
+        ce_band = self.resolver.resolve_strike_band(symbol, underlying_ltp, m.Side.CE, expiry, width=2)
+        pe_band = self.resolver.resolve_strike_band(symbol, underlying_ltp, m.Side.PE, expiry, width=2)
+        band = self.md.option_band_oi_summary(ce_band, pe_band, underlying_ltp, side)
+
+        opt_ms = self.md.microstructure(chosen_contract.instrument_key)
+        raw_opt_oi = chosen_quote.oi if chosen_quote.oi > 0 else opt_ms.oi
+        opt_oi: Optional[int] = int(raw_opt_oi) if raw_opt_oi > 0 else None
+        opt_oi_delta_5m: Optional[int] = int(opt_ms.oi_delta_5m) if (opt_oi is not None and opt_ms.ticks_seen >= 2) else None
+        opt_iv: Optional[float] = (
+            round(chosen_quote.iv, 4) if (chosen_quote.iv is not None and chosen_quote.iv > 0) else opt_ms.iv
+        )
+        opt_iv_delta_5m: Optional[float] = (
+            round(opt_ms.iv_delta_5m, 4) if (opt_iv is not None and opt_ms.ticks_seen >= 2) else None
+        )
+        rs_vs_nifty = (
+            self.md.relative_strength_vs(underlying_key, cfg.NIFTY_SPOT_KEY, 15)
+            if (profile.exchange == "NSE_FO" and underlying_key)
+            else None
+        )
+        return {
+            "fut_key": oi_key,
+            "fut_oi": fut_oi,
+            "fut_oi_delta_5m": fut_oi_delta_5m,
+            "fut_oi_delta_15m": fut_oi_delta_15m,
+            "oi_regime": oi_regime,
+            "band_ce_oi_delta_15m": band["band_ce_oi_delta_15m"],
+            "band_pe_oi_delta_15m": band["band_pe_oi_delta_15m"],
+            "band_pcr_delta": band["band_pcr_delta"],
+            "oi_wall_ahead": band["oi_wall_ahead"],
+            "oi_wall_ahead_oi": band["oi_wall_ahead_oi"],
+            "opt_oi": opt_oi,
+            "opt_oi_delta_5m": opt_oi_delta_5m,
+            "opt_iv": opt_iv,
+            "opt_iv_delta_5m": opt_iv_delta_5m,
+            "opt_theta": chosen_quote.theta,
+            "rs_vs_nifty_pct": rs_vs_nifty,
+        }
 
     def _finalize_entry(
         self,
@@ -607,6 +478,8 @@ class StrategyEngine:
         now: datetime,
         *,
         dedupe_rejects: bool = False,
+        underlying_key: str = "",
+        fut_key: Optional[str] = None,
     ) -> Tuple[Optional[m.DecisionEvent], Optional[m.Signal], Optional[m.RiskVerdict]]:
         profile = cfg.PROFILES[profile_key]
         lane = m.Lane(profile.lane)
@@ -657,18 +530,14 @@ class StrategyEngine:
                 last_g7_reason = "DELTA_OUT_OF_BOUNDS"
                 continue
 
-            flow = analyze_orderbook(q)
+            flow = analyze_orderbook(q, evap_ratio=profile.evaporating_bid_ratio)
             if flow.has_depth:
-                if self._apply_filter("SPOOFED_BOOK", profile_key, flow.is_spoofed_book, cand_tags):
-                    last_g7_reason = f"SPOOFED_BOOK:{flow.spoof_reason}"
-                    last_g7_blocked = ("SPOOFED_BOOK", cand, q)
-                    continue
                 if self._apply_filter("EVAPORATING_BID", profile_key, flow.is_evaporating_bid, cand_tags):
                     last_g7_reason = "EVAPORATING_BID"
                     last_g7_blocked = ("EVAPORATING_BID", cand, q)
                     continue
 
-            if setup_reason not in ("VWAP_RECLAIM_REV", "FAILED_BO_REV") and q.atp > 0 and q.ltp > 0:
+            if q.atp > 0 and q.ltp > 0:
                 if self._apply_filter("OPT_BELOW_ATP", profile_key, q.ltp < q.atp * 0.98, cand_tags):
                     last_g7_reason = "OPT_BELOW_ATP"
                     last_g7_blocked = ("OPT_BELOW_ATP", cand, q)
@@ -704,6 +573,18 @@ class StrategyEngine:
         raw_opt_risk = max(min_opt_risk, min(delta_used * u_sl_dist, profile.max_opt_risk_pct * chosen_quote.ask))
         opt_risk_pts = round_to_tick(raw_opt_risk, chosen_contract.tick_size)
 
+        entry_telemetry = self._build_entry_telemetry(
+            profile_key=profile_key,
+            symbol=symbol,
+            side=side,
+            underlying_key=underlying_key,
+            fut_key=fut_key,
+            expiry=expiry,
+            underlying_ltp=bar.close,
+            chosen_contract=chosen_contract,
+            chosen_quote=chosen_quote,
+        )
+
         sig = m.Signal(
             signal_id=sig_id,
             lane=lane,
@@ -720,6 +601,7 @@ class StrategyEngine:
             opt_risk_pts=opt_risk_pts,
             underlying_sl=u_sl,
             shadow_tags=tuple(chosen_shadow_tags),
+            entry_telemetry=entry_telemetry,
         )
 
         # G8: Risk Authority Gate

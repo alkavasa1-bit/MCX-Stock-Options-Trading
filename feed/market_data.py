@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Deque, Dict, List, Optional, Set, Tuple
 
+from core import clock
 from core import config as cfg
 from core import models as m
 
@@ -29,7 +30,7 @@ class OrderbookFlow:
     spoof_reason: str = ""
 
 
-def analyze_orderbook(quote: m.Quote) -> OrderbookFlow:
+def analyze_orderbook(quote: m.Quote, evap_ratio: Optional[float] = None) -> OrderbookFlow:
     """Zero-lag orderbook spoof, ask-block-wall, and evaporating-bid detector."""
     if not quote.bid_depth or not quote.ask_depth:
         return OrderbookFlow(has_depth=False)
@@ -45,7 +46,8 @@ def analyze_orderbook(quote: m.Quote) -> OrderbookFlow:
     else:
         total_ratio = (top5_b / float(top5_a)) if top5_a > 0 else 1.0
 
-    evap = top3_a > 0 and top3_ratio < cfg.BOOK_EVAPORATING_BID_RATIO
+    eff_evap_ratio = float(cfg.BOOK_EVAPORATING_BID_RATIO if evap_ratio is None else evap_ratio)
+    evap = eff_evap_ratio > 0.0 and top3_a > 0 and top3_ratio < eff_evap_ratio
 
     spoofed = False
     spoof_reason = ""
@@ -75,6 +77,19 @@ def analyze_orderbook(quote: m.Quote) -> OrderbookFlow:
     )
 
 
+def classify_oi_regime(price_delta: Optional[float], oi_delta: Optional[int]) -> Optional[str]:
+    """4-quadrant OI buildup/unwinding classifier. Returns None if live price/OI delta is absent or flat."""
+    if price_delta is None or oi_delta is None or price_delta == 0.0 or oi_delta == 0:
+        return None
+    if price_delta > 0.0 and oi_delta > 0:
+        return "LONG_BUILDUP"
+    if price_delta < 0.0 and oi_delta > 0:
+        return "SHORT_BUILDUP"
+    if price_delta > 0.0 and oi_delta < 0:
+        return "SHORT_COVERING"
+    return "LONG_UNWINDING"
+
+
 @dataclass(frozen=True)
 class MicrostructureSnapshot:
     """Zero-lag institutional microstructure telemetry (OFI + Micro-Price + Tape Delta + OI/IV)."""
@@ -91,6 +106,9 @@ class MicrostructureSnapshot:
     top3_flow_ratio: float = 1.0
     oi: int = 0
     oi_delta_5m: int = 0
+    oi_delta_15m: Optional[int] = None
+    price_delta_15m: Optional[float] = None
+    oi_regime: Optional[str] = None
     iv: Optional[float] = None
     iv_delta_5m: float = 0.0
 
@@ -118,6 +136,8 @@ class _MicroTracker:
         self._tape_win: Deque[Tuple[float, float]] = deque()
         self._skew_win: Deque[float] = deque(maxlen=10)
         self._oi_win: Deque[Tuple[float, int]] = deque()
+        self._oi_win_15m: Deque[Tuple[float, int]] = deque()
+        self._px_win_15m: Deque[Tuple[float, float]] = deque()
         self._iv_win: Deque[Tuple[float, float]] = deque()
 
     def on_tick(self, q: m.Quote, trade_qty: int) -> None:
@@ -180,10 +200,13 @@ class _MicroTracker:
         if q.ltp > 0:
             self._prev_ltp = q.ltp
 
-        # 3. 5-Minute OI & IV Velocity
+        # 3. 5-Minute & 15-Minute OI, Price & IV Velocity (observed-only; zero fabricated values)
         if q.oi > 0:
             self.last_oi = q.oi
             self._oi_win.append((ts_s, q.oi))
+            self._oi_win_15m.append((ts_s, q.oi))
+        if q.ltp > 0:
+            self._px_win_15m.append((ts_s, q.ltp))
         if q.iv is not None and q.iv > 0:
             self.last_iv = q.iv
             self._iv_win.append((ts_s, q.iv))
@@ -198,6 +221,11 @@ class _MicroTracker:
             self._oi_win.popleft()
         while self._iv_win and self._iv_win[0][0] < cut_300:
             self._iv_win.popleft()
+        cut_900 = ts_s - 900.0
+        while self._oi_win_15m and self._oi_win_15m[0][0] < cut_900:
+            self._oi_win_15m.popleft()
+        while self._px_win_15m and self._px_win_15m[0][0] < cut_900:
+            self._px_win_15m.popleft()
 
     def snapshot(self) -> MicrostructureSnapshot:
         ofi_60 = sum(v for _, v in self._ofi_win)
@@ -213,6 +241,9 @@ class _MicroTracker:
                 ofi_z = 2.5 if ofi_60 > 0 else -2.5
         skew_avg = (sum(self._skew_win) / len(self._skew_win)) if self._skew_win else 0.0
         oi_d5 = (self._oi_win[-1][1] - self._oi_win[0][1]) if len(self._oi_win) >= 2 else 0
+        oi_d15 = int(self._oi_win_15m[-1][1] - self._oi_win_15m[0][1]) if len(self._oi_win_15m) >= 2 else None
+        px_d15 = round(self._px_win_15m[-1][1] - self._px_win_15m[0][1], 4) if len(self._px_win_15m) >= 2 else None
+        oi_reg = classify_oi_regime(px_d15, oi_d15)
         iv_d5 = (self._iv_win[-1][1] - self._iv_win[0][1]) if len(self._iv_win) >= 2 else 0.0
         return MicrostructureSnapshot(
             instrument_key=self.instrument_key,
@@ -228,6 +259,9 @@ class _MicroTracker:
             top3_flow_ratio=round(self.last_top3_flow, 3),
             oi=self.last_oi,
             oi_delta_5m=int(oi_d5),
+            oi_delta_15m=oi_d15,
+            price_delta_15m=px_d15,
+            oi_regime=oi_reg,
             iv=round(self.last_iv, 4) if self.last_iv is not None else None,
             iv_delta_5m=round(iv_d5, 4),
         )
@@ -355,8 +389,8 @@ class _BarSeries:
                     dx = 100.0 * abs(pdi - mdi) / (pdi + mdi)
                     if len(self._dx_buf) < n:
                         self._dx_buf.append(dx)
-                        if len(self._dx_buf) == n:
-                            self.adx14 = sum(self._dx_buf) / n
+                        if len(self._dx_buf) >= 5:
+                            self.adx14 = sum(self._dx_buf) / len(self._dx_buf)
                     else:
                         self.adx14 = (self.adx14 * (n - 1) + dx) / n
 
@@ -454,6 +488,7 @@ class MarketDataStore:
         self._series: Dict[Tuple[str, int], _BarSeries] = {}
         self._daily_levels: Dict[str, Tuple[float, float, float, float]] = {}
         self._micro: Dict[str, _MicroTracker] = {}
+        self._prev_ts_before_jump: Dict[str, datetime] = {}
 
     def ensure_series(self, instrument_key: str, tf_min: int, ema_fast: int = 9, ema_slow: int = 21) -> _BarSeries:
         k = (instrument_key, tf_min)
@@ -470,6 +505,7 @@ class MarketDataStore:
         for k in list(self.quotes.keys()):
             if k not in keep_keys:
                 self.quotes.pop(k, None)
+                self._prev_ts_before_jump.pop(k, None)
                 removed += 1
         for k in list(self._micro.keys()):
             if k not in keep_keys:
@@ -509,9 +545,19 @@ class MarketDataStore:
 
     def on_tick(self, quote: m.Quote, timeframes: Tuple[int, ...] = (1, 5, 15, 60)) -> List[m.Bar]:
         """Updates live quote, microstructure tracker (preserving OFI/CVD on reconnect snapshots), and bar series."""
+        if (clock.to_ist(quote.ts) - clock.now_ist()).total_seconds() > 10.0:
+            return []
         prev = self.quotes.get(quote.instrument_key)
         if prev is not None and quote.ts < prev.ts:
-            return []
+            pre_jump = self._prev_ts_before_jump.get(quote.instrument_key)
+            if pre_jump is not None and pre_jump < quote.ts < prev.ts:
+                self._prev_ts_before_jump.pop(quote.instrument_key, None)
+            else:
+                return []
+        elif prev is not None and prev.ts.date() == quote.ts.date() and (quote.ts - prev.ts).total_seconds() > 300.0 and not quote.is_snapshot:
+            self._prev_ts_before_jump[quote.instrument_key] = prev.ts
+        else:
+            self._prev_ts_before_jump.pop(quote.instrument_key, None)
         self.quotes[quote.instrument_key] = quote
         same_session = prev is not None and prev.ts.date() == quote.ts.date()
 
@@ -712,3 +758,78 @@ class MarketDataStore:
         if sym_chg is None or bench_chg is None:
             return None
         return round(sym_chg - bench_chg, 3)
+
+    def option_band_oi_summary(
+        self,
+        ce_contracts: List[m.Contract],
+        pe_contracts: List[m.Contract],
+        underlying_ltp: float,
+        side: m.Side,
+    ) -> Dict[str, Optional[float]]:
+        """Aggregates live 15m OI delta, PCR delta, and nearest OI wall across the subscribed option band.
+
+        Strictly returns None for any metric lacking live OI data (zero fabricated values).
+        """
+        ce_deltas: List[int] = []
+        pe_deltas: List[int] = []
+        ce_oi_cur = 0
+        ce_oi_prev = 0
+        pe_oi_cur = 0
+        pe_oi_prev = 0
+
+        for c in ce_contracts:
+            ms = self.microstructure(c.instrument_key)
+            q = self.latest_quote(c.instrument_key)
+            oi_val = q.oi if (q is not None and q.oi > 0) else ms.oi
+            if oi_val > 0:
+                ce_oi_cur += oi_val
+                if ms.oi_delta_15m is not None:
+                    ce_deltas.append(ms.oi_delta_15m)
+                    ce_oi_prev += max(0, oi_val - ms.oi_delta_15m)
+                else:
+                    ce_oi_prev += oi_val
+
+        for c in pe_contracts:
+            ms = self.microstructure(c.instrument_key)
+            q = self.latest_quote(c.instrument_key)
+            oi_val = q.oi if (q is not None and q.oi > 0) else ms.oi
+            if oi_val > 0:
+                pe_oi_cur += oi_val
+                if ms.oi_delta_15m is not None:
+                    pe_deltas.append(ms.oi_delta_15m)
+                    pe_oi_prev += max(0, oi_val - ms.oi_delta_15m)
+                else:
+                    pe_oi_prev += oi_val
+
+        band_ce_d15: Optional[int] = sum(ce_deltas) if ce_deltas else None
+        band_pe_d15: Optional[int] = sum(pe_deltas) if pe_deltas else None
+        band_pcr_delta: Optional[float] = None
+        if ce_oi_cur > 0 and pe_oi_cur > 0 and ce_oi_prev > 0 and (ce_deltas or pe_deltas):
+            pcr_cur = pe_oi_cur / float(ce_oi_cur)
+            pcr_prev = pe_oi_prev / float(ce_oi_prev)
+            band_pcr_delta = round(pcr_cur - pcr_prev, 4)
+
+        wall_strike: Optional[float] = None
+        wall_oi: Optional[int] = None
+        if underlying_ltp > 0:
+            if side == m.Side.CE:
+                candidates = [c for c in ce_contracts if c.strike >= underlying_ltp]
+            else:
+                candidates = [c for c in pe_contracts if c.strike <= underlying_ltp]
+            best_oi = 0
+            for c in candidates:
+                q = self.latest_quote(c.instrument_key)
+                ms = self.microstructure(c.instrument_key)
+                oi_val = q.oi if (q is not None and q.oi > 0) else ms.oi
+                if oi_val > best_oi:
+                    best_oi = oi_val
+                    wall_strike = float(c.strike)
+                    wall_oi = int(oi_val)
+
+        return {
+            "band_ce_oi_delta_15m": band_ce_d15,
+            "band_pe_oi_delta_15m": band_pe_d15,
+            "band_pcr_delta": band_pcr_delta,
+            "oi_wall_ahead": wall_strike,
+            "oi_wall_ahead_oi": wall_oi,
+        }

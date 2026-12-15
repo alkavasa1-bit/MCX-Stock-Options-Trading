@@ -12,18 +12,27 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
 import json
-import os
+import logging
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 import uuid
 
 from core import clock
 from core import config as cfg
+from core.io_utils import append_jsonl_locked, atomic_write_json
 from core import models as m
 from execution.execution_engine import book_price, compute_order_charges, round_to_tick
 from feed.instrument_resolver import InstrumentResolver
 from feed.market_data import MarketDataStore, analyze_orderbook
 from strategy import exits
+log = logging.getLogger(__name__)
+
+try:
+    from shadow.cartridges import discover_cartridges
+except Exception as exc:
+    log.warning("Shadow cartridges unavailable: %s", exc)
+    def discover_cartridges(cartridges_dir=None):  # type: ignore[misc]
+        return []
 
 # Re-export shared session classifier for backward compatibility
 classify_session_bucket = clock.classify_session_bucket
@@ -46,9 +55,12 @@ def _journal_rows(path: Path) -> Iterator[dict]:
     if path.is_file():
         with path.open(encoding="utf-8") as fh:
             for line in fh:
+                if not line.strip():
+                    continue
                 try:
                     row = json.loads(line)
-                except json.JSONDecodeError:
+                except json.JSONDecodeError as exc:
+                    log.warning("Skipping malformed JSONL row in %s: %s", path, exc)
                     continue
                 if isinstance(row, dict):
                     yield row
@@ -102,29 +114,60 @@ class ShadowStrategyLab:
         self._nse_orb30: Dict[Tuple[str, date], Tuple[float, float]] = {}
         self._nse_first15: Dict[Tuple[str, date], Tuple[float, float, float]] = {}
         self._mcx_asia_range: Dict[Tuple[str, date], Tuple[float, float]] = {}
+        self._cartridges: Dict[str, Any] = {}
+        for cart in discover_cartridges():
+            self._cartridges[str(cart.name)] = cart
         self._state_file = self.reports_dir / "open_shadows.json"
         if self._state_file.is_file():
             self._restore_state()
 
     def _restore_state(self) -> None:
-        state = json.loads(self._state_file.read_text(encoding="utf-8"))
-        self._day = date.fromisoformat(state["day"]) if state["day"] else None
-        self._seen_signals.update(state["seen"])
-        self._daily_counts.update({(tag, symbol): n for tag, symbol, n in state["counts"]})
+        try:
+            state = json.loads(self._state_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            log.warning("Corrupt open_shadows.json (%s); starting with empty shadow state", exc)
+            return
+        if not isinstance(state, dict):
+            log.warning("Invalid open_shadows.json root type %s; ignoring", type(state).__name__)
+            return
+        try:
+            raw_day = state.get("day")
+            self._day = date.fromisoformat(raw_day) if raw_day else None
+        except Exception as exc:
+            log.warning("Invalid day in open_shadows.json (%s); resetting day", exc)
+            self._day = None
+        seen = state.get("seen")
+        if isinstance(seen, list):
+            self._seen_signals.update(str(s) for s in seen)
+        counts = state.get("counts")
+        if isinstance(counts, list):
+            for item in counts:
+                try:
+                    tag, symbol, n = item
+                    self._daily_counts[(str(tag), str(symbol))] = int(n)
+                except Exception:
+                    continue
         closed_ids = {r.get("shadow_id") for path in (self._entries_file, self._ghosts_file) for r in _journal_rows(path)}
-        for row in state["positions"]:
-            if row["shadow_id"] in closed_ids:
+        positions = state.get("positions")
+        if not isinstance(positions, list):
+            return
+        for row in positions:
+            if not isinstance(row, dict) or row.get("shadow_id") in closed_ids:
                 continue
-            contract = row["contract"]
-            contract["expiry"] = date.fromisoformat(contract["expiry"])
-            contract["side"] = m.Side(contract["side"])
-            row["contract"] = m.Contract(**contract)
-            row["entry_ts"] = datetime.fromisoformat(row["entry_ts"])
-            row["lane"] = m.Lane(row["lane"])
-            row.setdefault("entry_iv", None)
-            row.setdefault("bars_since_peak", 0)
-            sp = ShadowPosition(**row)
-            self.open_shadows[sp.shadow_id] = sp
+            try:
+                row = dict(row)
+                contract = dict(row["contract"])
+                contract["expiry"] = date.fromisoformat(contract["expiry"])
+                contract["side"] = m.Side(contract["side"])
+                row["contract"] = m.Contract(**contract)
+                row["entry_ts"] = datetime.fromisoformat(row["entry_ts"])
+                row["lane"] = m.Lane(row["lane"])
+                row.setdefault("entry_iv", None)
+                row.setdefault("bars_since_peak", 0)
+                sp = ShadowPosition(**row)
+                self.open_shadows[sp.shadow_id] = sp
+            except Exception as exc:
+                log.warning("Skipping corrupt shadow position record %s: %s", row.get("shadow_id"), exc)
 
     def persist_state(self) -> None:
         state = {
@@ -133,12 +176,7 @@ class ShadowStrategyLab:
             "seen": sorted(self._seen_signals),
             "positions": [asdict(p) for p in self.open_shadows.values()],
         }
-        tmp = self._state_file.with_suffix(".tmp")
-        with tmp.open("w", encoding="utf-8") as fh:
-            json.dump(state, fh, default=lambda value: value.isoformat())
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, self._state_file)
+        atomic_write_json(self._state_file, state)
 
     def _roll_day(self, today: date) -> None:
         if self._day == today:
@@ -334,6 +372,10 @@ class ShadowStrategyLab:
         snap = md.snapshot(underlying_key, profile.signal_timeframe_min)
         if snap.atr14 <= 0 or snap.bars_count < 15:
             return None
+        if (snap.adx14 > 0 and snap.adx14 < profile.adx_min) or (
+            profile_key == "NSE_STOCK" and snap.er_13 < cfg.IGNITION_ER_MIN
+        ):
+            return None
         micro = md.microstructure(underlying_key)
         if micro.ticks_seen < 5:
             return None
@@ -410,6 +452,8 @@ class ShadowStrategyLab:
                 continue
             oq = md.latest_quote(cand.instrument_key)
             if oq is None or shadow_entry_price(profile, cand, oq, now) is None:
+                continue
+            if oq.atp > 0 and oq.ltp > 0 and oq.ltp < oq.atp * 0.98:
                 continue
             flow = analyze_orderbook(oq)
             if flow.has_depth and (flow.is_spoofed_book or flow.is_evaporating_bid):
@@ -565,9 +609,6 @@ class ShadowStrategyLab:
                 elif snap.ema_fast < snap.ema_slow and nif_dn and bar.high >= min(snap.vwap, snap.ema_fast) and bar.close < min(snap.vwap, snap.ema_fast) and bar.close < bar.open and bar.body_ratio >= 0.45:
                     triggers.append(("NSE_VWAP_PULLBACK", m.Side.PE, f"vwap={snap.vwap:.1f} ema9={snap.ema_fast:.1f}"))
 
-        if not triggers:
-            return []
-
         expiry = resolver.nearest_valid_expiry(symbol, profile.min_dte_trading_days, now.date())
         if expiry is None:
             return []
@@ -605,6 +646,103 @@ class ShadowStrategyLab:
             )
             if sp is not None:
                 spawned.append(sp)
+
+        # Pillar A+: Plug-and-Play Shadow Challenger Cartridges (Delete-File Isolated)
+        if self._cartridges:
+            umicro = md.microstructure(underlying_key)
+            dh_c, dl_c = md.donchian_levels(underlying_key, bar.timeframe_min, lookback)
+            rs_c = md.relative_strength_vs(underlying_key, cfg.NIFTY_SPOT_KEY, 15) if profile.exchange == "NSE_FO" else None
+            ema_bias = "BULL" if snap.ema_fast > snap.ema_slow else ("BEAR" if snap.ema_fast < snap.ema_slow else "FLAT")
+            vwap_bias = "ABOVE" if (snap.vwap > 0 and bar.close > snap.vwap) else ("BELOW" if (snap.vwap > 0 and bar.close < snap.vwap) else "FLAT")
+            vwap_ext = abs(bar.close - snap.vwap) / snap.atr14 if (snap.vwap > 0 and snap.atr14 > 0) else 0.0
+            for cart_name, cart in list(self._cartridges.items()):
+                if profile.lane not in getattr(cart, "lanes", ()):
+                    continue
+                if self._has_open(cart_name, symbol):
+                    continue
+                # Pre-resolve candidate option quote for the bar's directional bias
+                pref_side = m.Side.CE if (bar.close >= snap.vwap and bar.close >= bar.open) else m.Side.PE
+                atm_c, itm1_c = resolver.resolve_strikes(symbol, bar.close, pref_side, expiry)
+                cand_c, cand_q = None, None
+                for cand in (atm_c, itm1_c):
+                    if cand is None:
+                        continue
+                    q = md.latest_quote(cand.instrument_key)
+                    if q is not None and shadow_entry_price(profile, cand, q, now) is not None:
+                        cand_c, cand_q = cand, q
+                        break
+                if cand_c is None or cand_q is None:
+                    continue
+                flow_c = analyze_orderbook(cand_q)
+                c_state = {
+                    "lane": profile.lane,
+                    "profile_key": profile_key,
+                    "symbol": symbol,
+                    "er_13": snap.er_13,
+                    "adx14": snap.adx14,
+                    "atr14": snap.atr14,
+                    "vwap": snap.vwap,
+                    "vwap_ext_atr": vwap_ext,
+                    "vol_ratio": snap.vol_ratio,
+                    "body_ratio": bar.body_ratio,
+                    "bar_open": bar.open,
+                    "bar_close": bar.close,
+                    "prev_close": snap.prev_bar.close if snap.prev_bar else bar.open,
+                    "donchian_high": dh_c,
+                    "donchian_low": dl_c,
+                    "rs_vs_nifty_pct": rs_c,
+                    "ofi_z": umicro.ofi_z,
+                    "tape_delta_60s": umicro.tape_delta_60s,
+                    "micro_skew": umicro.micro_skew_avg,
+                    "ema_bias": ema_bias,
+                    "vwap_bias": vwap_bias,
+                    "opt_ltp": cand_q.ltp,
+                    "opt_atp": cand_q.atp,
+                    "bid_ask_ratio": flow_c.top3_flow_ratio if flow_c.has_depth else 1.0,
+                    "is_spoofed_book": flow_c.is_spoofed_book,
+                    "is_evaporating_bid": flow_c.is_evaporating_bid,
+                    "cancel_ratio": 0.80 if flow_c.is_spoofed_book else 0.0,
+                    "spread_pct": cand_q.rel_spread * 100.0,
+                }
+                try:
+                    dec = cart.evaluate_entry(c_state)
+                except Exception as exc:
+                    log.warning("Shadow cartridge %s evaluate_entry failed for %s: %s", cart_name, symbol, exc)
+                    continue
+                if dec.action not in ("ENTER_CE", "ENTER_PE"):
+                    continue
+                c_side = m.Side.CE if dec.action == "ENTER_CE" else m.Side.PE
+                if c_side != pref_side:
+                    atm_s, itm1_s = resolver.resolve_strikes(symbol, bar.close, c_side, expiry)
+                    cand_c, cand_q = None, None
+                    for cand in (atm_s, itm1_s):
+                        if cand is None:
+                            continue
+                        q = md.latest_quote(cand.instrument_key)
+                        if q is not None and shadow_entry_price(profile, cand, q, now) is not None:
+                            cand_c, cand_q = cand, q
+                            break
+                    if cand_c is None or cand_q is None:
+                        continue
+                dedupe = f"{cart_name}:{symbol}:{c_side.value}:{bar.ts.isoformat()}"
+                if dedupe in self._seen_signals:
+                    continue
+                self._seen_signals.add(dedupe)
+                sp = self._spawn_shadow(
+                    category="STRATEGY",
+                    tag=cart_name,
+                    profile_key=profile_key,
+                    symbol=symbol,
+                    side=c_side,
+                    underlying_px=bar.close,
+                    atr_val=snap.atr14,
+                    contract=cand_c,
+                    quote=cand_q,
+                    now=now,
+                    detail=f"{dec.reason} conf={dec.confidence:.2f}",
+                )
+                if sp is not None:
+                    spawned.append(sp)
         return spawned
 
     def _close_shadow(self, shadow_id: str, exit_bid: float, exit_reason: str, now: datetime) -> Dict[str, Any]:
@@ -648,8 +786,13 @@ class ShadowStrategyLab:
             "checkpoint": cfg.STRATEGY_CHECKPOINT,
         }
         target = self._entries_file if pos.category == "STRATEGY" else self._ghosts_file
-        with target.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec) + "\n")
+        append_jsonl_locked(target, rec)
+        cart = self._cartridges.get(pos.tag)
+        if cart is not None:
+            try:
+                cart.record_outcome(net_r)
+            except Exception as exc:
+                log.warning("Shadow cartridge %s record_outcome failed: %s", pos.tag, exc)
         del self.open_shadows[shadow_id]
         self.persist_state()
         return rec
@@ -722,8 +865,8 @@ class ShadowStrategyLab:
                     closed_recs.append(self._close_shadow(sid, live_bid, r3_exit, now))
                     continue
 
-            # Dynamic Microstructure-Aware Profit Lock (full PositionManager parity: Stage 2 runners >= 1.50R)
-            if opt_micro is not None and pos.active_rung >= 2 and pos.mfe_r >= 1.50:
+            # Dynamic Microstructure-Aware Profit Lock (Stage-2 85% lock >=1.50R + Mid-Zone G2R Shield >=0.70R & bid >= BE)
+            if opt_micro is not None and ((pos.active_rung >= 2 and pos.mfe_r >= 1.50) or (pos.active_rung == 0 and pos.mfe_r >= 0.70)):
                 dyn_stage, dyn_sl = exits.compute_dynamic_microstructure_floor(
                     entry_fill=pos.entry_fill,
                     confirmed_peak_bid=pos.peak_bid,
@@ -734,16 +877,41 @@ class ShadowStrategyLab:
                     ofi_z=float(getattr(opt_micro, "ofi_z", 0.0)),
                     micro_skew_avg=float(getattr(opt_micro, "micro_skew_avg", 0.0)),
                     top3_flow_ratio=float(getattr(opt_micro, "top3_flow_ratio", 1.0)),
+                    mfe_r=pos.mfe_r,
+                    executable_bid=live_bid,
                 )
                 if dyn_stage is not None and dyn_sl > pos.current_opt_sl:
                     pos.exit_stage = dyn_stage
                     pos.current_opt_sl = dyn_sl
+                    if dyn_stage == "STAGE1_OFI_SHIELD":
+                        pos.active_rung = max(pos.active_rung, 1)
+
+            # Closed-loop Cartridge Exit Controller (if this shadow position belongs to a plug-and-play cartridge)
+            cart = self._cartridges.get(pos.tag)
+            if cart is not None:
+                try:
+                    unr_r = (live_bid - pos.entry_fill) / max(1e-6, pos.opt_risk_pts)
+                    fee_r = be_buf / max(1e-6, pos.opt_risk_pts)
+                    c_exit = cart.evaluate_exit({
+                        "side": pos.contract.side.value,
+                        "unrealized_r": unr_r,
+                        "mfe_r": pos.mfe_r,
+                        "bars_held": pos.bars_held,
+                        "ofi_z": float(getattr(opt_micro, "ofi_z", 0.0)) if opt_micro is not None else 0.0,
+                        "bid_ask_ratio": float(getattr(opt_micro, "top3_flow_ratio", 1.0)) if opt_micro is not None else 1.0,
+                        "fee_r": fee_r,
+                    })
+                    if c_exit.action == "EXIT":
+                        closed_recs.append(self._close_shadow(sid, live_bid, c_exit.reason or "EXIT_CARTRIDGE", now))
+                        continue
+                except Exception as exc:
+                    log.warning("Shadow cartridge %s evaluate_exit failed for %s: %s", pos.tag, pos.symbol, exc)
 
             u_breached = underlying_ltp > 0 and (
                 (pos.contract.side == m.Side.CE and underlying_ltp <= pos.underlying_sl)
                 or (pos.contract.side == m.Side.PE and underlying_ltp >= pos.underlying_sl)
             )
-            u_healthy = (underlying_ltp <= 0) or (not u_breached)
+            u_healthy = (underlying_ltp > 0) and (not u_breached)
 
             if underlying_ltp > 0 and exits.is_catastrophic_underlying_breach(
                 pos.contract.side, underlying_ltp, pos.underlying_entry, pos.underlying_sl
@@ -896,7 +1064,8 @@ def _summarize_jsonl_by_tag(path: Path, lane_filter: str = "", *, exit_day: str 
             if lf and lf != "ALL" and str(rec.get("lane", "")).upper() != lf:
                 continue
             buckets.setdefault(str(rec.get("tag", "UNKNOWN")), []).append(rec)
-        except Exception:
+        except Exception as exc:
+            log.warning("Skipping malformed shadow record in %s: %s", path, exc)
             continue
     out: Dict[str, Dict[str, Any]] = {}
     for tag, rows in sorted(buckets.items()):
@@ -952,7 +1121,8 @@ def summarize_shadow_sessions(reports_dir: Optional[Path] = None, lane_filter: s
                 continue
             sess = str(rec.get("session_bucket", "UNKNOWN")).upper()
             buckets.setdefault(f"{lane} | {sess}", []).append(rec)
-        except Exception:
+        except Exception as exc:
+            log.warning("Skipping malformed shadow session record in %s: %s", path, exc)
             continue
     out: Dict[str, Dict[str, Any]] = {}
     for key, rows in sorted(buckets.items()):

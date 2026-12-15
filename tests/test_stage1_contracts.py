@@ -24,13 +24,13 @@ class TestStage1Contracts(unittest.TestCase):
         self.assertTrue(cfg.PROFILES["CRUDEOIL"].paper_only)
         self.assertTrue(cfg.PROFILES["NATGASMINI"].paper_only)
         self.assertTrue(cfg.PROFILES["NSE_STOCK"].paper_only)
-        self.assertEqual(len(cfg.SHADOW_VARIANTS), 6)
-        self.assertEqual(len(cfg.SHADOW_STRATEGIES), 13)
+        self.assertEqual(len(cfg.SHADOW_VARIANTS), 2)
+        self.assertEqual(len(cfg.SHADOW_STRATEGIES), 0)
         self.assertEqual(set(cfg.SHADOW_STRATEGIES_BY_PROFILE.keys()), {"CRUDEOIL", "NATGASMINI", "NSE_STOCK"})
-        self.assertEqual(len(cfg.STOCK_UNIVERSE), 13)
-        self.assertNotIn("TMPV", cfg.STOCK_UNIVERSE)
-        self.assertNotIn("AXISBANK", cfg.STOCK_UNIVERSE)
-        for sym in ("BAJFINANCE", "M&M", "HAL", "HINDALCO", "SUNPHARMA"):
+        self.assertEqual(len(cfg.STOCK_UNIVERSE), 9)
+        for purged in ("TMPV", "AXISBANK", "SBIN", "HAL", "HINDALCO", "TCS"):
+            self.assertNotIn(purged, cfg.STOCK_UNIVERSE)
+        for sym in ("BAJFINANCE", "M&M", "SUNPHARMA", "RELIANCE", "ICICIBANK"):
             self.assertIn(sym, cfg.STOCK_UNIVERSE)
 
     def test_dashboard_port_8500_collision_rejected(self) -> None:
@@ -45,9 +45,8 @@ class TestStage1Contracts(unittest.TestCase):
 
     def test_shadow_variant_cap_enforced(self) -> None:
         too_many = dict(cfg.SHADOW_VARIANTS)
-        too_many["V6_EXTRA"] = {"mode": "FIXED_TARGET", "target_r": 2.5}
-        too_many["V7_EXTRA"] = {"mode": "FIXED_TARGET", "target_r": 3.0}
-        too_many["V8_EXTRA"] = {"mode": "FIXED_TARGET", "target_r": 3.5}
+        for i in range(2, 9):
+            too_many[f"V{i}_EXTRA"] = {"mode": "FIXED_TARGET", "target_r": 2.0 + 0.5 * i}
         with self.assertRaisesRegex(cfg.ConfigValidationError, "1..8"):
             cfg.validate_config(shadow_variants=too_many)
 

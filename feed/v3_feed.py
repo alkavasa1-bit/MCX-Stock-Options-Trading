@@ -28,17 +28,22 @@ class TokenExpiredError(RuntimeError):
 
 
 def read_access_token_readonly(env_path: Optional[Path] = None) -> str:
-    """Strictly read-only token reader from Core Files/.env. NEVER writes or triggers Playwright."""
+    """Strictly read-only token reader from .env. Prefers 1-year UPSTOX_ANALYTICS_TOKEN, falls back to UPSTOX_ACCESS_TOKEN."""
     path = env_path or cfg.ENV_FILE_PATH
     if not path.is_file():
         raise FileNotFoundError(f"Read-only .env missing: {path}")
+    vals = {}
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
-        if line.startswith("UPSTOX_ACCESS_TOKEN="):
-            val = line.split("=", 1)[1].strip().strip('"').strip("'")
-            if val:
-                return val
-    raise RuntimeError("UPSTOX_ACCESS_TOKEN not found in read-only .env")
+        if "=" in line and not line.startswith("#"):
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.strip().strip('"').strip("'")
+            if k in ("UPSTOX_ANALYTICS_TOKEN", "UPSTOX_ACCESS_TOKEN") and v:
+                vals[k] = v
+    token = vals.get("UPSTOX_ANALYTICS_TOKEN") or vals.get("UPSTOX_ACCESS_TOKEN")
+    if token:
+        return token
+    raise RuntimeError("UPSTOX_ANALYTICS_TOKEN / UPSTOX_ACCESS_TOKEN not found in read-only .env")
 
 
 def _load_pb2_readonly():
@@ -118,7 +123,8 @@ class UpstoxV3FeedClient:
             if exc.code in (401, 403):
                 raise TokenExpiredError(f"Upstox WS auth rejected (HTTP {exc.code}): access token expired or invalid") from exc
             raise
-        uri = payload.get("data", {}).get("authorized_redirect_uri")
+        data_obj = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else {}
+        uri = data_obj.get("authorized_redirect_uri")
         if not uri:
             raise RuntimeError("Upstox V3 WS authorize response missing authorized_redirect_uri")
         return str(uri)
@@ -220,7 +226,11 @@ class UpstoxV3FeedClient:
         if self._pb2 is None:
             return []
         feed_resp = self._pb2.FeedResponse()
-        feed_resp.ParseFromString(raw_bytes)
+        try:
+            feed_resp.ParseFromString(raw_bytes)
+        except Exception as exc:
+            log.warning("Failed to decode protobuf frame: %s", exc)
+            return []
         frame_ts = datetime.fromtimestamp(feed_resp.currentTs / 1000, IST) if feed_resp.currentTs else now_ist()
         quotes: List[m.Quote] = []
 
@@ -444,7 +454,7 @@ class UpstoxV3FeedClient:
                         last_frame_mono = time.monotonic()
                         if isinstance(raw, bytes):
                             for quote in self.decode_protobuf_frame(raw):
-                                if self.last_tick_ts is None or quote.ts > self.last_tick_ts:
+                                if (not quote.is_snapshot) and (self.last_tick_ts is None or quote.ts > self.last_tick_ts):
                                     self.last_tick_ts = quote.ts
                                 self._enqueue_quote(quote)
             except TokenExpiredError as exc:

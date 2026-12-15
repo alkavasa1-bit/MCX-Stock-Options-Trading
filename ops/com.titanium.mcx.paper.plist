@@ -18,11 +18,16 @@
     <dict>
         <key>EXPANSION_EXECUTION_MODE</key>
         <string>PAPER</string>
+        <key>TITANIUM_ENV_FILE</key>
+        <string>/Users/raj/Desktop/Intraday Automated Trading/.env</string>
         <key>PYTHONDONTWRITEBYTECODE</key>
         <string>1</string>
         <key>PATH</key>
         <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     </dict>
+
+    <key>ProcessType</key>
+    <string>Background</string>
 
     <!-- Start automatically on login/boot and keep dashboard + 24/7 standby daemon online -->
     <key>RunAtLoad</key>
@@ -33,8 +38,8 @@
     <integer>5</integer>
 
     <key>StandardOutPath</key>
-    <string>/Users/raj/Library/Logs/titanium_mcx_paper.log</string>
+    <string>/Users/raj/Library/Logs/mcx-desk/mcx_daemon.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/raj/Library/Logs/titanium_mcx_paper_err.log</string>
+    <string>/Users/raj/Library/Logs/mcx-desk/mcx_daemon_err.log</string>
 </dict>
 </plist>

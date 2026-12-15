@@ -229,8 +229,8 @@ class TestFullExpansionPipeline(unittest.TestCase):
         self.assertFalse(verdict.approved)
         self.assertEqual(verdict.reason_code, "RISK_TOO_SMALL")
 
-        # Realistic 5m NATGASMINI risk (1.00 * 250 = Rs 250 >= Rs 150) -> approved!
-        ng_ok = m.Signal("S2", m.Lane.MCX_NATGAS, "NATGASMINI", "NATGASMINI", m.Side.CE, now, 295.0, 2.0, "DONCHIAN_5M", ng_c, 20.0, 0.5, 1.0, 291.0)
+        # Realistic 5m NATGASMINI risk (3.00 * 250 = Rs 750 >= Rs 650 min_trade_risk_rs) -> approved!
+        ng_ok = m.Signal("S2", m.Lane.MCX_NATGAS, "NATGASMINI", "NATGASMINI", m.Side.CE, now, 295.0, 2.0, "DONCHIAN_5M", ng_c, 20.0, 0.5, 3.0, 291.0)
         verdict_ok = rm.evaluate(ng_ok, cfg.PROFILES["NATGASMINI"], {}, 78.0, now)
         self.assertTrue(verdict_ok.approved, f"Expected realistic NATGASMINI 1-lot risk to pass, got {verdict_ok.reason_code}")
 
@@ -514,27 +514,27 @@ class TestFullExpansionPipeline(unittest.TestCase):
                 {
                     "segment": "NSE_FO",
                     "instrument_type": "CE",
-                    "instrument_key": "NSE_FO|HINDALCO_CE",
-                    "trading_symbol": "HINDALCO26DEC920CE",
-                    "asset_symbol": "HINDALCO",
+                    "instrument_key": "NSE_FO|ICICIBANK_CE",
+                    "trading_symbol": "ICICIBANK26DEC1280CE",
+                    "asset_symbol": "ICICIBANK",
                     "expiry": "2026-12-29",
-                    "strike_price": 920.0,
+                    "strike_price": 1280.0,
                     "lot_size": 700,
                     "tick_size": 5.0,
                 }
             ])
-            t_close = datetime(2026, 12, 8, 9, 25)
+            t_close = datetime(2026, 12, 8, 9, 40)
             bars = []
             for i in range(26):
                 bt = t_close - timedelta(minutes=5 * (25 - i))
-                px = 915.0 + i * 0.15 if i < 25 else 922.0
-                bars.append(m.Bar("NSE_EQ|HINDALCO", 5, bt, px - 1.0, px + 1.5, px - 1.2, px, 100_000 if i < 25 else 250_000))
-            md.seed_bars("NSE_EQ|HINDALCO", 5, bars)
-            md.set_daily_levels("NSE_EQ|HINDALCO", pdh=920.0, pdl=910.0, daily_close=918.0, daily_ema20=914.0)
+                px = 1275.0 + i * 0.15 if i < 25 else 1282.0
+                bars.append(m.Bar("NSE_EQ|ICICIBANK", 5, bt, px - 1.0, px + 1.5, px - 1.2, px, 100_000 if i < 25 else 250_000))
+            md.seed_bars("NSE_EQ|ICICIBANK", 5, bars)
+            md.set_daily_levels("NSE_EQ|ICICIBANK", pdh=1280.0, pdl=1270.0, daily_close=1278.0, daily_ema20=1274.0)
 
-            now_open = datetime(2026, 12, 8, 9, 30, 1)
-            md.quotes["NSE_FO|HINDALCO_CE"] = m.Quote(
-                instrument_key="NSE_FO|HINDALCO_CE",
+            now_open = datetime(2026, 12, 8, 9, 45, 1)
+            md.quotes["NSE_FO|ICICIBANK_CE"] = m.Quote(
+                instrument_key="NSE_FO|ICICIBANK_CE",
                 ts=now_open,
                 ltp=24.0,
                 bid=23.90,
@@ -546,9 +546,9 @@ class TestFullExpansionPipeline(unittest.TestCase):
             )
             ev, sig, verdict = strat.evaluate_bar_close(
                 profile_key="NSE_STOCK",
-                symbol="HINDALCO",
-                underlying_key="NSE_EQ|HINDALCO",
-                bar=bars[-1],  # bar.ts is 09:25, closing at now=09:30:01
+                symbol="ICICIBANK",
+                underlying_key="NSE_EQ|ICICIBANK",
+                bar=bars[-1],  # bar.ts is 09:40, closing at now=09:45:01
                 now=now_open,
                 ws_connected=True,
                 last_tick_ts=now_open,
@@ -603,11 +603,16 @@ class TestFullExpansionPipeline(unittest.TestCase):
                 vtt=200,
                 delta=0.55,
             )
-            spawned = lab.evaluate_alternative_strategies(
-                "CRUDEOIL", "CRUDEOIL", "MCX_FO|CRDFUT_SH", bars_5[-1], md, res, now
-            )
-            tags = {sp.tag for sp in spawned}
-            self.assertIn("MCX_COIL_IGNITION", tags)
+            from unittest.mock import patch
+            # Default Phase 1 config disables Pillar A shadow strategies
+            self.assertEqual(lab.evaluate_alternative_strategies("CRUDEOIL", "CRUDEOIL", "MCX_FO|CRDFUT_SH", bars_5[-1], md, res, now), [])
+            # When explicitly enabled, 5m coil ignition works on 5m bars
+            with patch.object(cfg, "SHADOW_STRATEGY_LAB_ENABLED", True), patch.dict(cfg.SHADOW_STRATEGIES_BY_PROFILE, {"CRUDEOIL": ("MCX_COIL_IGNITION",)}):
+                spawned = lab.evaluate_alternative_strategies(
+                    "CRUDEOIL", "CRUDEOIL", "MCX_FO|CRDFUT_SH", bars_5[-1], md, res, now
+                )
+                tags = {sp.tag for sp in spawned}
+                self.assertIn("MCX_COIL_IGNITION", tags)
 
     def test_vwap_reclaim_reversal_fires_without_ema_cross(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -657,7 +662,8 @@ class TestFullExpansionPipeline(unittest.TestCase):
                 vtt=250,
                 delta=0.55,
             )
-            ev, sig, verdict = strat.evaluate_bar_close(
+            # On CRUDEOIL, VWAP_RECLAIM_REV is disabled in Phase 1 (market-split setup routing)
+            ev_crd, sig_crd, _ = strat.evaluate_bar_close(
                 profile_key="CRUDEOIL",
                 symbol="CRUDEOIL",
                 underlying_key="MCX_FO|CRD_REV_FUT",
@@ -666,6 +672,33 @@ class TestFullExpansionPipeline(unittest.TestCase):
                 ws_connected=True,
                 last_tick_ts=now,
                 open_positions={},
+            )
+            self.assertEqual(ev_crd.reason_code, "SETUP_DISABLED")
+            self.assertIsNone(sig_crd)
+
+            # On NATGASMINI, VWAP_RECLAIM_REV is allowed and fires without EMA cross
+            res.load_records([{
+                "segment": "MCX_FO", "instrument_type": "CE", "instrument_key": "MCX_FO|NG_REV",
+                "trading_symbol": "NATGASMINI26DEC300CE", "asset_symbol": "NATGASMINI",
+                "expiry": "2026-12-23", "strike_price": 300.0, "lot_size": 250, "tick_size": 5.0,
+            }])
+            ng_bars = []
+            for i in range(26):
+                bt = t_end - timedelta(minutes=5 * (25 - i))
+                if i < 25:
+                    px = 310.0 - i * 0.5
+                    ng_bars.append(m.Bar("MCX_FO|NG_REV_FUT", 5, bt, px + 0.3, px + 0.6, px - 0.6, px, 1000))
+                else:
+                    ng_bars.append(m.Bar("MCX_FO|NG_REV_FUT", 5, bt, 297.5, 306.0, 297.0, 305.5, 2200))
+            md.seed_bars("MCX_FO|NG_REV_FUT", 5, ng_bars)
+            md.quotes["MCX_FO|NG_REV"] = m.Quote(
+                instrument_key="MCX_FO|NG_REV", ts=now, ltp=35.0, bid=34.8, ask=35.2,
+                bid_depth=(m.DepthLevel(34.8, 10, 2),), ask_depth=(m.DepthLevel(35.2, 10, 2),),
+                vtt=250, delta=0.55,
+            )
+            ev, sig, verdict = strat.evaluate_bar_close(
+                profile_key="NATGASMINI", symbol="NATGASMINI", underlying_key="MCX_FO|NG_REV_FUT",
+                bar=ng_bars[-1], now=now, ws_connected=True, last_tick_ts=now, open_positions={},
             )
             self.assertEqual(ev.status, m.DecisionStatus.SIGNAL_QUEUED, f"Unexpected reject: {ev.reason_code}")
             self.assertIsNotNone(sig)
@@ -678,14 +711,14 @@ class TestFullExpansionPipeline(unittest.TestCase):
         now = datetime(2026, 12, 8, 18, 0)
         ng_prof = cfg.PROFILES["NATGASMINI"]
         ng_c = m.Contract("NATGASMINI", "MCX_FO", "MCX_FO|NG_DYN", "NATGASMINI26DEC295CE", m.Side.CE, 295.0, date(2026, 12, 23), 250, 0.05)
-        # Tight SL (2.5 pts * 250 = Rs 625/lot + charges) -> fits 2 lots inside Rs 2,500 risk & Rs 50,000 evening cap
-        sig = m.Signal("S_DYN", m.Lane.MCX_NATGAS, "NATGASMINI", "NATGASMINI", m.Side.CE, now, 295.0, 2.0, "DONCHIAN_5M", ng_c, 25.0, 0.5, 2.5, 291.0)
+        # Tight SL (3.0 pts * 250 = Rs 750/lot >= Rs 650 min) -> fits 2 lots inside Rs 2,500 risk & Rs 50,000 evening cap
+        sig = m.Signal("S_DYN", m.Lane.MCX_NATGAS, "NATGASMINI", "NATGASMINI", m.Side.CE, now, 295.0, 2.0, "DONCHIAN_5M", ng_c, 25.0, 0.5, 3.0, 291.0)
         v = rm.evaluate(sig, ng_prof, {}, 75.0, now)
         self.assertTrue(v.approved)
         self.assertEqual(v.lots, 2)
 
         # Expensive option (ask=180 * 250 = Rs 45,000/lot) -> capital guard caps to 1 lot inside Rs 50,000 cap
-        sig_exp = m.Signal("S_CAP", m.Lane.MCX_NATGAS, "NATGASMINI", "NATGASMINI", m.Side.CE, now, 295.0, 2.0, "DONCHIAN_5M", ng_c, 180.0, 0.5, 2.5, 291.0)
+        sig_exp = m.Signal("S_CAP", m.Lane.MCX_NATGAS, "NATGASMINI", "NATGASMINI", m.Side.CE, now, 295.0, 2.0, "DONCHIAN_5M", ng_c, 180.0, 0.5, 3.0, 291.0)
         v_cap = rm.evaluate(sig_exp, ng_prof, {}, 75.0, now)
         self.assertTrue(v_cap.approved)
         self.assertEqual(v_cap.lots, 1)
@@ -758,90 +791,11 @@ class TestFullExpansionPipeline(unittest.TestCase):
         self.assertEqual(v_kill.reason_code, "ACCOUNT_DAILY_LOSS")
 
     def test_primary_ofi_intrabar_early_ignition_nse_stock(self) -> None:
+        # Phase 1 purged OFI_EARLY_IGNITION from StrategyEngine (44t, -Rs 27,633 bleed).
         with tempfile.TemporaryDirectory() as td:
             rdir = Path(td)
-            res = InstrumentResolver(cache_dir=rdir)
-            md = MarketDataStore()
-            risk = RiskManager()
-            strat = StrategyEngine(md, res, risk, reports_dir=rdir)
-            res.load_records([
-                {
-                    "segment": "NSE_FO",
-                    "instrument_type": "CE",
-                    "instrument_key": "NSE_FO|REL_IGN",
-                    "trading_symbol": "RELIANCE26DEC1400CE",
-                    "asset_symbol": "RELIANCE",
-                    "expiry": "2026-12-29",
-                    "strike_price": 1400.0,
-                    "lot_size": 500,
-                    "tick_size": 5.0,
-                }
-            ])
-            t0 = datetime(2026, 12, 9, 10, 0)
-            bars = [
-                m.Bar(
-                    "NSE_EQ|REL_IGN",
-                    5,
-                    t0 - timedelta(minutes=5 * (26 - i)),
-                    1384.0 + i * 0.4,
-                    1388.0 + i * 0.4,
-                    1380.0 + i * 0.4,
-                    1386.0 + i * 0.4,
-                    100_000,
-                )
-                for i in range(26)
-            ]
-            md.seed_bars("NSE_EQ|REL_IGN", 5, bars)
-            md.set_daily_levels("NSE_EQ|REL_IGN", pdh=1400.0, pdl=1380.0, daily_close=1395.0, daily_ema20=1385.0)
-
-            # Feed 6 aggressive bullish ticks with strong OFI, positive tape delta, bullish micro-skew, LTP=1401.5 (<=0.35 ATR past PDH 1400)
-            now = datetime(2026, 12, 9, 10, 12, 10)
-            last_uq = None
-            for k in range(6):
-                tk = now + timedelta(seconds=k)
-                px = 1400.2 + k * 0.25
-                uq = m.Quote(
-                    instrument_key="NSE_EQ|REL_IGN",
-                    ts=tk,
-                    ltp=px,
-                    bid=px - 0.10,
-                    ask=px,
-                    bid_depth=(m.DepthLevel(px - 0.10, 5000 + k * 2000, 10),),
-                    ask_depth=(m.DepthLevel(px, 400, 2),),
-                    vtt=500_000 + k * 5000,
-                    ltq=5000,
-                    atp=1396.0,
-                )
-                md.on_tick(uq)
-                last_uq = uq
-
-            now_eval = now + timedelta(seconds=6)
-            md.quotes["NSE_FO|REL_IGN"] = m.Quote(
-                instrument_key="NSE_FO|REL_IGN",
-                ts=now_eval,
-                ltp=30.0,
-                bid=29.90,
-                ask=30.10,
-                bid_depth=(m.DepthLevel(29.90, 5000, 5),),
-                ask_depth=(m.DepthLevel(30.10, 5000, 5),),
-                vtt=250_000,
-                delta=0.55,
-            )
-            ev, sig, verdict = strat.evaluate_intrabar_ignition(
-                profile_key="NSE_STOCK",
-                symbol="RELIANCE",
-                underlying_key="NSE_EQ|REL_IGN",
-                quote=last_uq,
-                now=now_eval,
-                ws_connected=True,
-                last_tick_ts=now_eval,
-                open_positions={},
-            )
-            self.assertIsNotNone(ev)
-            self.assertEqual(ev.status, m.DecisionStatus.SIGNAL_QUEUED, f"Unexpected reject: {ev.reason_code}")
-            self.assertIsNotNone(sig)
-            self.assertEqual(sig.setup_reason, "OFI_EARLY_IGNITION")
-            self.assertTrue(verdict.approved)
+            strat = StrategyEngine(MarketDataStore(), InstrumentResolver(cache_dir=rdir), RiskManager(), reports_dir=rdir)
+            self.assertFalse(hasattr(strat, "evaluate_intrabar_ignition"))
 
     def test_anti_chase_filters_and_min_opt_risk_floor(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -864,31 +818,13 @@ class TestFullExpansionPipeline(unittest.TestCase):
                 }
             ])
             t_end = datetime(2026, 12, 8, 17, 20)
-            # Case 1: Overextended late breakdown bar (> 0.80 ATR past Donchian low) MUST be blocked LIVE
-            bars_chase = []
-            for i in range(30):
-                bt = t_end - timedelta(minutes=5 * (29 - i))
-                if i < 29:
-                    px = 345.0 - i * 0.30
-                    bars_chase.append(m.Bar("MCX_FO|NGFUT_C", 5, bt, px + 0.25, px + 0.5, px - 0.5, px, 1000))
-                else:
-                    # Drops 2.5 pts below Donchian low (> 0.80 ATR extension) -> OVEREXTENDED
-                    bars_chase.append(m.Bar("MCX_FO|NGFUT_C", 5, bt, 336.4, 336.5, 333.5, 333.6, 2200))
-            md.seed_bars("MCX_FO|NGFUT_C", 5, bars_chase)
             now = datetime(2026, 12, 8, 17, 25, 1)
+            # Clean breakdown with tiny ATR -> MIN_OPT_RISK_PCT (8%) floor enforces >= 2.80 pts on Rs 35 option (2.80*250 = Rs 700 >= Rs 650)
             md.quotes["MCX_FO|NG_PE"] = m.Quote(
-                instrument_key="MCX_FO|NG_PE", ts=now, ltp=21.0, bid=20.9, ask=21.0,
-                bid_depth=(m.DepthLevel(20.9, 10, 2),), ask_depth=(m.DepthLevel(21.0, 10, 2),),
+                instrument_key="MCX_FO|NG_PE", ts=now, ltp=35.0, bid=34.9, ask=35.0,
+                bid_depth=(m.DepthLevel(34.9, 10, 2),), ask_depth=(m.DepthLevel(35.0, 10, 2),),
                 vtt=250, delta=-0.45,
             )
-            ev_c, sig_c, _ = strat.evaluate_bar_close(
-                "NATGASMINI", "NATGASMINI", "MCX_FO|NGFUT_C", bars_chase[-1], now, True, now, {}
-            )
-            self.assertEqual(ev_c.status, m.DecisionStatus.REJECTED_ELIGIBILITY, f"Got {ev_c.status}:{ev_c.reason_code}")
-            self.assertEqual(ev_c.reason_code, "OVEREXTENDED")
-            self.assertIsNone(sig_c)
-
-            # Case 2: Clean early breakdown with tiny ATR -> MIN_OPT_RISK_PCT (8%) floor enforces >= 1.70 pts on Rs 21 option
             bars_clean = []
             for i in range(30):
                 bt = t_end - timedelta(minutes=5 * (29 - i))
@@ -904,9 +840,8 @@ class TestFullExpansionPipeline(unittest.TestCase):
             self.assertEqual(ev_ok.status, m.DecisionStatus.SIGNAL_QUEUED, f"Unexpected reject: {ev_ok.reason_code}")
             self.assertIsNotNone(sig_ok)
             self.assertTrue(v_ok.approved)
-            # 8% of Rs 21.0 = 1.68 -> rounded to Rs 0.05 tick = 1.70 (never 0.70 noise stop!)
-            self.assertGreaterEqual(sig_ok.opt_risk_pts, 1.65)
-            # Unified exit is now enabled for NATGASMINI too
+            # 8% of Rs 35.0 = 2.80 (never tiny noise stop!)
+            self.assertGreaterEqual(sig_ok.opt_risk_pts, 2.75)
             self.assertTrue(cfg.PROFILES["NATGASMINI"].use_unified_exit)
 
     def test_wed_crude_eia_flatten_nse_counter_nifty_rs_and_lane_status(self) -> None:
@@ -973,7 +908,7 @@ class TestFullExpansionPipeline(unittest.TestCase):
             self.assertTrue(ls["stepdown_active"])
             self.assertGreater(ls["cooldown_remaining_min"], 0.0)
             self.assertEqual(ls["max_daily_loss_rs"], prof_c.max_daily_loss_rs)
-            self.assertEqual(ls["entry_window"], "0930-2230")
+            self.assertEqual(ls["entry_window"], "1330-2230")
 
 
     def test_nse_unified_hard_profit_target_and_exact_r(self) -> None:
@@ -1043,8 +978,7 @@ class TestFullExpansionPipeline(unittest.TestCase):
             self.assertIn(sym, cfg.SYMBOL_HARD_TARGET_PTS)
             self.assertGreater(cfg.SYMBOL_HARD_TARGET_PTS[sym], 0.0)
         self.assertAlmostEqual(exits.compute_unified_target_px(25.00, 2.00, 700, 0.05, prof_nse, symbol="ICICIBANK"), 28.20, places=2)
-        self.assertAlmostEqual(exits.compute_unified_target_px(80.00, 6.40, 225, 0.05, prof_nse, symbol="TCS"), 90.00, places=2)
-        self.assertAlmostEqual(exits.compute_unified_target_px(26.00, 2.00, 750, 0.05, prof_nse, symbol="SBIN"), 29.15, places=2)
+        self.assertAlmostEqual(exits.compute_unified_target_px(30.00, 2.50, 500, 0.05, prof_nse, symbol="RELIANCE"), 33.75, places=2)
         # MCX Crude & NatGas active hard targets + tighter S2 base keep (0.60)
         self.assertAlmostEqual(exits.compute_unified_target_px(195.0, 15.0, 100, 0.10, prof_crd, symbol="CRUDEOIL"), 228.8, places=2)
         self.assertAlmostEqual(exits.compute_unified_target_px(20.0, 1.55, 250, 0.05, prof_ng, symbol="NATGASMINI"), 23.10, places=2)
@@ -1053,22 +987,22 @@ class TestFullExpansionPipeline(unittest.TestCase):
         self.assertAlmostEqual(prof_ng.unified_stage1_trigger_r, 0.75, places=2)
         self.assertAlmostEqual(prof_ng.unified_trail_base_keep, 0.60, places=2)
 
-        # 2) Open-risk minor touch still uses 3-tick confirm, while deep breach (>=0.15R below SL) exits on 1 tick
+        # 2) NSE_STOCK uses 1-tick instant SL confirm; CRUDEOIL uses 2-tick confirm with 1-tick deep breach (>=0.15R)
         with tempfile.TemporaryDirectory() as td:
             rdir = Path(td)
             pm = PositionManager(reports_dir=rdir)
             exe = ExecutionEngine(reports_dir=rdir, execution_mode="PAPER")
-            now = datetime(2026, 12, 9, 10, 30)
-            c = m.Contract("ICICIBANK", "NSE_FO", "NSE_FO|ICICI_V37", "ICICIBANK 1670 PE 29 DEC 26", m.Side.PE, 1670.0, date(2026, 12, 29), 700, 0.05)
-            sig = m.Signal("S_V37", m.Lane.NSE_STOCKS, "NSE_STOCK", "ICICIBANK", m.Side.PE, now, 1665.0, 5.0, "OFI_EARLY_IGNITION", c, 24.95, -0.45, 2.00, 1672.5)
-            q_in = m.Quote(c.instrument_key, now, 24.95, 24.90, 24.95, ask_depth=(m.DepthLevel(24.95, 5000),))
-            f_in = exe.submit_paper_order(sig.lane, prof_nse, sig.symbol, c, m.OrderSide.BUY, 2, q_in, now)
+            now = datetime(2026, 12, 9, 18, 30)
+            c = m.Contract("CRUDEOIL", "MCX_FO", "MCX_FO|CRD_V37", "CRUDE6000CE", m.Side.CE, 6000.0, date(2026, 12, 24), 100, 0.10)
+            sig = m.Signal("S_V37", m.Lane.MCX_CRUDE, "CRUDEOIL", "CRUDEOIL", m.Side.CE, now, 6000.0, 20.0, "DONCHIAN_5M", c, 100.0, 0.50, 10.0, 5970.0)
+            q_in = m.Quote(c.instrument_key, now, 100.0, 99.9, 100.0, ask_depth=(m.DepthLevel(100.0, 10),))
+            f_in = exe.submit_paper_order(sig.lane, prof_crd, sig.symbol, c, m.OrderSide.BUY, 1, q_in, now)
             pos = pm.open_position(sig, f_in)
-            # Initial SL = 23.00 (opt_risk_pts = 2.00). Minor touch at 22.95 (< 0.15R = 0.30 below SL) -> waits for 3 ticks
-            self.assertIsNone(pm.on_tick(pos.trade_id, 22.95, 1666.0, now + timedelta(seconds=10)))
+            # Initial SL = 90.0 (opt_risk_pts = 10.0). Minor touch at 89.90 (< 0.15R = 1.50 below SL) -> waits for 2 ticks
+            self.assertIsNone(pm.on_tick(pos.trade_id, 89.90, 5995.0, now + timedelta(seconds=10)))
             self.assertEqual(pos.sl_breach_ticks, 1)
-            # Deep breach at 22.65 (0.35 pts >= 0.30 pts below 23.00 SL) -> instant 1-tick exit!
-            self.assertEqual(pm.on_tick(pos.trade_id, 22.65, 1667.0, now + timedelta(seconds=11)), "EXIT_OPT_SL")
+            # Deep breach at 88.00 (2.0 pts >= 1.50 pts below 90.0 SL) -> instant 1-tick exit!
+            self.assertEqual(pm.on_tick(pos.trade_id, 88.00, 5990.0, now + timedelta(seconds=11)), "EXIT_OPT_SL")
 
     def test_v38_restart_cache_bust_and_sse_lifecycle_hardening(self) -> None:
         tpl = (PKG_DIR / "dashboard" / "templates" / "mcx_dashboard.html").read_text(encoding="utf-8")

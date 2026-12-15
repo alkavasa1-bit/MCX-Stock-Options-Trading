@@ -2240,14 +2240,9 @@ html, body {
   white-space: nowrap;
 }
 
-@keyframes cardJumpPulse {
-  0% { box-shadow: 0 0 0 0 rgba(88, 166, 255, 0.65), var(--specular); border-color: rgba(88, 166, 255, 0.85); }
-  50% { box-shadow: 0 0 0 6px rgba(88, 166, 255, 0.12), var(--specular); border-color: rgba(88, 166, 255, 0.72); }
-  100% { box-shadow: 0 0 0 0 rgba(88, 166, 255, 0), var(--specular); border-color: var(--border); }
-}
 .advisor-card.card-jump-highlight {
-  animation: cardJumpPulse 1.8s ease-out 2;
   border-color: rgba(88, 166, 255, 0.72);
+  transition: border-color 150ms ease;
 }
 
 /* Per-Lane Filter Card inside Settings Workbench */

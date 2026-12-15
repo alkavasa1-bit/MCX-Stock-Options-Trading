@@ -328,7 +328,6 @@
           <pre class="mermaid">flowchart LR
   subgraph UI["Browser &amp; Monitoring"]
     Browser["mcx_dashboard.html / JS&lt;br/&gt;(6-Tab Cockpit)"]
-    Monitor["scripts/mcx_monitor.py&lt;br/&gt;(LaunchAgent Poller)"]
   end
 
   subgraph FLASK["Flask Dashboard (127.0.0.1:8501)"]
@@ -377,7 +376,6 @@
   end
 
   Browser --&gt;|SSE + REST/POST| Dash
-  Monitor --&gt;|GET /api/state| Dash
   Dash --&gt; Analytics
   Dash --&gt; Gov
   Dash --&gt;|reload / apply / rollback| Params
@@ -483,27 +481,26 @@
   <script>
     const DATA = {
       nodes: [
-        {id:"daemon.py",label:"daemon.py",layer:"core",lines:1552,role:"Primary 24x7 orchestrator: single-instance flock, Upstox V3 WS + REST watchdog, 6-worker candle warmup, strategy/execution/shadow loop, Flask cockpit thread, Telegram alerts, caffeinate.",stores:["W: .daemon.lock","W: reports/daemon_alerts.jsonl","W: reports/daily_summary_*.json","R: reports/trades.jsonl"],envs:["TELEGRAM_BOT_TOKEN","TELEGRAM_CHAT_ID","XPC_SERVICE_NAME"],risks:["MED-4: Sync urllib calls (15s timeout) & broad exception handling","LOW-1: Subprocess Popen & fixed /tmp/mcx_daemon.log"]},
-        {id:"scripts/mcx_monitor.py",label:"scripts/mcx_monitor.py",layer:"core",lines:95,role:"Standalone LaunchAgent health poller querying /api/state and writing daily status snapshots.",stores:["W: reports/monitor/monitor_*.txt"],envs:["MCX_STATE_URL"],risks:[]},
-        {id:"trading_params.py",label:"trading_params.py",layer:"core",lines:481,role:"Single Source of Truth (SSOT) control plane for capital, risk, 15-instrument universe, session/EIA windows, filter actions, exit rules, and shadow configs.",stores:["R/W: updated atomically by dashboard /api/params/apply"],envs:[],risks:["HIGH-2: Overwritten & reloaded dynamically by /api/checkpoints/rollback"]},
-        {id:"core/config.py",label:"core/config.py",layer:"core",lines:236,role:"Dynamic SSOT config loader (__getattr__ proxy to trading_params.py), .env resolver, and startup validator.",stores:["R: .env (read-only)","R: trading_params.py"],envs:["TITANIUM_CORE_DIR","TITANIUM_ENV_FILE","TITANIUM_LOCK_FILE","EXPANSION_EXECUTION_MODE"],risks:[]},
-        {id:"core/clock.py",label:"core/clock.py",layer:"core",lines:149,role:"IST timezone clock, MCX summer/winter DST shift calculation, NSE/MCX session & 03:30 IST token-expiry helpers.",stores:[],envs:[],risks:[]},
+        {id:"daemon.py",label:"daemon.py",layer:"core",lines:1585,role:"Primary 24x7 orchestrator: single-instance flock, Upstox V3 WS + REST watchdog, 6-worker candle warmup, strategy/execution/shadow loop, Flask cockpit thread, Telegram alerts, caffeinate.",stores:["W: .daemon.lock","W: reports/daemon_alerts.jsonl","W: reports/daily_summary_*.json","R: reports/trades.jsonl"],envs:["TELEGRAM_BOT_TOKEN","TELEGRAM_CHAT_ID","XPC_SERVICE_NAME"],risks:["MED-4: Sync urllib calls (15s timeout) & broad exception handling","LOW-1: Subprocess Popen & fixed /tmp/mcx_daemon.log"]},
+        {id:"trading_params.py",label:"trading_params.py",layer:"core",lines:488,role:"Single Source of Truth (SSOT) control plane for capital, risk, 15-instrument universe, session/EIA windows, filter actions, exit rules, and shadow configs.",stores:["R/W: updated atomically by dashboard /api/params/apply"],envs:[],risks:["HIGH-2: Overwritten & reloaded dynamically by /api/checkpoints/rollback"]},
+        {id:"core/config.py",label:"core/config.py",layer:"core",lines:259,role:"Dynamic SSOT config loader (__getattr__ proxy to trading_params.py), .env resolver, and startup validator.",stores:["R: .env (read-only)","R: trading_params.py"],envs:["TITANIUM_CORE_DIR","TITANIUM_ENV_FILE","TITANIUM_LOCK_FILE","EXPANSION_EXECUTION_MODE"],risks:[]},
+        {id:"core/clock.py",label:"core/clock.py",layer:"core",lines:153,role:"IST timezone clock, MCX summer/winter DST shift calculation, NSE/MCX session & 03:30 IST token-expiry helpers.",stores:[],envs:[],risks:[]},
         {id:"core/models.py",label:"core/models.py",layer:"core",lines:334,role:"Shared typed dataclasses for ticks, bars, signals, positions, orders, trades, and shadow records.",stores:[],envs:[],risks:[]},
-        {id:"dashboard/paper_dashboard.py",label:"dashboard/paper_dashboard.py",layer:"flask",lines:1856,role:"Flask 6-tab Decision-Cockpit server (127.0.0.1:8501) exposing 32 routes (23 GET, 9 POST), 1.5s SSE /api/stream, control workbench, and rollback handler.",stores:["R: reports/*.jsonl & open_*.json","R: /tmp/mcx_daemon.log","R/W: trading_params.py","W: checkpoints/params_history/*","W: reports/checkpoints.jsonl"],envs:[],risks:["HIGH-1: Predictable static CSRF header bypass & no auth on POST mutations","HIGH-2: Missing path-containment check on rollback backup_file","MED-1: Flask dev server serving infinite SSE streams","MED-2: Full-file JSONL reads & unsynchronized appends"]},
-        {id:"dashboard/analytics.py",label:"dashboard/analytics.py",layer:"flask",lines:875,role:"Performance metrics, equity curve, per-lane/per-symbol attribution, and daily portfolio analytics.",stores:["R: reports/trades.jsonl"],envs:[],risks:[]},
-        {id:"dashboard/filter_governance.py",label:"dashboard/filter_governance.py",layer:"flask",lines:1074,role:"Filter experiment lock, promotion/graduation governance, and shadow-vs-live gate analytics.",stores:["R/W: reports/filter_experiments.json"],envs:[],risks:[]},
-        {id:"dashboard/templates/mcx_dashboard.html",label:"mcx_dashboard.html + static JS/CSS",layer:"flask",lines:0,role:"6-tab browser UI (mcx_dashboard.html, mcx_dashboard.js, mcx_dashboard.css) consuming /api/stream SSE and POST control endpoints.",stores:[],envs:[],risks:["HIGH-3: Unbounded innerHTML rendering without CSP header"]},
+        {id:"dashboard/paper_dashboard.py",label:"dashboard/paper_dashboard.py",layer:"flask",lines:2768,role:"Flask 6-tab Decision-Cockpit server (127.0.0.1:8501) exposing 32 routes (23 GET, 9 POST), 1.5s SSE /api/stream, control workbench, and rollback handler.",stores:["R: reports/*.jsonl & open_*.json","R: /tmp/mcx_daemon.log","R/W: trading_params.py","W: checkpoints/params_history/*","W: reports/checkpoints.jsonl"],envs:[],risks:["HIGH-1: Predictable static CSRF header bypass & no auth on POST mutations","HIGH-2: Missing path-containment check on rollback backup_file","MED-1: Flask dev server serving infinite SSE streams","MED-2: Full-file JSONL reads & unsynchronized appends"]},
+        {id:"dashboard/analytics.py",label:"dashboard/analytics.py",layer:"flask",lines:884,role:"Performance metrics, equity curve, per-lane/per-symbol attribution, and daily portfolio analytics.",stores:["R: reports/trades.jsonl"],envs:[],risks:[]},
+        {id:"dashboard/filter_governance.py",label:"dashboard/filter_governance.py",layer:"flask",lines:1072,role:"Filter experiment lock, promotion/graduation governance, and shadow-vs-live gate analytics.",stores:["R/W: reports/filter_experiments.json"],envs:[],risks:[]},
+        {id:"dashboard/templates/mcx_dashboard.html",label:"mcx_dashboard.html + static JS/CSS",layer:"flask",lines:1056,role:"6-tab browser UI (mcx_dashboard.html, mcx_dashboard.js, mcx_dashboard.css) consuming /api/stream SSE and POST control endpoints.",stores:[],envs:[],risks:["HIGH-3: Unbounded innerHTML rendering without CSP header"]},
         {id:"feed/v3_feed.py",label:"feed/v3_feed.py",layer:"feed",lines:487,role:"Upstox V3 authorized WebSocket client, protobuf frame decoder, reconnect backoff, and tick queue producer.",stores:[],envs:[],risks:[]},
         {id:"feed/MarketDataFeed_pb2.py",label:"feed/MarketDataFeed_pb2.py",layer:"feed",lines:71,role:"Generated Protobuf schema bindings for Upstox V3 binary market data frames.",stores:[],envs:[],risks:[]},
-        {id:"feed/instrument_resolver.py",label:"feed/instrument_resolver.py",layer:"feed",lines:423,role:"Downloads & caches Upstox BOD instrument master, holiday calendar, NSE F&O ban list, and resolves active option strikes.",stores:["R/W: cache/bod_complete_*.json.gz","R/W: cache/nse_fo_ban_*.txt","R/W: cache/upstox_holidays.json","R: earnings_blackout.json"],envs:[],risks:["MED-4: Synchronous urllib calls with 15-30s timeouts"]},
+        {id:"feed/instrument_resolver.py",label:"feed/instrument_resolver.py",layer:"feed",lines:420,role:"Downloads & caches Upstox BOD instrument master, holiday calendar, NSE F&O ban list, and resolves active option strikes.",stores:["R/W: cache/bod_complete_*.json.gz","R/W: cache/nse_fo_ban_*.txt","R/W: cache/upstox_holidays.json","R: earnings_blackout.json"],envs:[],risks:["MED-4: Synchronous urllib calls with 15-30s timeouts"]},
         {id:"feed/market_data.py",label:"feed/market_data.py",layer:"feed",lines:714,role:"In-memory OHLCV bar builder (5m/15m), VWAP/ATP, EMA, ADX/ATR, OFI-Z, micro-skew, and OI-delta indicators.",stores:[],envs:[],risks:[]},
-        {id:"strategy/strategy_engine.py",label:"strategy/strategy_engine.py",layer:"strategy",lines:788,role:"Evaluates entry setups across CRUDEOIL, NATGASMINI, and 13 NSE stocks; runs filter gates and logs every decision.",stores:["W: reports/decisions_*.jsonl"],envs:[],risks:["MED-2: Unsynchronized JSONL appends"]},
-        {id:"strategy/exits.py",label:"strategy/exits.py",layer:"strategy",lines:474,role:"Unified & classic 3-rung exit logic, trailing stops, hard profit targets, SL confirmation ticks, and EOD/EIA flatten rules.",stores:[],envs:[],risks:[]},
-        {id:"shadow/shadow_lab.py",label:"shadow/shadow_lab.py",layer:"strategy",lines:979,role:"Tracks parallel shadow strategies and blocked-gate ghost trades in real time without placing paper/live orders.",stores:["R/W: reports/open_shadows.json","W: reports/shadow_entries.jsonl","W: reports/shadow_ghosts.jsonl"],envs:[],risks:["MED-2: Unsynchronized JSONL appends"]},
-        {id:"shadow/shadow_evaluator.py",label:"shadow/shadow_evaluator.py",layer:"strategy",lines:518,role:"Evaluates counterfactual exit variants on completed and open trades for parameter calibration.",stores:["R/W: reports/pending_exit_variants.json","W: reports/shadow_trades.jsonl"],envs:[],risks:[]},
-        {id:"execution/execution_engine.py",label:"execution/execution_engine.py",layer:"execution",lines:172,role:"Paper/live order fill simulator with 2026 statutory charges (STT/CTT, exchange txn, stamp, SEBI, GST, brokerage).",stores:["W: reports/orders_*.jsonl"],envs:[],risks:[]},
-        {id:"execution/position_manager.py",label:"execution/position_manager.py",layer:"execution",lines:497,role:"Manages open position lifecycle, tick-level MTM/exit updates, manual/EOD flattens, and closed trade logging.",stores:["R/W: reports/open_positions.json","W: reports/trades.jsonl"],envs:[],risks:["MED-2: Concurrent read/write contention with dashboard"]},
-        {id:"execution/risk_manager.py",label:"execution/risk_manager.py",layer:"execution",lines:382,role:"Enforces per-trade risk caps, daily loss locks, max concurrent positions, lot caps, and lane pause rules.",stores:[],envs:[],risks:[]},
+        {id:"strategy/strategy_engine.py",label:"strategy/strategy_engine.py",layer:"strategy",lines:791,role:"Evaluates entry setups across CRUDEOIL, NATGASMINI, and 13 NSE stocks; runs filter gates and logs every decision.",stores:["W: reports/decisions_*.jsonl"],envs:[],risks:["MED-2: Unsynchronized JSONL appends"]},
+        {id:"strategy/exits.py",label:"strategy/exits.py",layer:"strategy",lines:486,role:"Unified & classic 3-rung exit logic, trailing stops, hard profit targets, SL confirmation ticks, and EOD/EIA flatten rules.",stores:[],envs:[],risks:[]},
+        {id:"shadow/shadow_lab.py",label:"shadow/shadow_lab.py",layer:"strategy",lines:1120,role:"Tracks parallel shadow strategies and blocked-gate ghost trades in real time without placing paper/live orders.",stores:["R/W: reports/open_shadows.json","W: reports/shadow_entries.jsonl","W: reports/shadow_ghosts.jsonl"],envs:[],risks:["MED-2: Unsynchronized JSONL appends"]},
+        {id:"shadow/shadow_evaluator.py",label:"shadow/shadow_evaluator.py",layer:"strategy",lines:532,role:"Evaluates counterfactual exit variants on completed and open trades for parameter calibration.",stores:["R/W: reports/pending_exit_variants.json","W: reports/shadow_trades.jsonl"],envs:[],risks:[]},
+        {id:"execution/execution_engine.py",label:"execution/execution_engine.py",layer:"execution",lines:177,role:"Paper/live order fill simulator with 2026 statutory charges (STT/CTT, exchange txn, stamp, SEBI, GST, brokerage).",stores:["W: reports/orders_*.jsonl"],envs:[],risks:[]},
+        {id:"execution/position_manager.py",label:"execution/position_manager.py",layer:"execution",lines:502,role:"Manages open position lifecycle, tick-level MTM/exit updates, manual/EOD flattens, and closed trade logging.",stores:["R/W: reports/open_positions.json","W: reports/trades.jsonl"],envs:[],risks:["MED-2: Concurrent read/write contention with dashboard"]},
+        {id:"execution/risk_manager.py",label:"execution/risk_manager.py",layer:"execution",lines:395,role:"Enforces per-trade risk caps, daily loss locks, max concurrent positions, lot caps, and lane pause rules.",stores:[],envs:[],risks:[]},
         {id:"store:reports_jsonl",label:"reports/*.jsonl (Event Logs)",layer:"store",lines:0,role:"Append-only JSONL logs: trades.jsonl, orders_*.jsonl, decisions_*.jsonl, checkpoints.jsonl, daemon_alerts.jsonl, shadow_*.jsonl.",stores:["Append-only JSONL (no SQLite DB in codebase)"],envs:[],risks:["MED-2: Full-file scans in dashboard & no cross-thread file lock"]},
         {id:"store:reports_json",label:"reports/*.json (State Snapshots)",layer:"store",lines:0,role:"Mutable JSON state: open_positions.json, open_shadows.json, pending_exit_variants.json, filter_experiments.json, daily_summary_*.json.",stores:["JSON state snapshots"],envs:[],risks:[]},
         {id:"store:cache",label:"cache/* (BOD, Ban, Holidays)",layer:"store",lines:0,role:"Daily cached instrument master (bod_complete_*.json.gz), NSE F&O ban list (nse_fo_ban_*.txt), and upstox_holidays.json.",stores:["Local daily cache"],envs:[],risks:[]},
@@ -511,8 +508,25 @@
         {id:"ext:upstox_rest",label:"Upstox REST & BOD Assets",layer:"external",lines:0,role:"Upstox V3 historical/intraday candles, V2 market holidays, and complete.json.gz instrument master.",stores:[],envs:["UPSTOX_ACCESS_TOKEN (via .env)"],risks:[]},
         {id:"ext:nse_ban",label:"NSE F&O Ban CSV",layer:"external",lines:0,role:"https://nsearchives.nseindia.com/content/fo/fo_secban.csv daily F&O ban list.",stores:[],envs:[],risks:[]},
         {id:"ext:telegram",label:"Telegram Bot API",layer:"external",lines:0,role:"https://api.telegram.org/bot.../sendMessage daemon alerts & crash notifications.",stores:[],envs:["TELEGRAM_BOT_TOKEN","TELEGRAM_CHAT_ID"],risks:[]}
+        {id:"core/io_utils.py",label:"core/io_utils.py",layer:"core",lines:92,role:"Atomic file writes (JSON/text/bytes with PID+TID temp + fsync + os.replace) and cross-thread/process locked JSONL appends.",risks:[]},
+        {id:"feed/upstox_broker_api.py",label:"feed/upstox_broker_api.py",layer:"feed",lines:212,role:"Optional read-only Upstox V2/V3 broker REST adapter with 423 lockout guard and zero-fallback retry.",risks:[]},
+        {id:"shadow/cartridges/__init__.py",label:"shadow/cartridges/__init__.py",layer:"shadow",lines:74,role:"Auto-discovery loader and base contract for delete-file-isolated Shadow Challenger cartridges.",risks:[]},
+        {id:"shadow/cartridges/challenger_nucleus_exhaustion.py",label:"shadow/cartridges/challenger_nucleus_exhaustion.py",layer:"shadow",lines:206,role:"Plug-and-play Shadow Challenger cartridge: Nucleus exhaustion & microstructure reversal filter.",risks:[]},
+        {id:"shadow/cartridges/challenger_vwap_shield_breakout.py",label:"shadow/cartridges/challenger_vwap_shield_breakout.py",layer:"shadow",lines:123,role:"Plug-and-play Shadow Challenger cartridge: VWAP-shielded breakout for NSE/MCX.",risks:[]},
+        {id:"shadow/cartridges/challenger_mcx_ofi_sweep.py",label:"shadow/cartridges/challenger_mcx_ofi_sweep.py",layer:"shadow",lines:88,role:"Plug-and-play Shadow Challenger cartridge: MCX OFI sweep fusion.",risks:[]},
       ],
       edges: [
+        ["execution/execution_engine.py","core/io_utils.py","locked JSONL"],
+        ["shadow/shadow_evaluator.py","core/io_utils.py","atomic JSON & locked JSONL"],
+        ["shadow/shadow_lab.py","core/io_utils.py","atomic state & locked JSONL"],
+        ["shadow/shadow_lab.py","shadow/cartridges/__init__.py","discovers cartridges"],
+        ["shadow/cartridges/__init__.py","shadow/cartridges/challenger_nucleus_exhaustion.py","loads cartridge"],
+        ["shadow/cartridges/__init__.py","shadow/cartridges/challenger_vwap_shield_breakout.py","loads cartridge"],
+        ["shadow/cartridges/__init__.py","shadow/cartridges/challenger_mcx_ofi_sweep.py","loads cartridge"],
+        ["dashboard/paper_dashboard.py","core/io_utils.py","atomic params/state writes"],
+        ["dashboard/filter_governance.py","core/io_utils.py","atomic experiments.json"],
+        ["feed/instrument_resolver.py","core/io_utils.py","atomic BOD/ban/holiday cache"],
+        ["execution/execution_engine.py","feed/upstox_broker_api.py","optional broker hook"],
         ["core/config.py","trading_params.py","loads SSOT"],
         ["daemon.py","core/config.py","config"],
         ["daemon.py","core/clock.py","clock"],
@@ -553,7 +567,6 @@
         ["shadow/shadow_evaluator.py","strategy/exits.py","variant exits"],
         ["shadow/shadow_evaluator.py","execution/execution_engine.py","sim fills"],
         ["dashboard/templates/mcx_dashboard.html","dashboard/paper_dashboard.py","SSE + REST/POST"],
-        ["scripts/mcx_monitor.py","dashboard/paper_dashboard.py","GET /api/state"],
         ["dashboard/paper_dashboard.py","dashboard/analytics.py","metrics"],
         ["dashboard/paper_dashboard.py","dashboard/filter_governance.py","experiments"],
         ["dashboard/paper_dashboard.py","core/config.py","reload_params"],

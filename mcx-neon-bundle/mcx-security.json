@@ -3,16 +3,16 @@
   "Trivy": {
     "Version": "0.77.0"
   },
-  "ReportID": "01a27ad4-171f-78a6-a836-9e38a5cc21b7",
-  "CreatedAt": "2026-12-15T23:20:49.631568+05:30",
-  "ArtifactID": "sha256:ce8167b296c0db6b3f9c10939d827a909b05d421b46c8d245886643a433fe6bc",
+  "ReportID": "01a27b21-f995-79a8-be55-60bea3b94ccf",
+  "CreatedAt": "2026-12-16T00:45:53.877634+05:30",
+  "ArtifactID": "sha256:feba3711362ac21dd622878a814fed6d7dd7bbc2c91c02bd40ba20b2a09e8586",
   "ArtifactName": ".",
   "ArtifactType": "repository",
   "Metadata": {
     "RepoURL": "https://github.com/alkavasa1-bit/MCX-Stock-Options-Trading.git",
     "Branch": "main",
-    "Commit": "0609085ba9bedcb3cf52285b3b360378b94f032a",
-    "CommitMsg": "Initial commit: MCX \u0026 NSE Stock Options Trading Desk (v4.0)",
+    "Commit": "c4cf6dcfae5aec4d4cd8b5802d967ef16307958c",
+    "CommitMsg": "fix: remediate all 22 formal audit defects (139/139 tests green)",
     "Author": "rajvasa1989-svg \u003crajvasa1989@gmail.com\u003e",
     "Committer": "rajvasa1989-svg \u003crajvasa1989@gmail.com\u003e"
   },

@@ -1,4 +1,8 @@
-"""Single source of truth for IST time, US DST detection, session windows, EIA schedules, and Upstox token expiry."""
+"""Single source of truth for IST time, US DST detection, session windows, EIA
+schedules,
+and Upstox token expiry.
+"""
+
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
@@ -46,18 +50,29 @@ def is_us_dst(dt: datetime) -> bool:
 def mcx_shutdown_hhmm(now: Optional[datetime] = None) -> int:
     """DST-aware MCX nightly EOD summary / standby cutoff HHMM in IST."""
     dt = to_ist(now)
-    return cfg.AUTO_SHUTDOWN_HHMM_SUMMER if is_us_dst(dt) else cfg.AUTO_SHUTDOWN_HHMM_WINTER
+    return (
+        cfg.AUTO_SHUTDOWN_HHMM_SUMMER
+        if is_us_dst(dt)
+        else cfg.AUTO_SHUTDOWN_HHMM_WINTER
+    )
 
 
-def mcx_eod_flatten_hhmm(now: Optional[datetime] = None, profile_key: str = "CRUDEOIL") -> int:
+def mcx_eod_flatten_hhmm(
+    now: Optional[datetime] = None, profile_key: str = "CRUDEOIL"
+) -> int:
     """DST-aware MCX EOD flatten HHMM read directly from AssetProfile (SSOT)."""
     dt = to_ist(now)
     prof = cfg.PROFILES.get(profile_key) or cfg.PROFILES["CRUDEOIL"]
-    return prof.eod_flatten_hhmm_summer if is_us_dst(dt) else prof.eod_flatten_hhmm_winter
+    return (
+        prof.eod_flatten_hhmm_summer if is_us_dst(dt) else prof.eod_flatten_hhmm_winter
+    )
 
 
 def should_auto_shutdown(now: Optional[datetime] = None) -> bool:
-    """Returns True when AUTO_SHUTDOWN_ENABLED and current IST time has passed MCX closing window."""
+    """Returns True when AUTO_SHUTDOWN_ENABLED and current IST time has passed MCX
+    closing
+    window.
+    """
     if not cfg.AUTO_SHUTDOWN_ENABLED:
         return False
     dt = to_ist(now)
@@ -88,29 +103,38 @@ def effective_entry_window(profile: cfg.AssetProfile, now: datetime) -> Tuple[in
 
 
 def is_eia_blackout(symbol: str, now: datetime) -> bool:
-    """Block MCX entries around weekly US EIA Crude (Wed) & Natural Gas (Thu) releases."""
+    """Block MCX entries around weekly US EIA Crude (Wed) & Natural Gas (Thu) releases.
+    """
     now = to_ist(now)
     sym = symbol.upper()
     hm = hhmm(now)
     summer = is_us_dst(now)
     if sym.startswith("CRUDE") and now.weekday() == 2:
-        lo, hi = cfg.EIA_CRUDE_BLACKOUT_SUMMER if summer else cfg.EIA_CRUDE_BLACKOUT_WINTER
+        lo, hi = (
+            cfg.EIA_CRUDE_BLACKOUT_SUMMER if summer else cfg.EIA_CRUDE_BLACKOUT_WINTER
+        )
         return lo <= hm <= hi
     if sym.startswith("NATGAS") and now.weekday() == 3:
-        lo, hi = cfg.EIA_NATGAS_BLACKOUT_SUMMER if summer else cfg.EIA_NATGAS_BLACKOUT_WINTER
+        lo, hi = (
+            cfg.EIA_NATGAS_BLACKOUT_SUMMER if summer else cfg.EIA_NATGAS_BLACKOUT_WINTER
+        )
         return lo <= hm <= hi
     return False
 
 
 def is_eia_flatten_window(symbol: str, now: datetime, *, active_rung: int = 0) -> bool:
-    """Return True during the Wednesday EIA pre-release flatten window for unlocked CRUDEOIL."""
+    """Return True during the Wednesday EIA pre-release flatten window for unlocked
+    CRUDEOIL.
+    """
     if active_rung >= 1:
         return False
     now = to_ist(now)
     if not symbol.upper().startswith("CRUDE") or now.weekday() != 2:
         return False
     hm = hhmm(now)
-    lo, hi = cfg.EIA_CRUDE_FLATTEN_SUMMER if is_us_dst(now) else cfg.EIA_CRUDE_FLATTEN_WINTER
+    lo, hi = (
+        cfg.EIA_CRUDE_FLATTEN_SUMMER if is_us_dst(now) else cfg.EIA_CRUDE_FLATTEN_WINTER
+    )
     return lo <= hm <= hi
 
 
@@ -123,7 +147,11 @@ def classify_session_bucket(exchange: str, dt: datetime) -> str:
     dt = to_ist(dt)
     hm = hhmm(dt)
     if exchange == "MCX_FO":
-        us_open = cfg.MCX_ASIA_RANGE_END_HHMM_SUMMER if is_us_dst(dt) else cfg.MCX_ASIA_RANGE_END_HHMM_WINTER
+        us_open = (
+            cfg.MCX_ASIA_RANGE_END_HHMM_SUMMER
+            if is_us_dst(dt)
+            else cfg.MCX_ASIA_RANGE_END_HHMM_WINTER
+        )
         if hm < 1330:
             return "ASIA"
         if hm < us_open:

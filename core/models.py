@@ -1,4 +1,5 @@
 """Shared immutable dataclasses and active state enums (v4.0)."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -73,10 +74,16 @@ class Quote:
     vega: Optional[float] = None
     is_snapshot: bool = False
     session_open: float = 0.0
+    session_high: float = 0.0
+    session_low: float = 0.0
 
     @property
     def trade_ts(self) -> datetime:
-        return datetime.fromtimestamp(self.ltt_ms / 1000, self.ts.tzinfo) if self.ltt_ms else self.ts
+        return (
+            datetime.fromtimestamp(self.ltt_ms / 1000, self.ts.tzinfo)
+            if self.ltt_ms
+            else self.ts
+        )
 
     def is_fresh(self, now: datetime, max_age: float) -> bool:
         return not self.is_snapshot and 0 <= (now - self.ts).total_seconds() <= max_age
@@ -100,7 +107,10 @@ class Quote:
 
     @property
     def micro_skew(self) -> float:
-        """Normalized micro-price skew in [-0.5, +0.5]; positive = immediate upward queue pressure."""
+        """Normalized micro-price skew in [-0.5, +0.5]; positive = immediate upward
+        queue
+        pressure.
+        """
         sp = self.abs_spread
         if sp <= 0 or sp == float("inf"):
             return 0.0
@@ -335,3 +345,39 @@ class ClosedTrade:
     tick_trail: Tuple[Tuple[str, float, float], ...] = ()
     tick_size: Optional[float] = None
     entry_telemetry: Dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_record(cls, rec: Dict[str, Any]) -> "ClosedTrade":
+        lane = Lane(rec["lane"])
+        prof_key = (
+            "CRUDEOIL"
+            if lane == Lane.MCX_CRUDE
+            else ("NATGASMINI" if lane == Lane.MCX_NATGAS else "NSE_STOCK")
+        )
+        return cls(
+            trade_id=str(rec["trade_id"]),
+            lane=lane,
+            profile_key=prof_key,
+            symbol=str(rec["symbol"]),
+            contract_key=str(rec.get("contract_key", "")),
+            trading_symbol=str(rec.get("trading_symbol", "")),
+            side=Side(rec["side"]),
+            lot_size=int(rec.get("lot_size", 1)),
+            lots=int(rec.get("lots", 1)),
+            entry_ts=datetime.fromisoformat(rec["entry_ts"]),
+            exit_ts=datetime.fromisoformat(rec["exit_ts"]),
+            entry_fill=float(rec.get("entry_fill", 0.0)),
+            exit_fill=float(rec.get("exit_fill", 0.0)),
+            initial_opt_risk_pts=float(rec.get("initial_opt_risk_pts", 0.0)),
+            exit_reason=str(rec.get("exit_reason", "")),
+            gross_pnl_inr=float(rec.get("gross_pnl_inr", 0.0)),
+            charges_inr=float(rec.get("charges_inr", 0.0)),
+            net_pnl_inr=float(rec.get("net_pnl_inr", 0.0)),
+            net_r=float(rec.get("net_r", 0.0)),
+            mfe_r=float(rec.get("mfe_r", 0.0)),
+            mae_r=float(rec.get("mae_r", 0.0)),
+            bars_held=int(rec.get("bars_held", 0)),
+            active_rung_reached=int(rec.get("active_rung_reached", 0)),
+            exit_stage=str(rec.get("exit_stage", "OPEN_RISK")),
+            shadow_tags=tuple(rec.get("shadow_tags", ())),
+        )

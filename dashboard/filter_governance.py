@@ -4,14 +4,18 @@ Per-Lane Override Support, Single-Slot Sequential Experiment Lock & Alert Engine
 
 Design principles:
 1. LIVE filters are evaluated strictly on current-version ghosts (shadow_ghosts.jsonl).
-2. SHADOW filters are evaluated strictly on current-version residual live trades (trades.jsonl)
+2. SHADOW filters are evaluated strictly on current-version residual live trades
+(trades.jsonl)
    carrying that shadow tag, excluding trades already blocked by currently-LIVE filters.
-3. Candidates are stratified by (filter, lane, entry_path) so a filter that hurts Ignition
+3. Candidates are stratified by (filter, lane, entry_path) so a filter that hurts
+Ignition
    or one lane never blindly kills profitable DONCHIAN_5M continuations or another lane.
 4. At most ONE active filter experiment is allowed per lane (or 1 global) at a time.
-5. Active experiments track post-start ghosts and automatically signal Early Abort (Revert),
+5. Active experiments track post-start ghosts and automatically signal Early Abort
+(Revert),
    Graduation (Keep LIVE + unlock next rank), or Extend.
 """
+
 from __future__ import annotations
 
 from collections import defaultdict
@@ -21,6 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core import clock
+from dashboard.analytics import build_filter_advisor_card
 from core import config as cfg
 from core.io_utils import atomic_write_json
 
@@ -41,23 +46,8 @@ PROFILE_DISPLAY: Dict[str, str] = {
 }
 
 FILTER_DISPLAY: Dict[str, str] = {
-    "OVEREXTENDED": "Chasing Breakout",
-    "VWAP_EXTENDED": "Extended from VWAP",
-    "LUNCH_CHOP": "Lunch Hour Chop",
-    "LOW_EFFICIENCY": "Choppy Price Flow",
-    "ADX_EXHAUSTION": "Exhausted Trend",
     "EVAPORATING_BID": "Thin Bid Book",
-    "SPOOFED_BOOK": "Spoofed Depth",
     "OPT_BELOW_ATP": "Below Avg Price",
-}
-
-FILTER_THRESHOLD_HINTS: Dict[str, str] = {
-    "VWAP_EXTENDED": "Widen max_vwap_ext_atr (e.g. 2.0 → 2.5) instead of blocking >35% of entries",
-    "LOW_EFFICIENCY": "Lower IGNITION_ER_MIN (e.g. 0.28 → 0.20) instead of blocking >35% of entries",
-    "ADX_EXHAUSTION": "Raise IGNITION_ADX_MAX (e.g. 38 → 45) instead of blocking >35% of entries",
-    "EVAPORATING_BID": "Tighten BOOK_EVAPORATING_BID_RATIO (e.g. 0.70 → 0.50) instead of blocking >35% of entries",
-    "SPOOFED_BOOK": "Tighten SPOOF_TOP3_FLOW_MAX / BLOCK_WALL thresholds before promoting LIVE",
-    "OPT_BELOW_ATP": "Lower OPT_BELOW_ATP multiplier (e.g. 0.98 → 0.95) before promoting LIVE",
 }
 
 # 6-Gate Promotion & Demotion Eligibility Thresholds
@@ -138,34 +128,111 @@ def _detect_filter_transitions(
         old_m = str(prev_global.get(fn, "OFF")).upper()
         new_m = str(new_global.get(fn, "OFF")).upper()
         if old_m != new_m:
-            transitions.append({
-                "scope": "GLOBAL",
-                "filter_name": fn,
-                "from_mode": old_m,
-                "to_mode": new_m,
-            })
+            transitions.append(
+                {
+                    "scope": "GLOBAL",
+                    "filter_name": fn,
+                    "from_mode": old_m,
+                    "to_mode": new_m,
+                }
+            )
 
-    # 2. Per-profile effective transitions not already explained by an identical global flip
+    # 2. Per-profile effective transitions not already explained by an identical global
+    # flip
     global_changed = {t["filter_name"] for t in transitions}
     for pk in PROFILES_ORDER:
         p_old_map = prev_by_profile.get(pk) or {}
         p_new_map = new_by_profile.get(pk) or {}
-        for fn in sorted(set(all_filters) | set(p_old_map.keys()) | set(p_new_map.keys())):
+        for fn in sorted(
+            set(all_filters) | set(p_old_map.keys()) | set(p_new_map.keys())
+        ):
             old_eff = effective_filter_mode(fn, pk, prev_global, prev_by_profile)
             new_eff = effective_filter_mode(fn, pk, new_global, new_by_profile)
             if old_eff == new_eff:
                 continue
-            # If global changed and neither old nor new had a profile override, it's already captured as GLOBAL
+            # If global changed and neither old nor new had a profile override, it's
+            # already captured as GLOBAL
             if fn in global_changed and fn not in p_old_map and fn not in p_new_map:
                 continue
-            transitions.append({
-                "scope": pk,
-                "filter_name": fn,
-                "from_mode": old_eff,
-                "to_mode": new_eff,
-            })
+            transitions.append(
+                {
+                    "scope": pk,
+                    "filter_name": fn,
+                    "from_mode": old_eff,
+                    "to_mode": new_eff,
+                }
+            )
 
     return transitions
+
+
+def _check_batch_promotion_conflicts(
+    promotions: List[Dict[str, str]],
+) -> Optional[Dict[str, Any]]:
+    prom_by_scope: Dict[str, List[str]] = defaultdict(list)
+    for p in promotions:
+        prom_by_scope[p["scope"]].append(p["filter_name"])
+    if len(prom_by_scope.get("GLOBAL", [])) > 1:
+        return {
+            "ok": False,
+            "experiment_locked": True,
+            "error": (
+                "Sequential Filter Lock: cannot promote multiple global filters at "
+                "once "
+                f"({', '.join(prom_by_scope['GLOBAL'])}). Promote one filter at a time."
+            ),
+        }
+    if prom_by_scope.get("GLOBAL") and any(k != "GLOBAL" for k in prom_by_scope):
+        return {
+            "ok": False,
+            "experiment_locked": True,
+            "error": (
+                "Sequential Filter Lock: cannot combine a global filter promotion with "
+                "per-lane promotions in the same change."
+            ),
+        }
+    for pk, fns in prom_by_scope.items():
+        if pk != "GLOBAL" and len(fns) > 1:
+            return {
+                "ok": False,
+                "experiment_locked": True,
+                "error": (
+                    f"Sequential Filter Lock ({PROFILE_DISPLAY.get(pk, pk)}): cannot "
+                    "promote multiple filters at once "
+                    f"({', '.join(fns)}). Promote one filter at a time per lane."
+                ),
+            }
+    return None
+
+
+def _find_active_experiment_conflict(
+    promotions: List[Dict[str, str]],
+    active: Dict[str, Any],
+    reverts: Set[Tuple[str, str]],
+) -> Optional[Dict[str, Any]]:
+    for prom in promotions:
+        p_scope = prom["scope"]
+        p_fn = prom["filter_name"]
+        for a_scope, exp in active.items():
+            a_fn = str(exp.get("filter_name") or "")
+            if (a_scope, a_fn) in reverts or (a_scope == p_scope and a_fn == p_fn):
+                continue
+            if p_scope == "GLOBAL" or a_scope == "GLOBAL" or p_scope == a_scope:
+                return {
+                    "ok": False,
+                    "experiment_locked": True,
+                    "blocking_experiment": exp,
+                    "error": (
+                        "Sequential Filter Lock: "
+                        f"{PROFILE_DISPLAY.get(a_scope, a_scope)} already has an "
+                        "active "
+                        f"experiment on {FILTER_DISPLAY.get(a_fn, a_fn)} ({a_fn}, "
+                        f"started {str(exp.get('started_date', ''))}). "
+                        "Graduate or revert it before promoting "
+                        f"{FILTER_DISPLAY.get(p_fn, p_fn)}."
+                    ),
+                }
+    return None
 
 
 def check_experiment_lock(
@@ -180,72 +247,26 @@ def check_experiment_lock(
     Reverting an active experiment (LIVE -> SHADOW/OFF) is ALWAYS permitted.
     Returns None if permitted, or a structured conflict dict if blocked.
     """
-    transitions = _detect_filter_transitions(prev_global, new_global, prev_by_profile, new_by_profile)
-    promotions = [t for t in transitions if t["to_mode"] == "LIVE" and t["from_mode"] != "LIVE"]
+    transitions = _detect_filter_transitions(
+        prev_global, new_global, prev_by_profile, new_by_profile
+    )
+    promotions = [
+        t for t in transitions if t["to_mode"] == "LIVE" and t["from_mode"] != "LIVE"
+    ]
     if not promotions:
         return None
-
-    # Disallow promoting 2+ filters in the same apply call on the same scope/lane
-    prom_by_scope: Dict[str, List[str]] = defaultdict(list)
-    for p in promotions:
-        prom_by_scope[p["scope"]].append(p["filter_name"])
-    if len(prom_by_scope.get("GLOBAL", [])) > 1:
-        return {
-            "ok": False,
-            "experiment_locked": True,
-            "error": (
-                f"Sequential Filter Lock: cannot promote multiple global filters at once "
-                f"({', '.join(prom_by_scope['GLOBAL'])}). Promote one filter at a time."
-            ),
-        }
-    if prom_by_scope.get("GLOBAL") and any(k != "GLOBAL" for k in prom_by_scope):
-        return {
-            "ok": False,
-            "experiment_locked": True,
-            "error": "Sequential Filter Lock: cannot combine a global filter promotion with per-lane promotions in the same change.",
-        }
-    for pk, fns in prom_by_scope.items():
-        if pk != "GLOBAL" and len(fns) > 1:
-            return {
-                "ok": False,
-                "experiment_locked": True,
-                "error": (
-                    f"Sequential Filter Lock ({PROFILE_DISPLAY.get(pk, pk)}): cannot promote multiple filters at once "
-                    f"({', '.join(fns)}). Promote one filter at a time per lane."
-                ),
-            }
-
-    exp_state = load_experiments(rdir)
-    active = exp_state.get("active") or {}
+    batch_err = _check_batch_promotion_conflicts(promotions)
+    if batch_err is not None:
+        return batch_err
+    active = load_experiments(rdir).get("active") or {}
     if not active:
         return None
-
-    # Check if any active experiment blocks any requested promotion
-    # Note: if the same request is reverting the active experiment on that scope, allow replacing it.
-    reverts = {(t["scope"], t["filter_name"]) for t in transitions if t["from_mode"] == "LIVE" and t["to_mode"] != "LIVE"}
-
-    for prom in promotions:
-        p_scope = prom["scope"]
-        p_fn = prom["filter_name"]
-        for a_scope, exp in active.items():
-            a_fn = str(exp.get("filter_name") or "")
-            if (a_scope, a_fn) in reverts:
-                continue
-            if a_scope == p_scope and a_fn == p_fn:
-                continue
-            # Conflict if same scope, or either side is GLOBAL
-            if p_scope == "GLOBAL" or a_scope == "GLOBAL" or p_scope == a_scope:
-                return {
-                    "ok": False,
-                    "experiment_locked": True,
-                    "blocking_experiment": exp,
-                    "error": (
-                        f"Sequential Filter Lock: {PROFILE_DISPLAY.get(a_scope, a_scope)} already has an active "
-                        f"experiment on {FILTER_DISPLAY.get(a_fn, a_fn)} ({a_fn}, started {str(exp.get('started_date', ''))}). "
-                        f"Graduate or revert it before promoting {FILTER_DISPLAY.get(p_fn, p_fn)}."
-                    ),
-                }
-    return None
+    reverts = {
+        (t["scope"], t["filter_name"])
+        for t in transitions
+        if t["from_mode"] == "LIVE" and t["to_mode"] != "LIVE"
+    }
+    return _find_active_experiment_conflict(promotions, active, reverts)
 
 
 def record_filter_change_experiments(
@@ -257,9 +278,13 @@ def record_filter_change_experiments(
     checkpoint_id: str = "",
     now_ist: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Opens experiments for newly-LIVE filters and closes experiments for reverted filters."""
+    """Opens experiments for newly-LIVE filters and closes experiments for reverted
+    filters.
+    """
     now = now_ist or clock.now_ist()
-    transitions = _detect_filter_transitions(prev_global, new_global, prev_by_profile, new_by_profile)
+    transitions = _detect_filter_transitions(
+        prev_global, new_global, prev_by_profile, new_by_profile
+    )
     if not transitions:
         return load_experiments(rdir)
 
@@ -312,7 +337,9 @@ def graduate_experiment(
     experiment_id: str,
     now_ist: Optional[datetime] = None,
 ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
-    """Marks an active experiment as GRADUATED (kept LIVE) and unlocks the lane's experiment slot."""
+    """Marks an active experiment as GRADUATED (kept LIVE) and unlocks the lane's
+    experiment slot.
+    """
     now = now_ist or clock.now_ist()
     exp_state = load_experiments(rdir)
     active = exp_state.get("active") or {}
@@ -336,18 +363,18 @@ def graduate_experiment(
 
 
 def _summarize_rows(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    if not rows:
+        return dict(
+            trades=0,
+            wins=0,
+            win_rate_pct=0.0,
+            net_pnl_inr=0.0,
+            avg_r=0.0,
+            ex_worst_net_inr=0.0,
+            ex_best_net_inr=0.0,
+            sessions=0,
+        )
     n = len(rows)
-    if n == 0:
-        return {
-            "trades": 0,
-            "wins": 0,
-            "win_rate_pct": 0.0,
-            "net_pnl_inr": 0.0,
-            "avg_r": 0.0,
-            "ex_worst_net_inr": 0.0,
-            "ex_best_net_inr": 0.0,
-            "sessions": 0,
-        }
     nets = [float(r.get("net_pnl_inr", 0.0) or 0.0) for r in rows]
     rs = [float(r.get("net_r", 0.0) or 0.0) for r in rows]
     wins = sum(1 for x in nets if x > 0)
@@ -371,6 +398,54 @@ def _summarize_rows(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def _classify_experiment_verdict(
+    n: int,
+    net: float,
+    avg_r: float,
+    sessions_elapsed: int,
+    target_ghosts: int,
+    target_sessions: int,
+) -> Tuple[str, str]:
+    if (
+        n >= EXP_EARLY_ABORT_GHOSTS
+        and net >= EXP_EARLY_ABORT_NET_INR
+        and avg_r >= EXP_EARLY_ABORT_AVG_R
+    ):
+        return (
+            "REVERT_RECOMMENDED",
+            f"Early Abort: blocked {n} setups that would have made +₹{net:,.0f} "
+            f"({avg_r:+.2f}R).",
+        )
+    if n < target_ghosts and sessions_elapsed < target_sessions:
+        return (
+            "ACTIVE",
+            f"Tracking {n}/{target_ghosts} blocked · "
+            f"{sessions_elapsed}/{target_sessions} sessions",
+        )
+    if n < EXP_MIN_GHOSTS_FOR_VERDICT:
+        return (
+            "EXTEND",
+            f"Only {n} blocked setups in {sessions_elapsed} sessions — extend "
+            "observation.",
+        )
+    if net < 0 and avg_r <= EXP_GRADUATE_MAX_AVG_R:
+        return (
+            "READY_TO_GRADUATE",
+            f"Saved ₹{abs(net):,.0f} ({avg_r:+.2f}R) across {n} blocked setups. Ready "
+            "to graduate & unlock next filter.",
+        )
+    if net > 0 or avg_r >= EXP_REVERT_MIN_AVG_R:
+        return (
+            "REVERT_RECOMMENDED",
+            f"Blocked setups averaged {avg_r:+.2f}R (₹{net:+,.0f} across {n}). Revert "
+            "to SHADOW.",
+        )
+    return (
+        "EXTEND",
+        f"Flat impact (₹{net:+,.0f}, {avg_r:+.2f}R across {n}). Keep observing.",
+    )
+
+
 def _evaluate_active_experiments(
     exp_state: Dict[str, Any],
     v4_ghosts: List[Dict[str, Any]],
@@ -381,258 +456,314 @@ def _evaluate_active_experiments(
     now = now_ist or clock.now_ist()
     today_iso = now.date().isoformat()
     evaluated: Dict[str, Dict[str, Any]] = {}
-
-    # Collect all known trading session dates from trades + ghosts
     all_session_dates: Set[str] = {
         str(r.get("exit_ts") or r.get("entry_ts") or "")[:10]
         for r in (v4_trades + v4_ghosts)
         if len(str(r.get("exit_ts") or r.get("entry_ts") or "")) >= 10
     }
-
     for scope, raw_exp in (exp_state.get("active") or {}).items():
         exp = dict(raw_exp)
         fn = str(exp.get("filter_name") or "")
         started_at = str(exp.get("started_at") or "")
         started_date = str(exp.get("started_date") or started_at[:10] or "")
-        target_ghosts = int(exp.get("target_ghosts", EXP_COMPLETION_GHOSTS) or EXP_COMPLETION_GHOSTS)
-        target_sessions = int(exp.get("target_sessions", EXP_COMPLETION_SESSIONS) or EXP_COMPLETION_SESSIONS)
+        target_ghosts = int(
+            exp.get("target_ghosts", EXP_COMPLETION_GHOSTS) or EXP_COMPLETION_GHOSTS
+        )
+        target_sessions = int(
+            exp.get("target_sessions", EXP_COMPLETION_SESSIONS)
+            or EXP_COMPLETION_SESSIONS
+        )
         want_lane = PROFILE_TO_LANE.get(scope, "")
-
-        matched_ghosts: List[Dict[str, Any]] = []
-        for g in v4_ghosts:
-            if str(g.get("tag") or "") != f"GHOST:{fn}":
-                continue
-            if want_lane and str(g.get("lane") or "").upper() != want_lane:
-                continue
-            g_ts = str(g.get("entry_ts") or g.get("exit_ts") or "")
-            if started_at and g_ts and g_ts < started_at:
-                continue
-            matched_ghosts.append(g)
-
+        matched_ghosts = [
+            g
+            for g in v4_ghosts
+            if str(g.get("tag") or "") == f"GHOST:{fn}"
+            and (not want_lane or str(g.get("lane") or "").upper() == want_lane)
+            and not (
+                started_at
+                and (g.get("entry_ts") or g.get("exit_ts"))
+                and str(g.get("entry_ts") or g.get("exit_ts") or "") < started_at
+            )
+        ]
         gs = _summarize_rows(matched_ghosts)
-        sessions_since = {d for d in all_session_dates if started_date and d >= started_date}
+        sessions_since = {
+            d for d in all_session_dates if started_date and d >= started_date
+        }
         if started_date and today_iso >= started_date and not sessions_since:
             sessions_since.add(today_iso)
         sessions_elapsed = len(sessions_since)
-
-        n = gs["trades"]
-        net = gs["net_pnl_inr"]
-        avg_r = gs["avg_r"]
-
-        status = "ACTIVE"
-        verdict_reason = f"Tracking {n}/{target_ghosts} blocked · {sessions_elapsed}/{target_sessions} sessions"
-        if n >= EXP_EARLY_ABORT_GHOSTS and net >= EXP_EARLY_ABORT_NET_INR and avg_r >= EXP_EARLY_ABORT_AVG_R:
-            status = "REVERT_RECOMMENDED"
-            verdict_reason = f"Early Abort: blocked {n} setups that would have made +₹{net:,.0f} ({avg_r:+.2f}R)."
-        elif n >= target_ghosts or sessions_elapsed >= target_sessions:
-            if n < EXP_MIN_GHOSTS_FOR_VERDICT:
-                status = "EXTEND"
-                verdict_reason = f"Only {n} blocked setups in {sessions_elapsed} sessions — extend observation."
-            elif net < 0 and avg_r <= EXP_GRADUATE_MAX_AVG_R:
-                status = "READY_TO_GRADUATE"
-                verdict_reason = f"Saved ₹{abs(net):,.0f} ({avg_r:+.2f}R) across {n} blocked setups. Ready to graduate & unlock next filter."
-            elif net > 0 or avg_r >= EXP_REVERT_MIN_AVG_R:
-                status = "REVERT_RECOMMENDED"
-                verdict_reason = f"Blocked setups averaged {avg_r:+.2f}R (₹{net:+,.0f} across {n}). Revert to SHADOW."
-            else:
-                status = "EXTEND"
-                verdict_reason = f"Flat impact (₹{net:+,.0f}, {avg_r:+.2f}R across {n}). Keep observing."
-
-        exp.update({
-            "status": status,
-            "verdict_reason": verdict_reason,
-            "blocked_n": n,
-            "blocked_wins": gs["wins"],
-            "blocked_win_rate_pct": gs["win_rate_pct"],
-            "blocked_net_inr": net,
-            "blocked_avg_r": avg_r,
-            "sessions_elapsed": sessions_elapsed,
-            "target_ghosts": target_ghosts,
-            "target_sessions": target_sessions,
-        })
+        status, verdict_reason = _classify_experiment_verdict(
+            gs["trades"],
+            gs["net_pnl_inr"],
+            gs["avg_r"],
+            sessions_elapsed,
+            target_ghosts,
+            target_sessions,
+        )
+        exp.update(
+            {
+                "status": status,
+                "verdict_reason": verdict_reason,
+                "blocked_n": gs["trades"],
+                "blocked_wins": gs["wins"],
+                "blocked_win_rate_pct": gs["win_rate_pct"],
+                "blocked_net_inr": gs["net_pnl_inr"],
+                "blocked_avg_r": gs["avg_r"],
+                "sessions_elapsed": sessions_elapsed,
+                "target_ghosts": target_ghosts,
+                "target_sessions": target_sessions,
+            }
+        )
         evaluated[scope] = exp
-
     return evaluated
 
 
-def evaluate_filter_governance(
-    rdir: Path,
+def _scope_filter_rows(
     trades: List[Dict[str, Any]],
     ghosts_raw: List[Dict[str, Any]],
-    *,
-    strategy_version: Optional[str] = None,
-    filter_action: Optional[Dict[str, str]] = None,
-    filter_action_by_profile: Optional[Dict[str, Dict[str, str]]] = None,
-    lane_filter: str = "",
-    now_ist: Optional[datetime] = None,
-) -> Dict[str, Any]:
-    """Runs the complete v4.0 filter governance audit, 6-gate scorer, experiment tracker & alert engine."""
-    cur_ver = str(strategy_version or cfg.STRATEGY_VERSION).strip()
-    f_global = dict(cfg.FILTER_ACTION if filter_action is None else filter_action)
-    f_by_prof = {
-        k: dict(v)
-        for k, v in (cfg.FILTER_ACTION_BY_PROFILE if filter_action_by_profile is None else filter_action_by_profile).items()
-    }
-    lf = lane_filter.strip().upper()
-
-    # 1. Strict current-version filtering (zero stale v3.x ghost contamination)
-    v4_trades_all = [t for t in trades if str(t.get("strategy_version") or "").strip() == cur_ver]
-    v4_ghosts_all = [g for g in ghosts_raw if str(g.get("strategy_version") or "").strip() == cur_ver]
-
-    # Active experiments evaluation (always evaluated across all lanes so locks are authoritative)
-    exp_state = load_experiments(rdir)
-    active_exps = _evaluate_active_experiments(exp_state, v4_ghosts_all, v4_trades_all, now_ist=now_ist)
-
-    # Filter view by requested lane if any
-    v4_trades = (
-        [t for t in v4_trades_all if str(t.get("lane") or "").upper() == lf]
-        if (lf and lf != "ALL")
-        else v4_trades_all
-    )
-    v4_ghosts = (
-        [g for g in v4_ghosts_all if str(g.get("lane") or "").upper() == lf]
-        if (lf and lf != "ALL")
-        else v4_ghosts_all
-    )
-
-    # 2. Identify residual trades per profile (excluding any trade already tagged by a LIVE filter on that profile)
-    # Note: trades already blocked by a LIVE filter aren't in trades.jsonl unless bypassed on reversals;
-    # still, exclude any trade carrying a LIVE filter tag when scoring remaining SHADOW filters.
-    def _residual_trades_for(scope: str) -> List[Dict[str, Any]]:
-        if scope == "GLOBAL":
-            pool = v4_trades_all
-        else:
-            lane_k = PROFILE_TO_LANE.get(scope, "")
-            pool = [t for t in v4_trades_all if str(t.get("lane") or "").upper() == lane_k]
-        out: List[Dict[str, Any]] = []
-        for t in pool:
-            t_pk = LANE_TO_PROFILE.get(str(t.get("lane") or "").upper(), "")
-            live_set = {
-                fn for fn in f_global
-                if effective_filter_mode(fn, t_pk, f_global, f_by_prof) == "LIVE"
-            }
-            tags = set(t.get("shadow_tags") or [])
-            if tags & live_set:
-                continue
-            out.append(t)
-        return out
-
-    # 3. Evaluate 6-gate promotion eligibility for every SHADOW (filter, scope)
-    def _score_shadow_candidate(fn: str, scope: str) -> Dict[str, Any]:
-        pool = _residual_trades_for(scope)
-        total_pool = len(pool)
-        tagged = [t for t in pool if fn in (t.get("shadow_tags") or [])]
-        stats = _summarize_rows(tagged)
-        vol_pct = round((stats["trades"] / max(1, total_pool)) * 100.0, 1) if total_pool > 0 else 0.0
-
-        # Entry-path split (Bar-Close vs Intrabar Ignition)
-        ign_rows = [t for t in tagged if str(t.get("setup_reason") or "") == "OFI_EARLY_IGNITION"]
-        bar_rows = [t for t in tagged if str(t.get("setup_reason") or "") != "OFI_EARLY_IGNITION"]
-        don_rows = [t for t in tagged if str(t.get("setup_reason") or "").startswith("DONCHIAN")]
-        ign_s = _summarize_rows(ign_rows)
-        bar_s = _summarize_rows(bar_rows)
-        don_s = _summarize_rows(don_rows)
-
-        # Collateral check: does this scope kill profitable DONCHIAN_5M or another lane?
-        collateral_reasons: List[str] = []
-        if don_s["trades"] >= 3 and don_s["net_pnl_inr"] > MAX_COLLATERAL_WIN_INR:
-            collateral_reasons.append(f"blocks profitable DONCHIAN_5M (+₹{don_s['net_pnl_inr']:,.0f})")
-        if scope == "GLOBAL":
-            for pk in PROFILES_ORDER:
-                ln = PROFILE_TO_LANE[pk]
-                l_rows = [t for t in tagged if str(t.get("lane") or "").upper() == ln]
-                ls = _summarize_rows(l_rows)
-                if ls["trades"] >= 3 and ls["net_pnl_inr"] > MAX_COLLATERAL_WIN_INR:
-                    collateral_reasons.append(f"blocks profitable {PROFILE_DISPLAY[pk]} (+₹{ls['net_pnl_inr']:,.0f})")
-
-        gates_failed: List[str] = []
-        if stats["trades"] < MIN_SAMPLE_TRADES:
-            gates_failed.append(f"sample {stats['trades']}/{MIN_SAMPLE_TRADES}")
-        if stats["sessions"] < MIN_SESSIONS:
-            gates_failed.append(f"sessions {stats['sessions']}/{MIN_SESSIONS}")
-        if not (stats["avg_r"] <= MIN_NEG_AVG_R and stats["net_pnl_inr"] <= MIN_NEG_NET_INR):
-            gates_failed.append(f"edge {stats['avg_r']:+.2f}R / ₹{stats['net_pnl_inr']:+,.0f}")
-        if stats["trades"] >= 2 and stats["ex_worst_net_inr"] >= 0:
-            gates_failed.append(f"outlier-driven (ex-worst ₹{stats['ex_worst_net_inr']:+,.0f})")
-        if collateral_reasons:
-            gates_failed.append("; ".join(collateral_reasons))
-        vol_choked = vol_pct > MAX_VOLUME_CHOKE_PCT
-        if vol_choked:
-            gates_failed.append(f"volume choke {vol_pct:.0f}% > {MAX_VOLUME_CHOKE_PCT:.0f}%")
-
-        # Distinguish clean promotion vs threshold-tune recommendation
-        eligible_promote = len(gates_failed) == 0
-        needs_threshold_tune = (
-            vol_choked
-            and len(gates_failed) == 1
-            and stats["trades"] >= MIN_SAMPLE_TRADES
-            and stats["avg_r"] <= MIN_NEG_AVG_R
-            and stats["net_pnl_inr"] <= MIN_NEG_NET_INR
+    cp: str,
+    df: str,
+    cur_ver: str,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    if cp:
+        return (
+            [t for t in trades if str(t.get("checkpoint") or "").strip() == cp],
+            [g for g in ghosts_raw if str(g.get("checkpoint") or "").strip() == cp],
         )
+    if df:
+        return (
+            [
+                t
+                for t in trades
+                if str(t.get("exit_ts") or t.get("entry_ts") or "")[:10] >= df
+            ],
+            [
+                g
+                for g in ghosts_raw
+                if str(g.get("exit_ts") or g.get("entry_ts") or "")[:10] >= df
+            ],
+        )
+    return (
+        [t for t in trades if str(t.get("strategy_version") or "").strip() == cur_ver],
+        [
+            g
+            for g in ghosts_raw
+            if str(g.get("strategy_version") or "").strip() == cur_ver
+        ],
+    )
 
-        return {
-            "filter_name": fn,
-            "scope": scope,
-            "stats": stats,
-            "total_pool": total_pool,
-            "volume_pct": vol_pct,
-            "tagged_ids": {str(t.get("trade_id") or "") for t in tagged if t.get("trade_id")},
-            "by_path": {
-                "IGNITION": {"trades": ign_s["trades"], "net_pnl_inr": ign_s["net_pnl_inr"], "avg_r": ign_s["avg_r"]},
-                "BAR_CLOSE": {"trades": bar_s["trades"], "net_pnl_inr": bar_s["net_pnl_inr"], "avg_r": bar_s["avg_r"]},
-                "DONCHIAN": {"trades": don_s["trades"], "net_pnl_inr": don_s["net_pnl_inr"], "avg_r": don_s["avg_r"]},
-            },
-            "gates_failed": gates_failed,
-            "eligible_promote": eligible_promote,
-            "needs_threshold_tune": needs_threshold_tune,
-            "collateral_reasons": collateral_reasons,
+
+def _residual_trades_for_scope(
+    v4_trades_all: List[Dict[str, Any]],
+    scope: str,
+    f_global: Dict[str, str],
+    f_by_prof: Dict[str, Dict[str, str]],
+) -> List[Dict[str, Any]]:
+    if scope == "GLOBAL":
+        pool = v4_trades_all
+    else:
+        lane_k = PROFILE_TO_LANE.get(scope, "")
+        pool = [t for t in v4_trades_all if str(t.get("lane") or "").upper() == lane_k]
+    out: List[Dict[str, Any]] = []
+    for t in pool:
+        t_pk = LANE_TO_PROFILE.get(str(t.get("lane") or "").upper(), "")
+        live_set = {
+            fn
+            for fn in f_global
+            if effective_filter_mode(fn, t_pk, f_global, f_by_prof) == "LIVE"
         }
+        if set(t.get("shadow_tags") or []) & live_set:
+            continue
+        out.append(t)
+    return out
 
-    # Score all SHADOW filters per profile and globally
+
+def _evaluate_shadow_gates(
+    stats: Dict[str, Any],
+    vol_pct: float,
+    collateral_reasons: List[str],
+) -> Tuple[List[str], bool, bool]:
+    gates_failed: List[str] = []
+    if stats["trades"] < MIN_SAMPLE_TRADES:
+        gates_failed.append(f"sample {stats['trades']}/{MIN_SAMPLE_TRADES}")
+    if stats["sessions"] < MIN_SESSIONS:
+        gates_failed.append(f"sessions {stats['sessions']}/{MIN_SESSIONS}")
+    if not (
+        stats["avg_r"] <= MIN_NEG_AVG_R and stats["net_pnl_inr"] <= MIN_NEG_NET_INR
+    ):
+        gates_failed.append(
+            f"edge {stats['avg_r']:+.2f}R / ₹{stats['net_pnl_inr']:+,.0f}"
+        )
+    if stats["trades"] >= 2 and stats["ex_worst_net_inr"] >= 0:
+        gates_failed.append(
+            f"outlier-driven (ex-worst ₹{stats['ex_worst_net_inr']:+,.0f})"
+        )
+    if collateral_reasons:
+        gates_failed.append("; ".join(collateral_reasons))
+    vol_choked = vol_pct > MAX_VOLUME_CHOKE_PCT
+    if vol_choked:
+        gates_failed.append(
+            f"volume choke {vol_pct:.0f}% > {MAX_VOLUME_CHOKE_PCT:.0f}%"
+        )
+    eligible_promote = len(gates_failed) == 0
+    needs_threshold_tune = (
+        vol_choked
+        and len(gates_failed) == 1
+        and stats["trades"] >= MIN_SAMPLE_TRADES
+        and stats["avg_r"] <= MIN_NEG_AVG_R
+        and stats["net_pnl_inr"] <= MIN_NEG_NET_INR
+    )
+    return gates_failed, eligible_promote, needs_threshold_tune
+
+
+def _score_shadow_candidate(
+    fn: str,
+    scope: str,
+    v4_trades_all: List[Dict[str, Any]],
+    f_global: Dict[str, str],
+    f_by_prof: Dict[str, Dict[str, str]],
+) -> Dict[str, Any]:
+    pool = _residual_trades_for_scope(v4_trades_all, scope, f_global, f_by_prof)
+    total_pool = len(pool)
+    tagged = [t for t in pool if fn in (t.get("shadow_tags") or [])]
+    stats = _summarize_rows(tagged)
+    vol_pct = (
+        round((stats["trades"] / max(1, total_pool)) * 100.0, 1)
+        if total_pool > 0
+        else 0.0
+    )
+    ign_s = _summarize_rows(
+        [t for t in tagged if str(t.get("setup_reason") or "") == "OFI_EARLY_IGNITION"]
+    )
+    bar_s = _summarize_rows(
+        [t for t in tagged if str(t.get("setup_reason") or "") != "OFI_EARLY_IGNITION"]
+    )
+    don_s = _summarize_rows(
+        [t for t in tagged if str(t.get("setup_reason") or "").startswith("DONCHIAN")]
+    )
+    collateral_reasons: List[str] = []
+    if don_s["trades"] >= 3 and don_s["net_pnl_inr"] > MAX_COLLATERAL_WIN_INR:
+        collateral_reasons.append(
+            f"blocks profitable DONCHIAN_5M (+₹{don_s['net_pnl_inr']:,.0f})"
+        )
+    if scope == "GLOBAL":
+        for pk in PROFILES_ORDER:
+            ln = PROFILE_TO_LANE[pk]
+            ls = _summarize_rows(
+                [t for t in tagged if str(t.get("lane") or "").upper() == ln]
+            )
+            if ls["trades"] >= 3 and ls["net_pnl_inr"] > MAX_COLLATERAL_WIN_INR:
+                collateral_reasons.append(
+                    f"blocks profitable {PROFILE_DISPLAY[pk]} "
+                    f"(+₹{ls['net_pnl_inr']:,.0f})"
+                )
+    gates_failed, eligible_promote, needs_threshold_tune = _evaluate_shadow_gates(
+        stats, vol_pct, collateral_reasons
+    )
+    return {
+        "filter_name": fn,
+        "scope": scope,
+        "stats": stats,
+        "total_pool": total_pool,
+        "volume_pct": vol_pct,
+        "tagged_ids": {
+            str(t.get("trade_id") or "") for t in tagged if t.get("trade_id")
+        },
+        "by_path": {
+            "IGNITION": {
+                "trades": ign_s["trades"],
+                "net_pnl_inr": ign_s["net_pnl_inr"],
+                "avg_r": ign_s["avg_r"],
+            },
+            "BAR_CLOSE": {
+                "trades": bar_s["trades"],
+                "net_pnl_inr": bar_s["net_pnl_inr"],
+                "avg_r": bar_s["avg_r"],
+            },
+            "DONCHIAN": {
+                "trades": don_s["trades"],
+                "net_pnl_inr": don_s["net_pnl_inr"],
+                "avg_r": don_s["avg_r"],
+            },
+        },
+        "gates_failed": gates_failed,
+        "eligible_promote": eligible_promote,
+        "needs_threshold_tune": needs_threshold_tune,
+        "collateral_reasons": collateral_reasons,
+    }
+
+
+def _score_all_shadow_candidates(
+    v4_trades_all: List[Dict[str, Any]],
+    f_global: Dict[str, str],
+    f_by_prof: Dict[str, Dict[str, str]],
+) -> Tuple[
+    Dict[str, List[Dict[str, Any]]],
+    List[Dict[str, Any]],
+    Dict[Tuple[str, str], Dict[str, Any]],
+]:
     candidates_by_scope: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     threshold_tune_candidates: List[Dict[str, Any]] = []
     all_shadow_scores: Dict[Tuple[str, str], Dict[str, Any]] = {}
-
-    for fn in f_global.keys():
-        # Per-profile shadow scoring
+    for fn in f_global:
         for pk in PROFILES_ORDER:
-            eff_m = effective_filter_mode(fn, pk, f_global, f_by_prof)
-            if eff_m == "SHADOW":
-                sc = _score_shadow_candidate(fn, pk)
+            if effective_filter_mode(fn, pk, f_global, f_by_prof) == "SHADOW":
+                sc = _score_shadow_candidate(fn, pk, v4_trades_all, f_global, f_by_prof)
                 all_shadow_scores[(fn, pk)] = sc
                 if sc["eligible_promote"]:
                     candidates_by_scope[pk].append(sc)
                 elif sc["needs_threshold_tune"]:
                     threshold_tune_candidates.append(sc)
-
-        # Global shadow scoring (only if all non-OFF profiles are SHADOW)
-        eff_modes = {effective_filter_mode(fn, pk, f_global, f_by_prof) for pk in PROFILES_ORDER}
+        eff_modes = {
+            effective_filter_mode(fn, pk, f_global, f_by_prof) for pk in PROFILES_ORDER
+        }
         if "SHADOW" in eff_modes and "LIVE" not in eff_modes:
-            sc_g = _score_shadow_candidate(fn, "GLOBAL")
+            sc_g = _score_shadow_candidate(
+                fn, "GLOBAL", v4_trades_all, f_global, f_by_prof
+            )
             all_shadow_scores[(fn, "GLOBAL")] = sc_g
             if sc_g["eligible_promote"]:
                 candidates_by_scope["GLOBAL"].append(sc_g)
-            elif sc_g["needs_threshold_tune"] and not any(c["filter_name"] == fn for c in threshold_tune_candidates):
+            elif sc_g["needs_threshold_tune"] and not any(
+                c["filter_name"] == fn for c in threshold_tune_candidates
+            ):
                 threshold_tune_candidates.append(sc_g)
+    return candidates_by_scope, threshold_tune_candidates, all_shadow_scores
 
-    # 4. Subset deduplication & ranking per scope (prefer per-lane over global when specific lane drives edge)
+
+def _find_subset_cover(
+    cand: Dict[str, Any], kept: List[Dict[str, Any]]
+) -> Optional[str]:
+    c_ids = cand["tagged_ids"]
+    if not c_ids:
+        return None
+    for prev in kept:
+        p_ids = prev["tagged_ids"]
+        if (
+            p_ids
+            and (len(c_ids & p_ids) / max(1, min(len(c_ids), len(p_ids))))
+            >= SUBSET_OVERLAP_THRESHOLD
+        ):
+            return str(prev["filter_name"])
+    return None
+
+
+def _rank_and_dedupe_promotions(
+    candidates_by_scope: Dict[str, List[Dict[str, Any]]],
+) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[Tuple[str, str], str]]:
     ranked_promotions: Dict[str, List[Dict[str, Any]]] = {}
     covered_by: Dict[Tuple[str, str], str] = {}
-
     for scope, cands in candidates_by_scope.items():
-        # Sort by largest loss saved (most negative net_pnl_inr), then most negative avg_r, then lower volume choke
-        cands.sort(key=lambda c: (c["stats"]["net_pnl_inr"], c["stats"]["avg_r"], c["volume_pct"]))
+        cands.sort(
+            key=lambda c: (
+                c["stats"]["net_pnl_inr"],
+                c["stats"]["avg_r"],
+                c["volume_pct"],
+            )
+        )
         kept: List[Dict[str, Any]] = []
         for cand in cands:
-            c_ids = cand["tagged_ids"]
-            dup_of = None
-            for prev in kept:
-                p_ids = prev["tagged_ids"]
-                if c_ids and p_ids:
-                    overlap = len(c_ids & p_ids) / max(1, min(len(c_ids), len(p_ids)))
-                    if overlap >= SUBSET_OVERLAP_THRESHOLD:
-                        dup_of = prev["filter_name"]
-                        break
+            dup_of = _find_subset_cover(cand, kept)
             if dup_of:
                 covered_by[(cand["filter_name"], scope)] = dup_of
             else:
@@ -640,8 +771,6 @@ def evaluate_filter_governance(
         for rank_idx, cand in enumerate(kept, 1):
             cand["rank"] = rank_idx
         ranked_promotions[scope] = kept
-
-    # If a filter is eligible on specific lane(s), suppress duplicate GLOBAL promotion for that same filter
     lane_promoted_fns = {
         c["filter_name"]
         for sc, clist in ranked_promotions.items()
@@ -650,148 +779,224 @@ def evaluate_filter_governance(
     }
     if "GLOBAL" in ranked_promotions:
         ranked_promotions["GLOBAL"] = [
-            c for c in ranked_promotions["GLOBAL"] if c["filter_name"] not in lane_promoted_fns
+            c
+            for c in ranked_promotions["GLOBAL"]
+            if c["filter_name"] not in lane_promoted_fns
         ]
         for rank_idx, cand in enumerate(ranked_promotions["GLOBAL"], 1):
             cand["rank"] = rank_idx
+    return ranked_promotions, covered_by
 
-    # 5. Build Filter Impact Audit rows (for Shadow Lab Table 2 — clean v4.0 evidence)
-    scope_for_view = LANE_TO_PROFILE.get(lf, "GLOBAL") if (lf and lf != "ALL") else "GLOBAL"
+
+def _classify_exp_badge(matching_exp: Dict[str, Any]) -> Tuple[str, str, str]:
+    gs = str(matching_exp["status"])
+    if gs == "REVERT_RECOMMENDED":
+        return gs, f"Revert Recommended · {matching_exp['blocked_n']} blocked", "red"
+    if gs == "READY_TO_GRADUATE":
+        return (
+            gs,
+            f"Ready to Graduate · Saved ₹{abs(matching_exp['blocked_net_inr']):,.0f}",
+            "green",
+        )
+    return (
+        gs,
+        f"Active Exp · {matching_exp['blocked_n']}/{matching_exp['target_ghosts']} · "
+        f"{matching_exp['sessions_elapsed']}/{matching_exp['target_sessions']}d",
+        "blue",
+    )
+
+
+def _classify_live_gov_badge(st: Dict[str, Any], cur_ver: str) -> Tuple[str, str, str]:
+    if st["trades"] >= 5 and st["net_pnl_inr"] < 0:
+        return "KEEP_LIVE", f"Keep LIVE · Saved ₹{abs(st['net_pnl_inr']):,.0f}", "green"
+    if (
+        st["trades"] >= MIN_SAMPLE_TRADES
+        and st["sessions"] >= MIN_SESSIONS
+        and st["net_pnl_inr"] >= abs(MIN_NEG_NET_INR)
+        and st["avg_r"] >= abs(MIN_NEG_AVG_R)
+        and st["ex_best_net_inr"] > 0
+    ):
+        return (
+            "DEMOTE_CANDIDATE",
+            f"Switch to SHADOW · Missed +₹{st['net_pnl_inr']:,.0f}",
+            "amber",
+        )
+    return "ACTIVE_LIVE", f"Active LIVE ({st['trades']} {cur_ver} blocked)", "blue"
+
+
+def _classify_gov_badge(
+    fn: str,
+    eff_mode: str,
+    scope_for_view: str,
+    cur_ver: str,
+    st: Dict[str, Any],
+    vol_pct: float,
+    matching_exp: Optional[Dict[str, Any]],
+    prom_match: Optional[Dict[str, Any]],
+    active_exps: Dict[str, Dict[str, Any]],
+    covered_by: Dict[Tuple[str, str], str],
+    threshold_tune_candidates: List[Dict[str, Any]],
+) -> Tuple[str, str, str]:
+    if matching_exp:
+        return _classify_exp_badge(matching_exp)
+    if eff_mode == "LIVE":
+        return _classify_live_gov_badge(st, cur_ver)
+    if eff_mode == "OFF":
+        return "OFF", "Disabled", "muted"
+    if prom_match:
+        p_sc = prom_match["scope"]
+        slot_busy = (
+            ("GLOBAL" in active_exps)
+            or (p_sc in active_exps)
+            or (p_sc == "GLOBAL" and bool(active_exps))
+        )
+        if prom_match["rank"] == 1 and not slot_busy:
+            return (
+                "PROMOTE_READY",
+                f"Rank #1 · Promote ({PROFILE_DISPLAY.get(p_sc, p_sc)})",
+                "amber",
+            )
+        return (
+            "QUEUED",
+            f"Queued #{prom_match['rank']} ({PROFILE_DISPLAY.get(p_sc, p_sc)})",
+            "muted",
+        )
+    if (fn, scope_for_view) in covered_by:
+        cov = covered_by[(fn, scope_for_view)]
+        return "COVERED", f"Covered by {FILTER_DISPLAY.get(cov, cov)}", "muted"
+    if any(t["filter_name"] == fn for t in threshold_tune_candidates):
+        return "THRESHOLD_TUNE", f"Tune Threshold ({vol_pct:.0f}% vol choke)", "amber"
+    if st["trades"] > 0 and st["net_pnl_inr"] >= 0:
+        return (
+            "KEEP_SHADOW",
+            f"Keep SHADOW · Tagged +₹{st['net_pnl_inr']:,.0f}",
+            "green",
+        )
+    return "OBSERVING", f"Observing ({st['trades']} {cur_ver} trades)", "muted"
+
+
+def _find_best_prom_match(
+    fn: str, scope_for_view: str, ranked_promotions: Dict[str, List[Dict[str, Any]]]
+) -> Optional[Dict[str, Any]]:
+    prom_match: Optional[Dict[str, Any]] = None
+    for sc, clist in ranked_promotions.items():
+        if scope_for_view != "GLOBAL" and sc not in ("GLOBAL", scope_for_view):
+            continue
+        for c in clist:
+            if c["filter_name"] == fn and (
+                prom_match is None or c["rank"] < prom_match["rank"]
+            ):
+                prom_match = c
+    return prom_match
+
+
+def _build_filter_audit_rows(
+    f_global: Dict[str, str],
+    f_by_prof: Dict[str, Dict[str, str]],
+    scope_for_view: str,
+    cur_ver: str,
+    v4_trades_all: List[Dict[str, Any]],
+    v4_ghosts: List[Dict[str, Any]],
+    active_exps: Dict[str, Dict[str, Any]],
+    ranked_promotions: Dict[str, List[Dict[str, Any]]],
+    all_shadow_scores: Dict[Tuple[str, str], Dict[str, Any]],
+    covered_by: Dict[Tuple[str, str], str],
+    threshold_tune_candidates: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
     filter_audit: List[Dict[str, Any]] = []
-
-    for fn in f_global.keys():
+    for fn in f_global:
         eff_mode = effective_filter_mode(fn, scope_for_view, f_global, f_by_prof)
         per_lane_modes = {
             pk: effective_filter_mode(fn, pk, f_global, f_by_prof)
             for pk in PROFILES_ORDER
         }
-
-        # Check if an active experiment exists for this filter
         matching_exp = next(
-            (e for e in active_exps.values() if e.get("filter_name") == fn and (scope_for_view == "GLOBAL" or e.get("scope") in ("GLOBAL", scope_for_view))),
+            (
+                e
+                for e in active_exps.values()
+                if e.get("filter_name") == fn
+                and (
+                    scope_for_view == "GLOBAL"
+                    or e.get("scope") in ("GLOBAL", scope_for_view)
+                )
+            ),
             None,
         )
-
-        # Find highest-priority queued/eligible rank for this filter
-        prom_match = None
-        for sc, clist in ranked_promotions.items():
-            if scope_for_view != "GLOBAL" and sc not in ("GLOBAL", scope_for_view):
-                continue
-            for c in clist:
-                if c["filter_name"] == fn:
-                    if prom_match is None or c["rank"] < prom_match["rank"]:
-                        prom_match = c
-
+        prom_match = _find_best_prom_match(fn, scope_for_view, ranked_promotions)
         if eff_mode == "LIVE":
-            g_rows = [g for g in v4_ghosts if str(g.get("tag") or "") == f"GHOST:{fn}"]
-            st = _summarize_rows(g_rows)
+            st = _summarize_rows(
+                [g for g in v4_ghosts if str(g.get("tag") or "") == f"GHOST:{fn}"]
+            )
             evidence_source = f"{cur_ver} blocked ghosts"
-            vol_pct = 0.0
-            by_path = {}
-            gates_failed = []
+            vol_pct, by_path, gates_failed = 0.0, {}, []
         else:
-            sc_obj = all_shadow_scores.get((fn, scope_for_view)) or _score_shadow_candidate(fn, scope_for_view)
+            sc_obj = all_shadow_scores.get(
+                (fn, scope_for_view)
+            ) or _score_shadow_candidate(
+                fn, scope_for_view, v4_trades_all, f_global, f_by_prof
+            )
             st = sc_obj["stats"]
             evidence_source = f"{cur_ver} tagged live trades"
-            vol_pct = sc_obj["volume_pct"]
-            by_path = sc_obj["by_path"]
-            gates_failed = sc_obj["gates_failed"]
+            vol_pct, by_path, gates_failed = (
+                sc_obj["volume_pct"],
+                sc_obj["by_path"],
+                sc_obj["gates_failed"],
+            )
+        gov_status, gov_label, gov_tone = _classify_gov_badge(
+            fn,
+            eff_mode,
+            scope_for_view,
+            cur_ver,
+            st,
+            vol_pct,
+            matching_exp,
+            prom_match,
+            active_exps,
+            covered_by,
+            threshold_tune_candidates,
+        )
+        filter_audit.append(
+            {
+                "filter_name": fn,
+                "display_name": FILTER_DISPLAY.get(fn, fn.replace("_", " ")),
+                "mode": eff_mode,
+                "global_mode": str(f_global.get(fn, "OFF")).upper(),
+                "per_lane_modes": per_lane_modes,
+                "evidence_source": evidence_source,
+                "trades": st["trades"],
+                "wins": st["wins"],
+                "win_rate_pct": st["win_rate_pct"],
+                "avg_r": st["avg_r"],
+                "net_pnl_inr": st["net_pnl_inr"],
+                "ex_worst_net_inr": st["ex_worst_net_inr"],
+                "ex_best_net_inr": st["ex_best_net_inr"],
+                "volume_pct": vol_pct,
+                "sessions": st["sessions"],
+                "by_path": by_path,
+                "gates_failed": gates_failed,
+                "gov_status": gov_status,
+                "gov_label": gov_label,
+                "gov_tone": gov_tone,
+                "experiment": matching_exp,
+                "promoted_scope": prom_match["scope"] if prom_match else "",
+                "rank": prom_match["rank"] if prom_match else None,
+            }
+        )
+    return filter_audit
 
-        # Determine clean governance status badge
-        gov_status = "OBSERVING"
-        gov_label = f"Observing ({st['trades']} {cur_ver} trades)"
-        gov_tone = "muted"
-        if matching_exp:
-            gov_status = matching_exp["status"]
-            if gov_status == "REVERT_RECOMMENDED":
-                gov_label = f"Revert Recommended · {matching_exp['blocked_n']} blocked"
-                gov_tone = "red"
-            elif gov_status == "READY_TO_GRADUATE":
-                gov_label = f"Ready to Graduate · Saved ₹{abs(matching_exp['blocked_net_inr']):,.0f}"
-                gov_tone = "green"
-            else:
-                gov_label = f"Active Exp · {matching_exp['blocked_n']}/{matching_exp['target_ghosts']} · {matching_exp['sessions_elapsed']}/{matching_exp['target_sessions']}d"
-                gov_tone = "blue"
-        elif eff_mode == "LIVE":
-            if st["trades"] >= 5 and st["net_pnl_inr"] < 0:
-                gov_status = "KEEP_LIVE"
-                gov_label = f"Keep LIVE · Saved ₹{abs(st['net_pnl_inr']):,.0f}"
-                gov_tone = "green"
-            elif (
-                st["trades"] >= MIN_SAMPLE_TRADES
-                and st["sessions"] >= MIN_SESSIONS
-                and st["net_pnl_inr"] >= abs(MIN_NEG_NET_INR)
-                and st["avg_r"] >= abs(MIN_NEG_AVG_R)
-                and st["ex_best_net_inr"] > 0
-            ):
-                gov_status = "DEMOTE_CANDIDATE"
-                gov_label = f"Switch to SHADOW · Missed +₹{st['net_pnl_inr']:,.0f}"
-                gov_tone = "amber"
-            else:
-                gov_status = "ACTIVE_LIVE"
-                gov_label = f"Active LIVE ({st['trades']} {cur_ver} blocked)"
-                gov_tone = "blue"
-        elif eff_mode == "OFF":
-            gov_status = "OFF"
-            gov_label = "Disabled"
-            gov_tone = "muted"
-        elif prom_match:
-            p_sc = prom_match["scope"]
-            slot_busy = ("GLOBAL" in active_exps) or (p_sc in active_exps) or (p_sc == "GLOBAL" and bool(active_exps))
-            if prom_match["rank"] == 1 and not slot_busy:
-                gov_status = "PROMOTE_READY"
-                gov_label = f"Rank #1 · Promote ({PROFILE_DISPLAY.get(p_sc, p_sc)})"
-                gov_tone = "amber"
-            else:
-                gov_status = "QUEUED"
-                gov_label = f"Queued #{prom_match['rank']} ({PROFILE_DISPLAY.get(p_sc, p_sc)})"
-                gov_tone = "muted"
-        elif (fn, scope_for_view) in covered_by:
-            gov_status = "COVERED"
-            gov_label = f"Covered by {FILTER_DISPLAY.get(covered_by[(fn, scope_for_view)], covered_by[(fn, scope_for_view)])}"
-            gov_tone = "muted"
-        elif any(t["filter_name"] == fn for t in threshold_tune_candidates):
-            gov_status = "THRESHOLD_TUNE"
-            gov_label = f"Tune Threshold ({vol_pct:.0f}% vol choke)"
-            gov_tone = "amber"
-        elif st["trades"] > 0 and st["net_pnl_inr"] >= 0:
-            gov_status = "KEEP_SHADOW"
-            gov_label = f"Keep SHADOW · Tagged +₹{st['net_pnl_inr']:,.0f}"
-            gov_tone = "green"
 
-        filter_audit.append({
-            "filter_name": fn,
-            "display_name": FILTER_DISPLAY.get(fn, fn.replace("_", " ")),
-            "mode": eff_mode,
-            "global_mode": str(f_global.get(fn, "OFF")).upper(),
-            "per_lane_modes": per_lane_modes,
-            "evidence_source": evidence_source,
-            "trades": st["trades"],
-            "wins": st["wins"],
-            "win_rate_pct": st["win_rate_pct"],
-            "avg_r": st["avg_r"],
-            "net_pnl_inr": st["net_pnl_inr"],
-            "ex_worst_net_inr": st["ex_worst_net_inr"],
-            "ex_best_net_inr": st["ex_best_net_inr"],
-            "volume_pct": vol_pct,
-            "sessions": st["sessions"],
-            "by_path": by_path,
-            "gates_failed": gates_failed,
-            "gov_status": gov_status,
-            "gov_label": gov_label,
-            "gov_tone": gov_tone,
-            "experiment": matching_exp,
-            "promoted_scope": prom_match["scope"] if prom_match else "",
-            "rank": prom_match["rank"] if prom_match else None,
-        })
-
-    # 6. Build Action Plan Filter Cards + 1-Liner Top Alerts
+def _build_experiment_cards_and_alerts(
+    active_exps: Dict[str, Dict[str, Any]], lf: str
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     cards: List[Dict[str, Any]] = []
     alerts: List[Dict[str, Any]] = []
-
-    # 6a. Active Experiment Cards (REVERT_RECOMMENDED / READY_TO_GRADUATE / ACTIVE)
     for scope, exp in active_exps.items():
-        if lf and lf != "ALL" and scope != "GLOBAL" and PROFILE_TO_LANE.get(scope, "") != lf:
+        if (
+            lf
+            and lf != "ALL"
+            and scope != "GLOBAL"
+            and PROFILE_TO_LANE.get(scope, "") != lf
+        ):
             continue
         fn = str(exp["filter_name"])
         human_f = FILTER_DISPLAY.get(fn, fn.replace("_", " "))
@@ -799,119 +1004,177 @@ def evaluate_filter_governance(
         exp_id = str(exp["experiment_id"])
         status = str(exp["status"])
         is_profile = scope != "GLOBAL"
-        param_lbl = f"FILTER_ACTION_BY_PROFILE[{scope}][{fn}]" if is_profile else f"FILTER_ACTION[{fn}]"
+        param_lbl = (
+            f"FILTER_ACTION_BY_PROFILE[{scope}][{fn}]"
+            if is_profile
+            else f"FILTER_ACTION[{fn}]"
+        )
         field_key = f"{scope}:{fn}" if is_profile else fn
-
         if status == "REVERT_RECOMMENDED":
             alert_id = f"REVERT:{exp_id}:{exp['blocked_n']}"
-            headline = f"Revert {human_f} ({sc_lbl}) to SHADOW — missed +₹{exp['blocked_net_inr']:,.0f}"
-            cards.append({
-                "priority": 1,
-                "action": "ANOMALY",
-                "scope": "Filter Experiment",
-                "subject": f"{human_f} ({sc_lbl})",
-                "lane": PROFILE_TO_LANE.get(scope, ""),
-                "target_profile": scope if is_profile else "",
-                "target_filter": fn,
-                "target_fields": [field_key],
-                "alert_id": alert_id,
-                "experiment_id": exp_id,
-                "rule_summary": f"Revert {param_lbl} from LIVE back to SHADOW. {exp['verdict_reason']}",
-                "confidence": f"Experiment Alert ({exp['blocked_n']} blocked)",
-                "sample_n": exp["blocked_n"],
-                "est_impact_inr": round(exp["blocked_net_inr"], 2),
-                "headline": headline,
-                "detail": exp["verdict_reason"],
-                "changes": [
-                    {
-                        "param": param_lbl,
-                        "field_key": field_key,
-                        "current": "LIVE (Active Exp)",
-                        "proposed": "SHADOW (Revert)",
-                        "proposed_value": "SHADOW",
-                    }
-                ],
-                "can_edit": True,
-                "cta_label": "Revert to SHADOW",
-                "cta_tab": "settings",
-                "workbench_section": "filters",
-            })
-            alerts.append({
-                "alert_id": alert_id,
-                "severity": "red",
-                "kind": "REVERT",
-                "filter_name": fn,
-                "scope": scope,
-                "one_liner": f"Filter Alert · Revert {human_f} ({sc_lbl}) to SHADOW (+₹{exp['blocked_net_inr']:,.0f} missed across {exp['blocked_n']} blocked)",
-            })
+            cards.append(
+                {
+                    "priority": 1,
+                    "action": "ANOMALY",
+                    "scope": "Filter Experiment",
+                    "subject": f"{human_f} ({sc_lbl})",
+                    "lane": PROFILE_TO_LANE.get(scope, ""),
+                    "target_profile": scope if is_profile else "",
+                    "target_filter": fn,
+                    "target_fields": [field_key],
+                    "alert_id": alert_id,
+                    "experiment_id": exp_id,
+                    "rule_summary": (
+                        f"Revert {param_lbl} from LIVE back to SHADOW. "
+                        f"{exp['verdict_reason']}"
+                    ),
+                    "confidence": f"Experiment Alert ({exp['blocked_n']} blocked)",
+                    "sample_n": exp["blocked_n"],
+                    "est_impact_inr": round(exp["blocked_net_inr"], 2),
+                    "headline": (
+                        f"Revert {human_f} ({sc_lbl}) to SHADOW — missed "
+                        f"+₹{exp['blocked_net_inr']:,.0f}"
+                    ),
+                    "detail": exp["verdict_reason"],
+                    "changes": [
+                        {
+                            "param": param_lbl,
+                            "field_key": field_key,
+                            "current": "LIVE (Active Exp)",
+                            "proposed": "SHADOW (Revert)",
+                            "proposed_value": "SHADOW",
+                        }
+                    ],
+                    "can_edit": True,
+                    "cta_label": "Revert to SHADOW",
+                    "cta_tab": "settings",
+                    "workbench_section": "filters",
+                }
+            )
+            alerts.append(
+                {
+                    "alert_id": alert_id,
+                    "severity": "red",
+                    "kind": "REVERT",
+                    "filter_name": fn,
+                    "scope": scope,
+                    "one_liner": (
+                        f"Filter Alert · Revert {human_f} ({sc_lbl}) to SHADOW "
+                        f"(+₹{exp['blocked_net_inr']:,.0f} missed across "
+                        f"{exp['blocked_n']} blocked)"
+                    ),
+                }
+            )
         elif status == "READY_TO_GRADUATE":
             alert_id = f"GRADUATE:{exp_id}"
-            headline = f"Graduate {human_f} ({sc_lbl}) — saved ₹{abs(exp['blocked_net_inr']):,.0f} ({exp['blocked_n']} blocked)"
-            cards.append({
-                "priority": 2,
-                "action": "READY",
-                "scope": "Filter Experiment",
-                "subject": f"{human_f} ({sc_lbl})",
-                "lane": PROFILE_TO_LANE.get(scope, ""),
-                "target_profile": scope if is_profile else "",
-                "target_filter": fn,
-                "target_fields": [field_key],
-                "alert_id": alert_id,
-                "experiment_id": exp_id,
-                "can_graduate": True,
-                "rule_summary": f"Keep {param_lbl} LIVE and graduate this experiment to unlock the next queued filter.",
-                "confidence": f"Confirmed ({exp['blocked_n']} blocked · {exp['sessions_elapsed']}d)",
-                "sample_n": exp["blocked_n"],
-                "est_impact_inr": round(abs(exp["blocked_net_inr"]), 2),
-                "impact_label": "Saved",
-                "headline": headline,
-                "detail": exp["verdict_reason"],
-                "changes": [],
-                "can_edit": False,
-                "cta_label": "Graduate & Unlock Next",
-                "cta_tab": "actions",
-                "workbench_section": "filters",
-            })
-            alerts.append({
-                "alert_id": alert_id,
-                "severity": "green",
-                "kind": "GRADUATE",
-                "filter_name": fn,
-                "scope": scope,
-                "one_liner": f"Filter Ready · Graduate {human_f} ({sc_lbl}) — saved ₹{abs(exp['blocked_net_inr']):,.0f} & unlock next filter",
-            })
+            cards.append(
+                {
+                    "priority": 2,
+                    "action": "READY",
+                    "scope": "Filter Experiment",
+                    "subject": f"{human_f} ({sc_lbl})",
+                    "lane": PROFILE_TO_LANE.get(scope, ""),
+                    "target_profile": scope if is_profile else "",
+                    "target_filter": fn,
+                    "target_fields": [field_key],
+                    "alert_id": alert_id,
+                    "experiment_id": exp_id,
+                    "can_graduate": True,
+                    "rule_summary": (
+                        f"Keep {param_lbl} LIVE and graduate this experiment to unlock "
+                        "the next queued filter."
+                    ),
+                    "confidence": (
+                        f"Confirmed ({exp['blocked_n']} blocked · "
+                        f"{exp['sessions_elapsed']}d)"
+                    ),
+                    "sample_n": exp["blocked_n"],
+                    "est_impact_inr": round(abs(exp["blocked_net_inr"]), 2),
+                    "impact_label": "Saved",
+                    "headline": (
+                        f"Graduate {human_f} ({sc_lbl}) — saved "
+                        f"₹{abs(exp['blocked_net_inr']):,.0f} ({exp['blocked_n']} "
+                        "blocked)"
+                    ),
+                    "detail": exp["verdict_reason"],
+                    "changes": [],
+                    "can_edit": False,
+                    "cta_label": "Graduate & Unlock Next",
+                    "cta_tab": "actions",
+                    "workbench_section": "filters",
+                }
+            )
+            alerts.append(
+                {
+                    "alert_id": alert_id,
+                    "severity": "green",
+                    "kind": "GRADUATE",
+                    "filter_name": fn,
+                    "scope": scope,
+                    "one_liner": (
+                        f"Filter Ready · Graduate {human_f} ({sc_lbl}) — saved "
+                        f"₹{abs(exp['blocked_net_inr']):,.0f} & unlock next filter"
+                    ),
+                }
+            )
         else:
-            cards.append({
-                "priority": 4,
-                "action": "WAIT",
-                "scope": "Filter Experiment",
-                "subject": f"{human_f} ({sc_lbl})",
-                "lane": PROFILE_TO_LANE.get(scope, ""),
-                "target_profile": scope if is_profile else "",
-                "target_filter": fn,
-                "target_fields": [field_key],
-                "experiment_id": exp_id,
-                "rule_summary": f"Experiment active on {param_lbl}. Other promotions on {sc_lbl} are locked until completion.",
-                "confidence": f"Testing ({exp['blocked_n']}/{exp['target_ghosts']} · {exp['sessions_elapsed']}/{exp['target_sessions']}d)",
-                "sample_n": exp["blocked_n"],
-                "est_impact_inr": round(-exp["blocked_net_inr"], 2) if exp["blocked_n"] > 0 else 0.0,
-                "impact_label": "Saved" if exp["blocked_net_inr"] < 0 else "",
-                "headline": f"Active Experiment: {human_f} LIVE on {sc_lbl}",
-                "detail": exp["verdict_reason"],
-                "changes": [],
-                "can_edit": False,
-                "cta_label": "View in Settings",
-                "cta_tab": "settings",
-                "workbench_section": "filters",
-            })
+            cards.append(
+                {
+                    "priority": 4,
+                    "action": "WAIT",
+                    "scope": "Filter Experiment",
+                    "subject": f"{human_f} ({sc_lbl})",
+                    "lane": PROFILE_TO_LANE.get(scope, ""),
+                    "target_profile": scope if is_profile else "",
+                    "target_filter": fn,
+                    "target_fields": [field_key],
+                    "experiment_id": exp_id,
+                    "rule_summary": (
+                        f"Experiment active on {param_lbl}. Other promotions on "
+                        f"{sc_lbl} are locked until completion."
+                    ),
+                    "confidence": (
+                        f"Testing ({exp['blocked_n']}/{exp['target_ghosts']} · "
+                        f"{exp['sessions_elapsed']}/{exp['target_sessions']}d)"
+                    ),
+                    "sample_n": exp["blocked_n"],
+                    "est_impact_inr": round(-exp["blocked_net_inr"], 2)
+                    if exp["blocked_n"] > 0
+                    else 0.0,
+                    "impact_label": "Saved" if exp["blocked_net_inr"] < 0 else "",
+                    "headline": f"Active Experiment: {human_f} LIVE on {sc_lbl}",
+                    "detail": exp["verdict_reason"],
+                    "changes": [],
+                    "can_edit": False,
+                    "cta_label": "View in Settings",
+                    "cta_tab": "settings",
+                    "workbench_section": "filters",
+                }
+            )
+    return cards, alerts
 
-    # 6b. Rank #1 Eligible Promotions (strictly 1 per unlocked scope)
+
+def _build_promotion_cards_and_alerts(
+    ranked_promotions: Dict[str, List[Dict[str, Any]]],
+    active_exps: Dict[str, Dict[str, Any]],
+    lf: str,
+    cur_ver: str,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    cards: List[Dict[str, Any]] = []
+    alerts: List[Dict[str, Any]] = []
     for scope, clist in ranked_promotions.items():
-        if not clist:
+        if not clist or (
+            lf
+            and lf != "ALL"
+            and scope != "GLOBAL"
+            and PROFILE_TO_LANE.get(scope, "") != lf
+        ):
             continue
-        if lf and lf != "ALL" and scope != "GLOBAL" and PROFILE_TO_LANE.get(scope, "") != lf:
-            continue
-        slot_busy = ("GLOBAL" in active_exps) or (scope in active_exps) or (scope == "GLOBAL" and bool(active_exps))
+        slot_busy = (
+            ("GLOBAL" in active_exps)
+            or (scope in active_exps)
+            or (scope == "GLOBAL" and bool(active_exps))
+        )
         if slot_busy:
             continue
         top = clist[0]
@@ -920,130 +1183,260 @@ def evaluate_filter_governance(
         sc_lbl = PROFILE_DISPLAY.get(scope, scope)
         st = top["stats"]
         is_profile = scope != "GLOBAL"
-        param_lbl = f"FILTER_ACTION_BY_PROFILE[{scope}][{fn}]" if is_profile else f"FILTER_ACTION[{fn}]"
+        param_lbl = (
+            f"FILTER_ACTION_BY_PROFILE[{scope}][{fn}]"
+            if is_profile
+            else f"FILTER_ACTION[{fn}]"
+        )
         field_key = f"{scope}:{fn}" if is_profile else fn
         alert_id = f"PROMOTE:{scope}:{fn}:{st['trades']}"
         queued_n = len(clist) - 1
-        queue_note = f" ({queued_n} lower-ranked filter{'s' if queued_n != 1 else ''} queued behind this experiment.)" if queued_n > 0 else ""
+        queue_note = (
+            f" ({queued_n} lower-ranked filter{'s' if queued_n != 1 else ''} queued "
+            "behind this experiment.)"
+            if queued_n > 0
+            else ""
+        )
+        cards.append(
+            {
+                "priority": 2,
+                "action": "CHANGE",
+                "scope": "Entry Filter",
+                "subject": f"{human_f} ({sc_lbl})",
+                "lane": PROFILE_TO_LANE.get(scope, ""),
+                "target_profile": scope if is_profile else "",
+                "target_filter": fn,
+                "target_fields": [field_key],
+                "alert_id": alert_id,
+                "rule_summary": (
+                    f"Promote {param_lbl} from SHADOW to LIVE (Rank #1 on {cur_ver} "
+                    "residual trades). Starts a tracked 15-block / 5-session "
+                    f"experiment.{queue_note}"
+                ),
+                "confidence": (
+                    f"Verified ({st['trades']} {cur_ver} trades · "
+                    f"{st['sessions']}d)"
+                ),
+                "sample_n": st["trades"],
+                "est_impact_inr": round(abs(st["net_pnl_inr"]), 2),
+                "impact_label": "Saved",
+                "headline": (
+                    f"Promote {human_f} on {sc_lbl} to LIVE (residual "
+                    f"-₹{abs(st['net_pnl_inr']):,.0f})"
+                ),
+                "detail": (
+                    f"Passed all 6 governance gates on {cur_ver} residual trades: "
+                    f"{st['avg_r']:+.2f}R avg across {st['trades']} trades "
+                    f"({top['volume_pct']:.0f}% of entries, ex-worst "
+                    f"₹{st['ex_worst_net_inr']:+,.0f}).{queue_note}"
+                ),
+                "changes": [
+                    {
+                        "param": param_lbl,
+                        "field_key": field_key,
+                        "current": "SHADOW (Log only)",
+                        "proposed": "LIVE (Start Experiment)",
+                        "proposed_value": "LIVE",
+                    }
+                ],
+                "can_edit": True,
+                "cta_label": "Promote & Start Experiment",
+                "cta_tab": "settings",
+                "workbench_section": "filters",
+            }
+        )
+        alerts.append(
+            {
+                "alert_id": alert_id,
+                "severity": "amber",
+                "kind": "PROMOTE",
+                "filter_name": fn,
+                "scope": scope,
+                "one_liner": (
+                    f"Filter Alert · Promote {human_f} ({sc_lbl}) to LIVE — would save "
+                    f"₹{abs(st['net_pnl_inr']):,.0f} across {st['trades']} {cur_ver} "
+                    "trades"
+                ),
+            }
+        )
+    return cards, alerts
 
-        cards.append({
-            "priority": 2,
-            "action": "CHANGE",
-            "scope": "Entry Filter",
-            "subject": f"{human_f} ({sc_lbl})",
-            "lane": PROFILE_TO_LANE.get(scope, ""),
-            "target_profile": scope if is_profile else "",
-            "target_filter": fn,
-            "target_fields": [field_key],
-            "alert_id": alert_id,
-            "rule_summary": f"Promote {param_lbl} from SHADOW to LIVE (Rank #1 on {cur_ver} residual trades). Starts a tracked 15-block / 5-session experiment.{queue_note}",
-            "confidence": f"Verified ({st['trades']} {cur_ver} trades · {st['sessions']}d)",
-            "sample_n": st["trades"],
-            "est_impact_inr": round(abs(st["net_pnl_inr"]), 2),
-            "impact_label": "Saved",
-            "headline": f"Promote {human_f} on {sc_lbl} to LIVE (residual -₹{abs(st['net_pnl_inr']):,.0f})",
-            "detail": (
-                f"Passed all 6 governance gates on {cur_ver} residual trades: {st['avg_r']:+.2f}R avg across {st['trades']} trades "
-                f"({top['volume_pct']:.0f}% of entries, ex-worst ₹{st['ex_worst_net_inr']:+,.0f}).{queue_note}"
-            ),
-            "changes": [
-                {
-                    "param": param_lbl,
-                    "field_key": field_key,
-                    "current": "SHADOW (Log only)",
-                    "proposed": "LIVE (Start Experiment)",
-                    "proposed_value": "LIVE",
-                }
-            ],
-            "can_edit": True,
-            "cta_label": "Promote & Start Experiment",
-            "cta_tab": "settings",
-            "workbench_section": "filters",
-        })
-        alerts.append({
-            "alert_id": alert_id,
-            "severity": "amber",
-            "kind": "PROMOTE",
-            "filter_name": fn,
-            "scope": scope,
-            "one_liner": f"Filter Alert · Promote {human_f} ({sc_lbl}) to LIVE — would save ₹{abs(st['net_pnl_inr']):,.0f} across {st['trades']} {cur_ver} trades",
-        })
 
-    # 6c. Healthy LIVE filter KEEP cards (e.g. OVEREXTENDED)
+def _build_live_filter_cards_and_alerts(
+    filter_audit: List[Dict[str, Any]], scope_for_view: str, cur_ver: str
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    cards: List[Dict[str, Any]] = []
+    alerts: List[Dict[str, Any]] = []
     for row in filter_audit:
-        if row["mode"] == "LIVE" and row["experiment"] is None and row["trades"] >= 5:
-            fn = row["filter_name"]
-            human_f = row["display_name"]
-            if row["net_pnl_inr"] < 0:
-                cards.append({
-                    "priority": 4,
-                    "action": "KEEP",
-                    "scope": "Entry Filter",
-                    "subject": human_f,
-                    "lane": "",
-                    "target_profile": "",
-                    "target_filter": fn,
-                    "target_fields": [fn],
-                    "rule_summary": f"Keep FILTER_ACTION[{fn}] ({human_f}) in LIVE mode.",
-                    "confidence": f"{cur_ver} Verified ({row['trades']} blocked)",
-                    "sample_n": row["trades"],
-                    "est_impact_inr": round(abs(row["net_pnl_inr"]), 2),
-                    "impact_label": "Saved",
-                    "headline": f"Keep {human_f} active — saved ₹{abs(row['net_pnl_inr']):,.0f} ({cur_ver})",
-                    "detail": f"Blocked {row['trades']} {cur_ver} setups averaging {row['avg_r']:+.2f}R. No change needed.",
-                    "changes": [
-                        {"param": f"FILTER_ACTION[{fn}]", "field_key": fn, "current": "LIVE (Blocking)", "proposed": "LIVE (Keep)", "proposed_value": "LIVE"}
-                    ],
-                    "can_edit": True,
-                    "cta_label": "Open Filter Settings",
-                    "cta_tab": "settings",
-                    "workbench_section": "filters",
-                })
-            elif (
-                row["trades"] >= MIN_SAMPLE_TRADES
-                and row["sessions"] >= MIN_SESSIONS
-                and row["net_pnl_inr"] >= abs(MIN_NEG_NET_INR)
-                and row["avg_r"] >= abs(MIN_NEG_AVG_R)
-                and row["ex_best_net_inr"] > 0
-            ):
-                alert_id = f"DEMOTE:{scope_for_view}:{fn}:{row['trades']}"
-                cards.append({
-                    "priority": 2,
-                    "action": "CHANGE",
-                    "scope": "Entry Filter",
-                    "subject": human_f,
-                    "lane": "",
-                    "target_profile": "",
-                    "target_filter": fn,
-                    "target_fields": [fn],
-                    "alert_id": alert_id,
-                    "rule_summary": f"Switch FILTER_ACTION[{fn}] ({human_f}) from LIVE to SHADOW.",
-                    "confidence": f"{cur_ver} Verified ({row['trades']} blocked)",
-                    "sample_n": row["trades"],
-                    "est_impact_inr": round(row["net_pnl_inr"], 2),
-                    "headline": f"Switch {human_f} from LIVE to SHADOW (+₹{row['net_pnl_inr']:,.0f} missed)",
-                    "detail": f"Blocked {row['trades']} {cur_ver} setups averaging {row['avg_r']:+.2f}R. Move to SHADOW to stop blocking winners.",
-                    "changes": [
-                        {"param": f"FILTER_ACTION[{fn}]", "field_key": fn, "current": "LIVE (Blocking)", "proposed": "SHADOW (Log only)", "proposed_value": "SHADOW"}
-                    ],
-                    "can_edit": True,
-                    "cta_label": "Edit Filter Mode",
-                    "cta_tab": "settings",
-                    "workbench_section": "filters",
-                })
-                alerts.append({
+        if row["mode"] != "LIVE" or row["experiment"] is not None or row["trades"] < 5:
+            continue
+        fn = row["filter_name"]
+        human_f = row["display_name"]
+        if row["net_pnl_inr"] < 0:
+            card = build_filter_advisor_card(
+                priority=4,
+                action="KEEP",
+                subject=human_f,
+                fname=fn,
+                tag="",
+                rule_summary=f"Keep FILTER_ACTION[{fn}] ({human_f}) in LIVE mode.",
+                confidence=f"{cur_ver} Verified ({row['trades']} blocked)",
+                sample_n=row["trades"],
+                est_impact_inr=round(abs(row["net_pnl_inr"]), 2),
+                impact_label="Saved",
+                headline= (
+                    f"Keep {human_f} active — saved ₹{abs(row['net_pnl_inr']):,.0f} "
+                    f"({cur_ver})"
+                ),
+                detail= (
+                    f"Blocked {row['trades']} {cur_ver} setups averaging "
+                    f"{row['avg_r']:+.2f}R. No change needed."
+                ),
+                changes=[
+                    {
+                        "param": f"FILTER_ACTION[{fn}]",
+                        "field_key": fn,
+                        "current": "LIVE (Blocking)",
+                        "proposed": "LIVE (Keep)",
+                        "proposed_value": "LIVE",
+                    }
+                ],
+                cta_label="Open Filter Settings",
+            )
+            card.pop("target_tag", None)
+            cards.append(card)
+        elif (
+            row["trades"] >= MIN_SAMPLE_TRADES
+            and row["sessions"] >= MIN_SESSIONS
+            and row["net_pnl_inr"] >= abs(MIN_NEG_NET_INR)
+            and row["avg_r"] >= abs(MIN_NEG_AVG_R)
+            and row["ex_best_net_inr"] > 0
+        ):
+            alert_id = f"DEMOTE:{scope_for_view}:{fn}:{row['trades']}"
+            card = build_filter_advisor_card(
+                priority=2,
+                action="CHANGE",
+                subject=human_f,
+                fname=fn,
+                tag="",
+                rule_summary=(
+                    f"Switch FILTER_ACTION[{fn}] ({human_f}) from LIVE to SHADOW."
+                ),
+                confidence=f"{cur_ver} Verified ({row['trades']} blocked)",
+                sample_n=row["trades"],
+                est_impact_inr=round(row["net_pnl_inr"], 2),
+                headline= (
+                    f"Switch {human_f} from LIVE to SHADOW "
+                    f"(+₹{row['net_pnl_inr']:,.0f} missed)"
+                ),
+                detail= (
+                    f"Blocked {row['trades']} {cur_ver} setups averaging "
+                    f"{row['avg_r']:+.2f}R. Move to SHADOW to stop blocking winners."
+                ),
+                changes=[
+                    {
+                        "param": f"FILTER_ACTION[{fn}]",
+                        "field_key": fn,
+                        "current": "LIVE (Blocking)",
+                        "proposed": "SHADOW (Log only)",
+                        "proposed_value": "SHADOW",
+                    }
+                ],
+                cta_label="Edit Filter Mode",
+                extra={"alert_id": alert_id},
+            )
+            card.pop("target_tag", None)
+            cards.append(card)
+            alerts.append(
+                {
                     "alert_id": alert_id,
                     "severity": "amber",
                     "kind": "DEMOTE",
                     "filter_name": fn,
                     "scope": scope_for_view,
-                    "one_liner": f"Filter Alert · Switch {human_f} from LIVE to SHADOW (+₹{row['net_pnl_inr']:,.0f} missed across {row['trades']} {cur_ver} blocked)",
-                })
+                    "one_liner": (
+                        f"Filter Alert · Switch {human_f} from LIVE to SHADOW "
+                        f"(+₹{row['net_pnl_inr']:,.0f} missed across {row['trades']} "
+                        f"{cur_ver} blocked)"
+                    ),
+                }
+            )
+    return cards, alerts
 
-    # Sort alerts: red (revert) first, then green (graduate), then amber (promote/demote)
+
+def evaluate_filter_governance(
+    rdir: Path,
+    trades: List[Dict[str, Any]],
+    ghosts_raw: List[Dict[str, Any]],
+    *,
+    strategy_version: Optional[str] = None,
+    checkpoint: str = "",
+    date_from: str = "",
+    filter_action: Optional[Dict[str, str]] = None,
+    filter_action_by_profile: Optional[Dict[str, Dict[str, str]]] = None,
+    lane_filter: str = "",
+    now_ist: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Runs the complete filter governance audit, 6-gate scorer, experiment tracker &
+    alert
+    engine.
+    """
+    cur_ver = str(strategy_version or cfg.STRATEGY_VERSION).strip()
+    cp = str(checkpoint or "").strip()
+    df = str(date_from or "").strip()[:10]
+    f_global = dict(cfg.FILTER_ACTION if filter_action is None else filter_action)
+    f_by_prof = {
+        k: dict(v)
+        for k, v in (
+            cfg.FILTER_ACTION_BY_PROFILE
+            if filter_action_by_profile is None
+            else filter_action_by_profile
+        ).items()
+    }
+    lf = lane_filter.strip().upper()
+    v4_trades_all, v4_ghosts_all = _scope_filter_rows(
+        trades, ghosts_raw, cp, df, cur_ver
+    )
+    exp_state = load_experiments(rdir)
+    active_exps = _evaluate_active_experiments(
+        exp_state, v4_ghosts_all, v4_trades_all, now_ist=now_ist
+    )
+    v4_ghosts = (
+        [g for g in v4_ghosts_all if str(g.get("lane") or "").upper() == lf]
+        if (lf and lf != "ALL")
+        else v4_ghosts_all
+    )
+    candidates_by_scope, threshold_tune_candidates, all_shadow_scores = (
+        _score_all_shadow_candidates(v4_trades_all, f_global, f_by_prof)
+    )
+    ranked_promotions, covered_by = _rank_and_dedupe_promotions(candidates_by_scope)
+    scope_for_view = (
+        LANE_TO_PROFILE.get(lf, "GLOBAL") if (lf and lf != "ALL") else "GLOBAL"
+    )
+    filter_audit = _build_filter_audit_rows(
+        f_global,
+        f_by_prof,
+        scope_for_view,
+        cur_ver,
+        v4_trades_all,
+        v4_ghosts,
+        active_exps,
+        ranked_promotions,
+        all_shadow_scores,
+        covered_by,
+        threshold_tune_candidates,
+    )
+    exp_cards, exp_alerts = _build_experiment_cards_and_alerts(active_exps, lf)
+    prom_cards, prom_alerts = _build_promotion_cards_and_alerts(
+        ranked_promotions, active_exps, lf, cur_ver
+    )
+    live_cards, live_alerts = _build_live_filter_cards_and_alerts(
+        filter_audit, scope_for_view, cur_ver
+    )
+    cards = exp_cards + prom_cards + live_cards
+    alerts = exp_alerts + prom_alerts + live_alerts
     _sev_order = {"red": 1, "green": 2, "amber": 3}
     alerts.sort(key=lambda a: _sev_order.get(a.get("severity", "amber"), 9))
-
     return {
         "strategy_version": cur_ver,
         "filter_audit": filter_audit,
@@ -1058,7 +1451,9 @@ def evaluate_filter_governance(
                 {
                     "rank": c["rank"],
                     "filter_name": c["filter_name"],
-                    "display_name": FILTER_DISPLAY.get(c["filter_name"], c["filter_name"]),
+                    "display_name": FILTER_DISPLAY.get(
+                        c["filter_name"], c["filter_name"]
+                    ),
                     "trades": c["stats"]["trades"],
                     "avg_r": c["stats"]["avg_r"],
                     "net_pnl_inr": c["stats"]["net_pnl_inr"],

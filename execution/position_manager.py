@@ -1,12 +1,14 @@
-"""Single-writer position lifecycle: 2-tick confirmed peak, Unified/3-Rung exits, micro-stub guard, and atomic persistence."""
+"""Single-writer position lifecycle: 2-tick confirmed peak, Unified/3-Rung exits,
+micro-stub guard, and atomic persistence.
+"""
+
 from __future__ import annotations
 
 from datetime import date, datetime
 import json
 import logging
-import os
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 import uuid
 
 from core import clock
@@ -19,13 +21,46 @@ from strategy import exits
 log = logging.getLogger("expansion.position_manager")
 
 
+def _apply_unified_exit_floor(
+    pos: m.Position,
+    live_bid: float,
+    profile: cfg.AssetProfile,
+    be_buf_pts: float,
+) -> Optional[str]:
+    stage, floor_px, rung = exits.compute_unified_floor(
+        entry_fill=pos.entry_fill,
+        confirmed_peak_bid=pos.peak_bid,
+        opt_risk_pts=pos.opt_risk_pts,
+        be_buf_pts=be_buf_pts,
+        lot_size=pos.contract.lot_size,
+        tick_size=pos.tick_size,
+        profile=profile,
+        prev_floor=pos.current_opt_sl if pos.active_rung >= 1 else 0.0,
+    )
+    if floor_px > pos.current_opt_sl:
+        pos.current_opt_sl = floor_px
+        pos.exit_stage = stage
+    elif pos.exit_stage != "STAGE2_OFI_LOCK" and rung >= pos.active_rung:
+        pos.exit_stage = stage
+    if rung > pos.active_rung:
+        pos.active_rung = rung
+    if pos.active_rung >= 1:
+        pos.underlying_sl_active = False
+        pos.state = m.PositionState.OPEN_LOCKED
+    return exits.check_unified_target_hit(
+        pos, live_bid, pos.contract.lot_size, pos.tick_size, profile
+    )
+
+
 def evaluate_three_rung_management(
     pos: m.Position,
     live_bid: float,
     profile: cfg.AssetProfile,
     be_buf_pts: float,
 ) -> Optional[str]:
-    """Updates MFE/MAE and evaluates either Unified 2-Stage Convexity Exit or Classic 3-Rung Floor."""
+    """Updates MFE/MAE and evaluates either Unified 2-Stage Convexity Exit or Classic
+    3-Rung Floor.
+    """
     if live_bid <= 0:
         return None
     if live_bid > pos.peak_bid:
@@ -37,33 +72,7 @@ def evaluate_three_rung_management(
     pos.mae_r = min(pos.mae_r, (live_bid - pos.entry_fill) / pos.opt_risk_pts)
 
     if profile.use_unified_exit:
-        stage, floor_px, rung = exits.compute_unified_floor(
-            entry_fill=pos.entry_fill,
-            confirmed_peak_bid=pos.peak_bid,
-            opt_risk_pts=pos.opt_risk_pts,
-            be_buf_pts=be_buf_pts,
-            lot_size=pos.contract.lot_size,
-            tick_size=pos.tick_size,
-            profile=profile,
-            prev_floor=pos.current_opt_sl if pos.active_rung >= 1 else 0.0,
-        )
-        if floor_px > pos.current_opt_sl:
-            pos.current_opt_sl = floor_px
-            pos.exit_stage = stage
-        elif pos.exit_stage != "STAGE2_OFI_LOCK" and rung >= pos.active_rung:
-            pos.exit_stage = stage
-        if rung > pos.active_rung:
-            pos.active_rung = rung
-        if pos.active_rung >= 1:
-            pos.underlying_sl_active = False
-            pos.state = m.PositionState.OPEN_LOCKED
-        tgt_px = exits.compute_unified_target_px(
-            pos.entry_fill, pos.opt_risk_pts, pos.contract.lot_size, pos.tick_size, profile, symbol=pos.symbol
-        )
-        if tgt_px > 0 and pos.peak_bid >= tgt_px and live_bid >= tgt_px:
-            pos.exit_stage = "STAGE3_PROFIT_TARGET"
-            return "EXIT_PROFIT_TARGET"
-        return None
+        return _apply_unified_exit_floor(pos, live_bid, profile, be_buf_pts)
 
     stage, new_sl, new_rung, r3_exit = exits.evaluate_classic_three_rung(
         entry_fill=pos.entry_fill,
@@ -76,7 +85,8 @@ def evaluate_three_rung_management(
         cur_sl=pos.current_opt_sl,
         active_rung=pos.active_rung,
     )
-    pos.exit_stage = stage
+    if pos.exit_stage != "STAGE2_OFI_LOCK" or r3_exit:
+        pos.exit_stage = stage
     if new_sl > pos.current_opt_sl:
         pos.current_opt_sl = new_sl
     if new_rung > pos.active_rung:
@@ -87,22 +97,23 @@ def evaluate_three_rung_management(
     return r3_exit
 
 
-def apply_stagnation_tighten(pos: m.Position, live_bid: float, profile: cfg.AssetProfile) -> None:
-    """Called on 5m bar close: if Rung >= 1 (Unified or Classic) and no new peak for N bars, tighten SL to midpoint."""
-    pos.bars_since_peak += 1
-    if (
-        profile.stagnation_tighten_bars > 0
-        and pos.active_rung >= 1
-        and pos.bars_since_peak >= profile.stagnation_tighten_bars
-    ):
-        if live_bid > pos.current_opt_sl:
-            cand_sl = round_to_tick((pos.current_opt_sl + live_bid) / 2.0, pos.tick_size)
-            if cand_sl > pos.current_opt_sl:
-                pos.current_opt_sl = cand_sl
+def apply_stagnation_tighten(
+    pos: m.Position, live_bid: float, profile: cfg.AssetProfile
+) -> None:
+    """Called on 5m bar close: if Rung >= 1 (Unified or Classic) and no new peak for N
+    bars, tighten SL to midpoint.
+    """
+    exits.apply_stagnation_tighten_to_pos(pos, live_bid, profile)
+
+
+def _format_sl_exit_reason(pos: m.Position, profile: cfg.AssetProfile) -> str:
+    return exits.resolve_sl_exit_reason(pos, profile)
 
 
 class PositionManager:
-    """Sole writer of open_positions with atomic JSON persistence and JSONL closed-trade ledger."""
+    """Sole writer of open_positions with atomic JSON persistence and JSONL closed-trade
+    ledger.
+    """
 
     def __init__(self, reports_dir: Optional[Path] = None) -> None:
         self.reports_dir = reports_dir or cfg.REPORTS_DIR
@@ -112,7 +123,13 @@ class PositionManager:
         self._state_file = self.reports_dir / "open_positions.json"
         self._trades_file = self.reports_dir / "trades.jsonl"
 
-    def open_position(self, sig: m.Signal, fill: m.FillEvent) -> m.Position:
+    def open_position(
+        self,
+        sig: m.Signal,
+        fill: m.FillEvent,
+        *,
+        extra_telemetry: Optional[Dict[str, Any]] = None,
+    ) -> m.Position:
         if fill.filled_lots <= 0 or fill.fill_price <= 0:
             raise ValueError("Cannot open a position without an entry fill")
         trade_id = f"TRD_{uuid.uuid4().hex[:10].upper()}"
@@ -120,6 +137,9 @@ class PositionManager:
             sig.contract.tick_size,
             round_to_tick(fill.fill_price - sig.opt_risk_pts, sig.contract.tick_size),
         )
+        telem = dict(sig.entry_telemetry)
+        if extra_telemetry:
+            telem.update(extra_telemetry)
         pos = m.Position(
             trade_id=trade_id,
             lane=sig.lane,
@@ -142,11 +162,90 @@ class PositionManager:
             entry_charges_inr=fill.charges_inr,
             setup_reason=sig.setup_reason,
             shadow_tags=sig.shadow_tags,
-            entry_telemetry=dict(sig.entry_telemetry),
+            entry_telemetry=telem,
         )
         self.open_positions[trade_id] = pos
         self.persist_open_positions()
         return pos
+
+    def _evaluate_tick_stops(
+        self,
+        pos: m.Position,
+        profile: cfg.AssetProfile,
+        live_bid: float,
+        previous_bid: Optional[float],
+        underlying_ltp: float,
+        count_underlying_breach: bool,
+    ) -> Optional[str]:
+        u_breached = False
+        if underlying_ltp > 0:
+            u_breached = (
+                pos.contract.side == m.Side.CE and underlying_ltp <= pos.underlying_sl
+            ) or (
+                pos.contract.side == m.Side.PE and underlying_ltp >= pos.underlying_sl
+            )
+        underlying_healthy = (underlying_ltp > 0) and (not u_breached)
+
+        if underlying_ltp > 0 and exits.is_catastrophic_underlying_breach(
+            pos.contract.side, underlying_ltp, pos.underlying_entry, pos.underlying_sl
+        ):
+            return "EXIT_UNDERLYING_SL"
+
+        repeated_stub = bool(
+            previous_bid
+            and exits.is_micro_stub_glitch(
+                previous_bid, pos.entry_fill, underlying_healthy
+            )
+        )
+        if exits.is_catastrophic_opt_breach(
+            live_bid,
+            pos.entry_fill,
+            pos.opt_risk_pts,
+            underlying_healthy and not repeated_stub,
+        ):
+            return "EXIT_OPT_SL"
+
+        prev_breach = (pos.sl_breach_ticks, pos.u_sl_breach_ticks)
+        if live_bid <= pos.current_opt_sl:
+            if not exits.is_micro_stub_glitch(
+                live_bid, pos.entry_fill, underlying_healthy
+            ):
+                if exits.check_sl_breach_tick(
+                    pos, live_bid, profile, underlying_healthy, repeated_stub
+                ):
+                    return _format_sl_exit_reason(pos, profile)
+        else:
+            pos.sl_breach_ticks = max(0, pos.sl_breach_ticks - 1)
+
+        if self._check_underlying_sl_tick(
+            pos, live_bid, underlying_ltp, u_breached, count_underlying_breach
+        ):
+            return "EXIT_UNDERLYING_SL"
+
+        if (pos.sl_breach_ticks, pos.u_sl_breach_ticks) != prev_breach:
+            self.persist_open_positions()
+        return None
+
+    @staticmethod
+    def _check_underlying_sl_tick(
+        pos: m.Position,
+        live_bid: float,
+        underlying_ltp: float,
+        u_breached: bool,
+        count_underlying_breach: bool,
+    ) -> bool:
+        if not (
+            count_underlying_breach
+            and pos.underlying_sl_active
+            and pos.active_rung == 0
+            and underlying_ltp > 0
+        ):
+            return False
+        if u_breached and live_bid < pos.entry_fill:
+            pos.u_sl_breach_ticks += 1
+            return pos.u_sl_breach_ticks >= 2
+        pos.u_sl_breach_ticks = 0
+        return False
 
     def on_tick(
         self,
@@ -156,11 +255,13 @@ class PositionManager:
         now: datetime,
         *,
         require_2tick_peak: bool = True,
-        opt_micro: Optional[object] = None,
+        opt_micro: Optional[Any] = None,
         executable_bid: Optional[float] = None,
         count_underlying_breach: bool = True,
     ) -> Optional[str]:
-        """Evaluates live tick for 2-tick confirmed peak, Unified/3-Rung + dynamic OFI floors, catastrophic SL, and underlying SL."""
+        """Evaluates live tick for 2-tick confirmed peak, Unified/3-Rung + dynamic OFI
+        floors, catastrophic SL, and underlying SL.
+        """
         pos = self.open_positions.get(trade_id)
         if pos is None or live_bid <= 0:
             return None
@@ -170,17 +271,23 @@ class PositionManager:
             pos.tick_trail.append((now.isoformat(), replay_bid, underlying_ltp))
         previous_bid = pos.last_live_bid
 
-        # Capture entry IV lazily on first live quote if not set at fill
-        if pos.entry_iv is None and opt_micro is not None and getattr(opt_micro, "iv", None):
-            pos.entry_iv = float(opt_micro.iv)
+        exits.capture_entry_iv(pos, opt_micro)
+        if opt_micro is not None:
+            live_iv = getattr(opt_micro, "iv", None)
+            if live_iv is not None and float(live_iv) > 0:
+                pos.entry_telemetry["last_observed_iv"] = round(float(live_iv), 4)
 
-        # Cost-aware minimum breakeven buffer (shared SSOT)
-        est_sell_chg = compute_order_charges(pos.contract.exchange, "SELL", pos.total_units, live_bid)["total"]
+        est_sell_chg = compute_order_charges(
+            pos.contract.exchange, "SELL", pos.total_units, live_bid
+        )["total"]
         be_buf_pts = exits.compute_be_buf_pts(
-            pos.entry_charges_inr, est_sell_chg, pos.total_units, pos.tick_size, profile.exit_slip_ticks
+            pos.entry_charges_inr,
+            est_sell_chg,
+            pos.total_units,
+            pos.tick_size,
+            profile.exit_slip_ticks,
         )
 
-        # Track MAE on raw live bid; update peak on 2-tick confirmed bid
         pos.mae_r = min(pos.mae_r, (live_bid - pos.entry_fill) / pos.opt_risk_pts)
         if require_2tick_peak:
             conf_pk, new_last = exits.confirmed_peak(pos.last_live_bid, live_bid)
@@ -192,96 +299,45 @@ class PositionManager:
 
         prev_rung = pos.active_rung
         prev_sl = pos.current_opt_sl
+        prev_peak = pos.peak_bid
         r3_exit = evaluate_three_rung_management(pos, eval_bid, profile, be_buf_pts)
+        if pos.peak_bid > prev_peak:
+            pos.entry_telemetry["peak_ts"] = now.isoformat()
+            pos.entry_telemetry["time_to_mfe_sec"] = round(
+                max(0.0, (now - pos.entry_ts).total_seconds()), 1
+            )
         if r3_exit is not None:
             return r3_exit
 
-        # Dynamic Microstructure-Aware Profit Lock: Stage-2 85% lock (>=1.50R) + Mid-Zone G2R Shield (>=0.70R & bid >= BE)
-        if opt_micro is not None and ((pos.active_rung >= 2 and pos.mfe_r >= 1.50) or (pos.active_rung == 0 and pos.mfe_r >= 0.70)):
-            dyn_stage, dyn_sl = exits.compute_dynamic_microstructure_floor(
-                entry_fill=pos.entry_fill,
-                confirmed_peak_bid=pos.peak_bid,
-                be_buf_pts=be_buf_pts,
-                tick_size=pos.tick_size,
-                active_rung=pos.active_rung,
-                prev_floor=pos.current_opt_sl,
-                ofi_z=float(getattr(opt_micro, "ofi_z", 0.0)),
-                micro_skew_avg=float(getattr(opt_micro, "micro_skew_avg", 0.0)),
-                top3_flow_ratio=float(getattr(opt_micro, "top3_flow_ratio", 1.0)),
-                mfe_r=pos.mfe_r,
-                executable_bid=replay_bid,
+        if opt_micro is not None and (
+            (pos.active_rung >= 2 and pos.mfe_r >= 1.50)
+            or (pos.active_rung == 0 and pos.mfe_r >= 0.70)
+        ):
+            dyn_stage = exits.apply_dynamic_ofi_floor_to_pos(
+                pos, opt_micro, be_buf_pts, replay_bid
             )
-            if dyn_stage is not None and dyn_sl > pos.current_opt_sl:
-                pos.exit_stage = dyn_stage
-                pos.current_opt_sl = dyn_sl
-                if dyn_stage == "STAGE1_OFI_SHIELD":
-                    pos.active_rung = max(pos.active_rung, 1)
-                    pos.underlying_sl_active = False
-                    pos.state = m.PositionState.OPEN_LOCKED
+            if dyn_stage == "STAGE1_OFI_SHIELD":
+                pos.underlying_sl_active = False
+                pos.state = m.PositionState.OPEN_LOCKED
 
         if pos.active_rung != prev_rung or pos.current_opt_sl > prev_sl:
             self.persist_open_positions()
 
-        # Check underlying health for micro-stub guard & structural stop (never assume healthy when underlying_ltp is missing)
-        u_breached = False
-        if underlying_ltp > 0:
-            u_breached = (
-                (pos.contract.side == m.Side.CE and underlying_ltp <= pos.underlying_sl)
-                or (pos.contract.side == m.Side.PE and underlying_ltp >= pos.underlying_sl)
-            )
-        underlying_healthy = (underlying_ltp > 0) and (not u_breached)
+        return self._evaluate_tick_stops(
+            pos,
+            profile,
+            live_bid,
+            previous_bid,
+            underlying_ltp,
+            count_underlying_breach,
+        )
 
-        # Catastrophic underlying crash bypass (1.50R past underlying SL)
-        if underlying_ltp > 0 and exits.is_catastrophic_underlying_breach(
-            pos.contract.side, underlying_ltp, pos.underlying_entry, pos.underlying_sl
-        ):
-            return "EXIT_UNDERLYING_SL"
-
-        # Catastrophic option SL bypass (1.35R drop, guarded against single-tick micro-stub glitches)
-        repeated_stub = previous_bid and exits.is_micro_stub_glitch(previous_bid, pos.entry_fill, underlying_healthy)
-        if exits.is_catastrophic_opt_breach(live_bid, pos.entry_fill, pos.opt_risk_pts, underlying_healthy and not repeated_stub):
-            return "EXIT_OPT_SL"
-
-        # Option stop: 1-tick instant exit once profit-locked (active_rung >= 1) or on deep breach (>=0.15R below SL);
-        # N-tick anti-wick confirmation applies only to OPEN_RISK (active_rung == 0) minor touches.
-        prev_breach = (pos.sl_breach_ticks, pos.u_sl_breach_ticks)
-        if live_bid <= pos.current_opt_sl:
-            if not exits.is_micro_stub_glitch(live_bid, pos.entry_fill, underlying_healthy):
-                pos.sl_breach_ticks += 1
-                req_ticks = (
-                    int(getattr(cfg, "PROFIT_LOCK_CONFIRM_TICKS", 1))
-                    if pos.active_rung >= 1
-                    else profile.opt_stop_confirm_ticks
-                )
-                deep_breach = exits.is_deep_sl_breach(
-                    live_bid, pos.current_opt_sl, pos.opt_risk_pts, pos.entry_fill, underlying_healthy and not repeated_stub
-                )
-                if pos.sl_breach_ticks >= req_ticks or deep_breach:
-                    if pos.active_rung == 0:
-                        return "EXIT_OPT_SL"
-                    if pos.exit_stage == "STAGE2_OFI_LOCK":
-                        return "EXIT_OFI_PROFIT_LOCK"
-                    if profile.use_unified_exit:
-                        return "EXIT_PROFIT_LOCK" if pos.exit_stage == "STAGE2_UNIFIED_TRAIL" else "EXIT_GREEN_SHIELD"
-                    return f"EXIT_RUNG{pos.active_rung}_FLOOR"
-        else:
-            pos.sl_breach_ticks = max(0, pos.sl_breach_ticks - 1)
-
-        # Underlying structural stop (active ONLY while active_rung == 0 and option is not green)
-        if count_underlying_breach and pos.underlying_sl_active and pos.active_rung == 0 and underlying_ltp > 0:
-            if u_breached and live_bid < pos.entry_fill:
-                pos.u_sl_breach_ticks += 1
-                if pos.u_sl_breach_ticks >= 2:
-                    return "EXIT_UNDERLYING_SL"
-            else:
-                pos.u_sl_breach_ticks = 0
-
-        if (pos.sl_breach_ticks, pos.u_sl_breach_ticks) != prev_breach:
-            self.persist_open_positions()
-        return None
-
-    def on_5m_bar_close(self, trade_id: str, live_bid: float, *, live_iv: Optional[float] = None) -> Optional[str]:
-        """Handles unified Dead-Trade Guard, dynamic IV-Crush stall guard, pre-Rung-1 stall, and stagnation tighten."""
+    def on_5m_bar_close(
+        self, trade_id: str, live_bid: float, *, live_iv: Optional[float] = None
+    ) -> Optional[str]:
+        """Handles unified Dead-Trade Guard, dynamic IV-Crush stall guard, pre-Rung-1
+        stall, and stagnation tighten.
+        """
         pos = self.open_positions.get(trade_id)
         if pos is None:
             return None
@@ -290,17 +346,20 @@ class PositionManager:
 
         # Unified Dead-Trade Time Guard
         if pos.active_rung == 0:
-            dt_exit = exits.check_dead_trade_guard(
-                pos.bars_held, pos.mfe_r, live_bid, pos.entry_fill, pos.opt_risk_pts, profile
-            )
+            dt_exit = exits.check_pos_dead_trade(pos, live_bid, profile)
             if dt_exit is not None:
                 return dt_exit
-            iv_exit = exits.check_iv_crush_stall(pos.bars_held, pos.mfe_r, pos.entry_iv, live_iv)
+            iv_exit = exits.check_iv_crush_stall(
+                pos.bars_held, pos.mfe_r, pos.entry_iv, live_iv
+            )
             if iv_exit is not None:
                 return iv_exit
 
-        if pos.active_rung == 0 and pos.bars_held >= profile.stall_max_bars and (
-            pos.mfe_r < profile.stall_min_mfe_r or live_bid <= pos.entry_fill
+        if (
+            pos.active_rung == 0
+            and profile.stall_max_bars > 0
+            and pos.bars_held >= profile.stall_max_bars
+            and (pos.mfe_r < profile.stall_min_mfe_r or live_bid <= pos.entry_fill)
         ):
             return "EXIT_STALL_TIME"
 
@@ -309,21 +368,34 @@ class PositionManager:
         return None
 
     def check_clock_exit(self, trade_id: str, now: datetime) -> Optional[str]:
-        """Checks hard EOD flatten (CAS 2.0 for NSE; US-DST summer/winter for MCX) and Wed Crude / Thu NatGas EIA flatten."""
+        """Checks hard EOD flatten (CAS 2.0 for NSE; US-DST summer/winter for MCX) and
+        Wed
+        Crude / Thu NatGas EIA flatten.
+        """
         pos = self.open_positions.get(trade_id)
         if pos is None:
             return None
         profile = cfg.PROFILES[pos.profile_key]
         hm = clock.hhmm(now)
         is_summer = clock.is_us_dst(now)
-        eod_hm = profile.eod_flatten_hhmm_summer if is_summer else profile.eod_flatten_hhmm_winter
+        eod_hm = (
+            profile.eod_flatten_hhmm_summer
+            if is_summer
+            else profile.eod_flatten_hhmm_winter
+        )
         if hm >= eod_hm:
             return "EXIT_EOD"
         if clock.is_eia_flatten_window(pos.symbol, now, active_rung=pos.active_rung):
             return "EXIT_EIA_FLATTEN"
         return None
 
-    def close_position(self, trade_id: str, exit_fill: m.FillEvent) -> m.ClosedTrade:
+    def close_position(
+        self,
+        trade_id: str,
+        exit_fill: m.FillEvent,
+        *,
+        underlying_exit_px: Optional[float] = None,
+    ) -> m.ClosedTrade:
         pos = self.open_positions[trade_id]
         if exit_fill.filled_lots != pos.lots or exit_fill.fill_price <= 0:
             raise ValueError("Closing fill must cover the open position")
@@ -335,6 +407,32 @@ class PositionManager:
             fill_r = (exit_fill.fill_price - pos.entry_fill) / pos.opt_risk_pts
             pos.mfe_r = max(pos.mfe_r, fill_r)
             pos.mae_r = min(pos.mae_r, fill_r)
+
+        telem = dict(pos.entry_telemetry)
+        hold_sec = round(max(0.0, (exit_fill.fill_ts - pos.entry_ts).total_seconds()), 1)
+        telem["hold_duration_sec"] = hold_sec
+        telem["giveback_r"] = round(max(0.0, pos.mfe_r - net_r), 3)
+        if telem.get("time_to_mfe_sec") is None:
+            telem["time_to_mfe_sec"] = hold_sec if pos.mfe_r > 0 else 0.0
+        last_iv = telem.pop("last_observed_iv", None)
+        entry_iv = telem.get("opt_iv") or pos.entry_iv
+        if last_iv is not None and float(last_iv) > 0:
+            telem["exit_iv"] = round(float(last_iv), 4)
+            if entry_iv is not None and float(entry_iv) > 0:
+                telem["iv_change_in_trade_pct"] = round(
+                    ((float(last_iv) - float(entry_iv)) / float(entry_iv)) * 100.0, 2
+                )
+        if underlying_exit_px is not None and float(underlying_exit_px) > 0:
+            u_ex = float(underlying_exit_px)
+            telem["u_exit_price"] = round(u_ex, 2)
+            u_atr = telem.get("u_atr14")
+            if u_atr is not None and float(u_atr) > 0 and pos.underlying_entry > 0:
+                signed_u = (
+                    (u_ex - pos.underlying_entry)
+                    if pos.contract.side == m.Side.CE
+                    else (pos.underlying_entry - u_ex)
+                )
+                telem["u_move_in_trade_atr"] = round(signed_u / float(u_atr), 3)
 
         closed = m.ClosedTrade(
             trade_id=pos.trade_id,
@@ -363,7 +461,7 @@ class PositionManager:
             exit_stage=pos.exit_stage,
             setup_reason=pos.setup_reason,
             shadow_tags=pos.shadow_tags,
-            entry_telemetry=dict(pos.entry_telemetry),
+            entry_telemetry=telem,
             tick_trail=tuple(pos.tick_trail) if pos.tick_trail_complete else (),
             tick_size=pos.tick_size,
         )
@@ -375,7 +473,9 @@ class PositionManager:
         return closed
 
     def persist_open_positions(self) -> None:
-        """Atomic JSON persistence (write tmp -> fsync -> os.replace) for crash/restart recovery."""
+        """Atomic JSON persistence (write tmp -> fsync -> os.replace) for crash/restart
+        recovery.
+        """
         payload = {}
         for tid, p in self.open_positions.items():
             payload[tid] = {
@@ -438,7 +538,8 @@ class PositionManager:
                     tid = rec.get("trade_id") if isinstance(rec, dict) else None
                     if tid:
                         closed_ids.add(str(tid))
-                except Exception:
+                except Exception as exc:
+                    log.debug("Skipping malformed closed trade line: %s", exc)
                     continue
         except Exception as exc:
             log.warning("Failed scanning trades ledger for closed IDs: %s", exc)
@@ -450,10 +551,15 @@ class PositionManager:
         try:
             raw = json.loads(self._state_file.read_text(encoding="utf-8"))
         except Exception as exc:
-            log.warning("Corrupt open_positions.json (%s); starting with empty open positions", exc)
+            log.warning(
+                "Corrupt open_positions.json (%s); starting with empty open positions",
+                exc,
+            )
             return 0
         if not isinstance(raw, dict):
-            log.warning("Invalid open_positions.json root type %s; ignoring", type(raw).__name__)
+            log.warning(
+                "Invalid open_positions.json root type %s; ignoring", type(raw).__name__
+            )
             return 0
         closed_ids = self._closed_trade_ids_on_disk()
         self.open_positions.clear()
@@ -491,7 +597,9 @@ class PositionManager:
                     underlying_sl_active=bool(d["underlying_sl_active"]),
                     state=m.PositionState(d["state"]),
                     peak_bid=float(d["peak_bid"]),
-                    last_live_bid=float(d["last_live_bid"]) if d.get("last_live_bid") is not None else float(d["peak_bid"]),
+                    last_live_bid=float(d["last_live_bid"])
+                    if d.get("last_live_bid") is not None
+                    else float(d["peak_bid"]),
                     exit_stage=str(d.get("exit_stage", "OPEN_RISK")),
                     active_rung=int(d["active_rung"]),
                     bars_held=int(d["bars_held"]),
@@ -501,7 +609,9 @@ class PositionManager:
                     sl_breach_ticks=int(d.get("sl_breach_ticks", 0)),
                     u_sl_breach_ticks=int(d.get("u_sl_breach_ticks", 0)),
                     entry_charges_inr=float(d["entry_charges_inr"]),
-                    entry_iv=float(d["entry_iv"]) if d.get("entry_iv") is not None else None,
+                    entry_iv=float(d["entry_iv"])
+                    if d.get("entry_iv") is not None
+                    else None,
                     setup_reason=str(d.get("setup_reason", "")),
                     pending_exit_reason=str(d.get("pending_exit_reason", "")),
                     tick_trail_complete=False,

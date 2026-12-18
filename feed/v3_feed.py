@@ -1,4 +1,8 @@
-"""Upstox V3 WebSocket client with 401/403 token-expiry detection, unsub, queue protection & health telemetry (v4.0)."""
+"""Upstox V3 WebSocket client with 401/403 token-expiry detection, unsub, queue
+protection
+& health telemetry (v4.0).
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -7,15 +11,15 @@ import importlib.util
 import json
 import logging
 from pathlib import Path
-import random
+import secrets
 import socket
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 import urllib.error
-import urllib.request
 
 from core.clock import IST, now_ist, seconds_until_token_expiry
 from core import config as cfg
+from core.io_utils import BROWSER_USER_AGENT, https_request, https_urlopen
 from core import models as m
 
 log = logging.getLogger("expansion.v3_feed")
@@ -24,11 +28,15 @@ WS_AUTH_URL = "https://api.upstox.com/v3/feed/market-data-feed/authorize"
 
 
 class TokenExpiredError(RuntimeError):
-    """Raised when Upstox rejects the access token with HTTP 401/403 (daily 03:30 IST expiry)."""
+    """Raised when Upstox rejects the access token with HTTP 401/403 (daily 03:30 IST
+    expiry).
+    """
 
 
 def read_access_token_readonly(env_path: Optional[Path] = None) -> str:
-    """Strictly read-only token reader from .env. Prefers 1-year UPSTOX_ANALYTICS_TOKEN, falls back to UPSTOX_ACCESS_TOKEN."""
+    """Strictly read-only token reader from .env. Prefers 1-year UPSTOX_ANALYTICS_TOKEN,
+    falls back to UPSTOX_ACCESS_TOKEN.
+    """
     path = env_path or cfg.ENV_FILE_PATH
     if not path.is_file():
         raise FileNotFoundError(f"Read-only .env missing: {path}")
@@ -43,11 +51,15 @@ def read_access_token_readonly(env_path: Optional[Path] = None) -> str:
     token = vals.get("UPSTOX_ANALYTICS_TOKEN") or vals.get("UPSTOX_ACCESS_TOKEN")
     if token:
         return token
-    raise RuntimeError("UPSTOX_ANALYTICS_TOKEN / UPSTOX_ACCESS_TOKEN not found in read-only .env")
+    raise RuntimeError(
+        "UPSTOX_ANALYTICS_TOKEN / UPSTOX_ACCESS_TOKEN not found in read-only .env"
+    )
 
 
 def _load_pb2_readonly():
-    """Loads Upstox MarketDataFeed_pb2.py from feed/ first, falling back to root or Core Files."""
+    """Loads Upstox MarketDataFeed_pb2.py from feed/ first, falling back to root or Core
+    Files.
+    """
     candidates = [
         Path(__file__).resolve().parent / "MarketDataFeed_pb2.py",
         cfg.PKG_DIR / "MarketDataFeed_pb2.py",
@@ -56,7 +68,9 @@ def _load_pb2_readonly():
     pb_path = next((p for p in candidates if p.is_file()), None)
     if pb_path is None:
         return None
-    spec = importlib.util.spec_from_file_location("_ro_MarketDataFeed_pb2", str(pb_path))
+    spec = importlib.util.spec_from_file_location(
+        "_ro_MarketDataFeed_pb2", str(pb_path)
+    )
     if spec is None or spec.loader is None:
         return None
     mod = importlib.util.module_from_spec(spec)
@@ -65,7 +79,10 @@ def _load_pb2_readonly():
 
 
 class UpstoxV3FeedClient:
-    """Asynchronous Upstox V3 protobuf WebSocket client with token-expiry alerts, unsub & queue protection."""
+    """Asynchronous Upstox V3 protobuf WebSocket client with token-expiry alerts, unsub
+    &
+    queue protection.
+    """
 
     def __init__(
         self,
@@ -108,25 +125,34 @@ class UpstoxV3FeedClient:
 
     def _authorize_ws_url(self) -> str:
         token = read_access_token_readonly(self.env_path)
-        req = urllib.request.Request(
+        req = https_request(
             WS_AUTH_URL,
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/json",
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "User-Agent": BROWSER_USER_AGENT,
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with https_urlopen(req, timeout=15) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
-                raise TokenExpiredError(f"Upstox WS auth rejected (HTTP {exc.code}): access token expired or invalid") from exc
+                raise TokenExpiredError(
+                    f"Upstox WS auth rejected (HTTP {exc.code}): access token expired "
+                    "or invalid"
+                ) from exc
             raise
-        data_obj = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else {}
+        data_obj = (
+            payload.get("data")
+            if isinstance(payload, dict) and isinstance(payload.get("data"), dict)
+            else {}
+        )
         uri = data_obj.get("authorized_redirect_uri")
         if not uri:
-            raise RuntimeError("Upstox V3 WS authorize response missing authorized_redirect_uri")
+            raise RuntimeError(
+                "Upstox V3 WS authorize response missing authorized_redirect_uri"
+            )
         return str(uri)
 
     def _get_send_lock(self) -> asyncio.Lock:
@@ -136,7 +162,10 @@ class UpstoxV3FeedClient:
 
     @staticmethod
     def _enable_tcp_keepalive(ws) -> None:
-        """Enables OS-level TCP keepalive so routers/NAT/proxies do not silently drop idle WS sockets."""
+        """Enables OS-level TCP keepalive so routers/NAT/proxies do not silently drop
+        idle
+        WS sockets.
+        """
         try:
             transport = getattr(ws, "transport", None)
             sock = transport.get_extra_info("socket") if transport is not None else None
@@ -154,7 +183,9 @@ class UpstoxV3FeedClient:
         except Exception as exc:
             log.debug("TCP keepalive tuning skipped: %s", exc)
 
-    async def _send_method_batches(self, ws, method: str, keys: List[str], mode: Optional[str], prefix: str) -> None:
+    async def _send_method_batches(
+        self, ws, method: str, keys: List[str], mode: Optional[str], prefix: str
+    ) -> None:
         async with self._get_send_lock():
             for idx in range(0, len(keys), 50):
                 batch = keys[idx : idx + 50]
@@ -170,7 +201,9 @@ class UpstoxV3FeedClient:
                 if idx + 50 < len(keys):
                     await asyncio.sleep(0.05)
 
-    async def subscribe(self, instrument_keys: Iterable[str], mode: str = "full") -> None:
+    async def subscribe(
+        self, instrument_keys: Iterable[str], mode: str = "full"
+    ) -> None:
         new_keys = [k for k in instrument_keys if k and k not in self._subscribed]
         if not new_keys:
             return
@@ -180,10 +213,16 @@ class UpstoxV3FeedClient:
             try:
                 await self._send_method_batches(ws, "sub", new_keys, mode, "exp_sub")
             except Exception as exc:
-                log.debug("Deferred live subscribe for %d keys during WS transition (%s)", len(new_keys), exc)
+                log.debug(
+                    "Deferred live subscribe for %d keys during WS transition (%s)",
+                    len(new_keys),
+                    exc,
+                )
 
     async def unsubscribe(self, instrument_keys: Iterable[str]) -> int:
-        """Unsubscribes stale/expired instrument keys from Upstox V3 WS and clears local state."""
+        """Unsubscribes stale/expired instrument keys from Upstox V3 WS and clears local
+        state.
+        """
         drop_keys = [k for k in instrument_keys if k and k in self._subscribed]
         if not drop_keys:
             return 0
@@ -193,7 +232,9 @@ class UpstoxV3FeedClient:
         ws = self._ws
         if ws is not None and self.connected:
             try:
-                await self._send_method_batches(ws, "unsub", drop_keys, None, "exp_unsub")
+                await self._send_method_batches(
+                    ws, "unsub", drop_keys, None, "exp_unsub"
+                )
             except Exception as exc:
                 log.debug("Unsubscribe frame failed during WS transition (%s)", exc)
         return len(drop_keys)
@@ -217,12 +258,18 @@ class UpstoxV3FeedClient:
             "subscribed_limit": 1500,
             "subscribed_keys": sorted(self._subscribed),
             "last_error": self.last_error,
-            "last_tick_ts": self.last_tick_ts.isoformat() if self.last_tick_ts else None,
-            "last_disconnect_ts": self.last_disconnect_ts.isoformat() if self.last_disconnect_ts else None,
+            "last_tick_ts": self.last_tick_ts.isoformat()
+            if self.last_tick_ts
+            else None,
+            "last_disconnect_ts": self.last_disconnect_ts.isoformat()
+            if self.last_disconnect_ts
+            else None,
         }
 
     def decode_protobuf_frame(self, raw_bytes: bytes) -> List[m.Quote]:
-        """Decodes binary Upstox V3 FeedResponse into normalized Quote objects (drops out-of-order ticks)."""
+        """Decodes binary Upstox V3 FeedResponse into normalized Quote objects (drops
+        out-of-order ticks).
+        """
         if self._pb2 is None:
             return []
         feed_resp = self._pb2.FeedResponse()
@@ -231,149 +278,233 @@ class UpstoxV3FeedClient:
         except Exception as exc:
             log.warning("Failed to decode protobuf frame: %s", exc)
             return []
-        frame_ts = datetime.fromtimestamp(feed_resp.currentTs / 1000, IST) if feed_resp.currentTs else now_ist()
+        frame_ts = (
+            datetime.fromtimestamp(feed_resp.currentTs / 1000, IST)
+            if feed_resp.currentTs
+            else now_ist()
+        )
         quotes: List[m.Quote] = []
 
+        is_snapshot = feed_resp.type == self._pb2.initial_feed
         for ikey, feed in feed_resp.feeds.items():
-            ltp = 0.0
-            ltt_ms = 0
-            ltq = 0
-            cp = 0.0
-            session_open = 0.0
-            atp = 0.0
-            vtt = 0
-            oi = 0
-            tbq = 0
-            tsq = 0
-            iv: Optional[float] = None
-            delta: Optional[float] = None
-            gamma: Optional[float] = None
-            theta: Optional[float] = None
-            vega: Optional[float] = None
-            bids: List[m.DepthLevel] = []
-            asks: List[m.DepthLevel] = []
-
-            union = feed.WhichOneof("FeedUnion") if hasattr(feed, "WhichOneof") else None
-            if union == "fullFeed" or (union is None and hasattr(feed, "fullFeed") and feed.HasField("fullFeed")):
-                ff = feed.fullFeed
-                ff_union = ff.WhichOneof("FullFeedUnion") if hasattr(ff, "WhichOneof") else None
-                mff = ff.marketFF if (ff_union == "marketFF" or (ff_union is None and ff.HasField("marketFF"))) else None
-                iff = ff.indexFF if (ff_union == "indexFF" or (ff_union is None and ff.HasField("indexFF"))) else None
-                full = mff if mff is not None else iff
-                if full is not None:
-                    for candle in full.marketOHLC.ohlc:
-                        if (
-                            candle.interval == "1d"
-                            and candle.open > 0
-                            and candle.ts > 0
-                            and datetime.fromtimestamp(candle.ts / 1000, IST).date() == frame_ts.date()
-                        ):
-                            session_open = float(candle.open)
-                            break
-                if mff is not None:
-                    ltp = float(mff.ltpc.ltp)
-                    ltt_ms = int(mff.ltpc.ltt)
-                    ltq = int(getattr(mff.ltpc, "ltq", 0) or 0)
-                    cp = float(getattr(mff.ltpc, "cp", 0.0) or 0.0)
-                    atp = float(getattr(mff, "atp", 0.0) or 0.0)
-                    vtt = int(mff.vtt)
-                    oi = int(mff.oi)
-                    tbq = int(getattr(mff, "tbq", 0) or 0)
-                    tsq = int(getattr(mff, "tsq", 0) or 0)
-                    raw_iv = float(getattr(mff, "iv", 0.0) or 0.0)
-                    if raw_iv > 0:
-                        iv = raw_iv
-                    if mff.HasField("optionGreeks"):
-                        delta = float(mff.optionGreeks.delta)
-                        gamma = float(getattr(mff.optionGreeks, "gamma", 0.0) or 0.0)
-                        theta = float(getattr(mff.optionGreeks, "theta", 0.0) or 0.0)
-                        vega = float(getattr(mff.optionGreeks, "vega", 0.0) or 0.0)
-                    if mff.HasField("marketLevel"):
-                        for q in mff.marketLevel.bidAskQuote[:5]:
-                            if q.bidP > 0 and q.bidQ > 0:
-                                bids.append(m.DepthLevel(float(q.bidP), int(q.bidQ)))
-                            if q.askP > 0 and q.askQ > 0:
-                                asks.append(m.DepthLevel(float(q.askP), int(q.askQ)))
-                elif iff is not None:
-                    ltp = float(iff.ltpc.ltp)
-                    ltt_ms = int(iff.ltpc.ltt)
-                    cp = float(getattr(iff.ltpc, "cp", 0.0) or 0.0)
-            elif union == "firstLevelWithGreeks":
-                flg = feed.firstLevelWithGreeks
-                ltp = float(flg.ltpc.ltp)
-                ltt_ms = int(flg.ltpc.ltt)
-                ltq = int(getattr(flg.ltpc, "ltq", 0) or 0)
-                cp = float(getattr(flg.ltpc, "cp", 0.0) or 0.0)
-                vtt = int(flg.vtt)
-                oi = int(flg.oi)
-                raw_iv = float(getattr(flg, "iv", 0.0) or 0.0)
-                if raw_iv > 0:
-                    iv = raw_iv
-                if flg.HasField("optionGreeks"):
-                    delta = float(flg.optionGreeks.delta)
-                    gamma = float(getattr(flg.optionGreeks, "gamma", 0.0) or 0.0)
-                    theta = float(getattr(flg.optionGreeks, "theta", 0.0) or 0.0)
-                    vega = float(getattr(flg.optionGreeks, "vega", 0.0) or 0.0)
-                if flg.HasField("firstDepth"):
-                    fd = flg.firstDepth
-                    if fd.bidP > 0 and fd.bidQ > 0:
-                        bids.append(m.DepthLevel(float(fd.bidP), int(fd.bidQ)))
-                    if fd.askP > 0 and fd.askQ > 0:
-                        asks.append(m.DepthLevel(float(fd.askP), int(fd.askQ)))
-            elif union == "ltpc" or (union is None and feed.HasField("ltpc")):
-                ltp = float(feed.ltpc.ltp)
-                ltt_ms = int(feed.ltpc.ltt)
-                ltq = int(getattr(feed.ltpc, "ltq", 0) or 0)
-                cp = float(getattr(feed.ltpc, "cp", 0.0) or 0.0)
-
-            if ltp <= 0:
-                continue
-            prev = self._previous.get(ikey)
-            if prev is not None and frame_ts < prev.ts:
-                self.out_of_order_frames += 1
-                continue
-            if prev is not None and 0 < ltt_ms < prev.ltt_ms:
-                ltp, ltt_ms, ltq, vtt = prev.ltp, prev.ltt_ms, 0, prev.vtt
-
-            best_bid = bids[0].price if bids else 0.0
-            best_ask = asks[0].price if asks else 0.0
-            quote = m.Quote(
-                instrument_key=ikey,
-                ts=frame_ts,
-                ltp=ltp,
-                bid=best_bid,
-                ask=best_ask,
-                bid_depth=tuple(bids),
-                ask_depth=tuple(asks),
-                vtt=vtt,
-                oi=oi,
-                delta=delta,
-                ltt_ms=ltt_ms,
-                ltq=ltq,
-                cp=cp,
-                atp=atp,
-                iv=iv,
-                tbq=tbq,
-                tsq=tsq,
-                gamma=gamma,
-                theta=theta,
-                vega=vega,
-                is_snapshot=feed_resp.type == self._pb2.initial_feed,
-                session_open=session_open,
-            )
-            if quote != prev:
-                self._previous[ikey] = quote
+            quote = self._decode_single_feed(ikey, feed, frame_ts, is_snapshot)
+            if quote is not None:
                 quotes.append(quote)
         return quotes
 
+    @staticmethod
+    def _extract_session_ohl(full_obj: Any, frame_ts: datetime) -> Tuple[float, float, float]:
+        if full_obj is None:
+            return 0.0, 0.0, 0.0
+        for candle in full_obj.marketOHLC.ohlc:
+            if (
+                candle.interval == "1d"
+                and candle.open > 0
+                and candle.ts > 0
+                and datetime.fromtimestamp(candle.ts / 1000, IST).date()
+                == frame_ts.date()
+            ):
+                return (
+                    float(candle.open),
+                    float(getattr(candle, "high", 0.0) or 0.0),
+                    float(getattr(candle, "low", 0.0) or 0.0),
+                )
+        return 0.0, 0.0, 0.0
+
+    @staticmethod
+    def _extract_greeks(
+        holder: Any,
+    ) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
+        if not holder.HasField("optionGreeks"):
+            return None, None, None, None
+        g = holder.optionGreeks
+        return (
+            float(g.delta),
+            float(getattr(g, "gamma", 0.0) or 0.0),
+            float(getattr(g, "theta", 0.0) or 0.0),
+            float(getattr(g, "vega", 0.0) or 0.0),
+        )
+
+    def _extract_full_feed_fields(self, ff: Any, frame_ts: datetime) -> Dict[str, Any]:
+        ff_union = ff.WhichOneof("FullFeedUnion") if hasattr(ff, "WhichOneof") else None
+        mff = (
+            ff.marketFF
+            if (
+                ff_union == "marketFF" or (ff_union is None and ff.HasField("marketFF"))
+            )
+            else None
+        )
+        iff = (
+            ff.indexFF
+            if (ff_union == "indexFF" or (ff_union is None and ff.HasField("indexFF")))
+            else None
+        )
+        session_open, session_high, session_low = self._extract_session_ohl(
+            mff if mff is not None else iff, frame_ts
+        )
+        if mff is not None:
+            raw_iv = float(getattr(mff, "iv", 0.0) or 0.0)
+            delta, gamma, theta, vega = self._extract_greeks(mff)
+            bids, asks = self._extract_market_depth(mff)
+            return {
+                "ltp": float(mff.ltpc.ltp),
+                "ltt_ms": int(mff.ltpc.ltt),
+                "ltq": int(getattr(mff.ltpc, "ltq", 0) or 0),
+                "cp": float(getattr(mff.ltpc, "cp", 0.0) or 0.0),
+                "atp": float(getattr(mff, "atp", 0.0) or 0.0),
+                "vtt": int(mff.vtt),
+                "oi": int(mff.oi),
+                "tbq": int(getattr(mff, "tbq", 0) or 0),
+                "tsq": int(getattr(mff, "tsq", 0) or 0),
+                "iv": raw_iv if raw_iv > 0 else None,
+                "delta": delta,
+                "gamma": gamma,
+                "theta": theta,
+                "vega": vega,
+                "bids": bids,
+                "asks": asks,
+                "session_open": session_open,
+                "session_high": session_high,
+                "session_low": session_low,
+            }
+        if iff is not None:
+            return {
+                "ltp": float(iff.ltpc.ltp),
+                "ltt_ms": int(iff.ltpc.ltt),
+                "cp": float(getattr(iff.ltpc, "cp", 0.0) or 0.0),
+                "session_open": session_open,
+                "session_high": session_high,
+                "session_low": session_low,
+            }
+        return {
+            "session_open": session_open,
+            "session_high": session_high,
+            "session_low": session_low,
+        }
+
+    @staticmethod
+    def _extract_market_depth(
+        mff: Any,
+    ) -> Tuple[List[m.DepthLevel], List[m.DepthLevel]]:
+        bids: List[m.DepthLevel] = []
+        asks: List[m.DepthLevel] = []
+        if mff.HasField("marketLevel"):
+            for q in mff.marketLevel.bidAskQuote[:5]:
+                if q.bidP > 0 and q.bidQ > 0:
+                    bids.append(m.DepthLevel(float(q.bidP), int(q.bidQ)))
+                if q.askP > 0 and q.askQ > 0:
+                    asks.append(m.DepthLevel(float(q.askP), int(q.askQ)))
+        return bids, asks
+
+    def _extract_first_level_fields(self, flg: Any) -> Dict[str, Any]:
+        raw_iv = float(getattr(flg, "iv", 0.0) or 0.0)
+        delta, gamma, theta, vega = self._extract_greeks(flg)
+        bids: List[m.DepthLevel] = []
+        asks: List[m.DepthLevel] = []
+        if flg.HasField("firstDepth"):
+            fd = flg.firstDepth
+            if fd.bidP > 0 and fd.bidQ > 0:
+                bids.append(m.DepthLevel(float(fd.bidP), int(fd.bidQ)))
+            if fd.askP > 0 and fd.askQ > 0:
+                asks.append(m.DepthLevel(float(fd.askP), int(fd.askQ)))
+        return {
+            "ltp": float(flg.ltpc.ltp),
+            "ltt_ms": int(flg.ltpc.ltt),
+            "ltq": int(getattr(flg.ltpc, "ltq", 0) or 0),
+            "cp": float(getattr(flg.ltpc, "cp", 0.0) or 0.0),
+            "vtt": int(flg.vtt),
+            "oi": int(flg.oi),
+            "iv": raw_iv if raw_iv > 0 else None,
+            "delta": delta,
+            "gamma": gamma,
+            "theta": theta,
+            "vega": vega,
+            "bids": bids,
+            "asks": asks,
+        }
+
+    def _decode_single_feed(
+        self, ikey: str, feed: Any, frame_ts: datetime, is_snapshot: bool
+    ) -> Optional[m.Quote]:
+        union = feed.WhichOneof("FeedUnion") if hasattr(feed, "WhichOneof") else None
+        fields: Dict[str, Any]
+        if union == "fullFeed" or (
+            union is None and hasattr(feed, "fullFeed") and feed.HasField("fullFeed")
+        ):
+            fields = self._extract_full_feed_fields(feed.fullFeed, frame_ts)
+        elif union == "firstLevelWithGreeks":
+            fields = self._extract_first_level_fields(feed.firstLevelWithGreeks)
+        elif union == "ltpc" or (union is None and feed.HasField("ltpc")):
+            fields = {
+                "ltp": float(feed.ltpc.ltp),
+                "ltt_ms": int(feed.ltpc.ltt),
+                "ltq": int(getattr(feed.ltpc, "ltq", 0) or 0),
+                "cp": float(getattr(feed.ltpc, "cp", 0.0) or 0.0),
+            }
+        else:
+            fields = {}
+
+        ltp = float(fields.get("ltp", 0.0))
+        if ltp <= 0:
+            return None
+        ltt_ms = int(fields.get("ltt_ms", 0))
+        ltq = int(fields.get("ltq", 0))
+        vtt = int(fields.get("vtt", 0))
+        prev = self._previous.get(ikey)
+        if prev is not None and frame_ts < prev.ts:
+            self.out_of_order_frames += 1
+            return None
+        if prev is not None and 0 < ltt_ms < prev.ltt_ms:
+            ltp, ltt_ms, ltq, vtt = prev.ltp, prev.ltt_ms, 0, prev.vtt
+
+        bids: List[m.DepthLevel] = fields.get("bids", [])
+        asks: List[m.DepthLevel] = fields.get("asks", [])
+        quote = m.Quote(
+            instrument_key=ikey,
+            ts=frame_ts,
+            ltp=ltp,
+            bid=bids[0].price if bids else 0.0,
+            ask=asks[0].price if asks else 0.0,
+            bid_depth=tuple(bids),
+            ask_depth=tuple(asks),
+            vtt=vtt,
+            oi=int(fields.get("oi", 0)),
+            delta=fields.get("delta"),
+            ltt_ms=ltt_ms,
+            ltq=ltq,
+            cp=float(fields.get("cp", 0.0)),
+            atp=float(fields.get("atp", 0.0)),
+            iv=fields.get("iv"),
+            tbq=int(fields.get("tbq", 0)),
+            tsq=int(fields.get("tsq", 0)),
+            gamma=fields.get("gamma"),
+            theta=fields.get("theta"),
+            vega=fields.get("vega"),
+            is_snapshot=is_snapshot,
+            session_open=float(fields.get("session_open", 0.0)),
+            session_high=float(fields.get("session_high", 0.0)),
+            session_low=float(fields.get("session_low", 0.0)),
+        )
+        if quote != prev:
+            self._previous[ikey] = quote
+            return quote
+        return None
+
     def _enqueue_quote(self, quote: m.Quote) -> None:
-        """Enqueues a decoded quote with pressure alerting and open-position priority shedding."""
+        """Enqueues a decoded quote with pressure alerting and open-position priority
+        shedding.
+        """
         qmax = int(getattr(self.tick_queue, "maxsize", 0) or 0)
         now_m = time.monotonic()
-        if qmax > 0 and self.tick_queue.qsize() >= int(qmax * float(cfg.FEED_QUEUE_WARN_FRAC)):
+        if qmax > 0 and self.tick_queue.qsize() >= int(
+            qmax * float(cfg.FEED_QUEUE_WARN_FRAC)
+        ):
             if (now_m - self._last_queue_alert_mono) >= 60.0:
                 self._last_queue_alert_mono = now_m
-                msg = f"Tick queue pressure high ({self.tick_queue.qsize()}/{qmax}, dropped={self.dropped_ticks})."
+                msg = (
+                    f"Tick queue pressure high ({self.tick_queue.qsize()}/{qmax}, "
+                    f"dropped={self.dropped_ticks})."
+                )
                 log.warning(msg)
                 self._emit_alert("Feed Queue Pressure", msg, "WARNING")
 
@@ -381,14 +512,17 @@ class UpstoxV3FeedClient:
             self.tick_queue.put_nowait(quote)
             return
 
-        # Queue is full: if this tick belongs to an active open position, shed one stale item to preserve it
-        priority_keys = self._priority_keys_fn() if self._priority_keys_fn is not None else set()
+        # Queue is full: if this tick belongs to an active open position, shed one stale
+        # item to preserve it
+        priority_keys = (
+            self._priority_keys_fn() if self._priority_keys_fn is not None else set()
+        )
         if quote.instrument_key in priority_keys:
             try:
                 self.tick_queue.get_nowait()
                 self.tick_queue.put_nowait(quote)
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("Priority queue shed failed: %s", exc)
         self.dropped_ticks += 1
         if (now_m - self._last_queue_alert_mono) >= 60.0:
             self._last_queue_alert_mono = now_m
@@ -396,8 +530,89 @@ class UpstoxV3FeedClient:
             log.warning(msg)
             self._emit_alert("Feed Ticks Dropped", msg, "CRITICAL")
 
+    async def _stream_ws_session(
+        self,
+        ws: Any,
+        is_market_open_fn: Callable[[], bool],
+        backoff: float,
+        hard_silent_sec: float,
+    ) -> Tuple[float, float]:
+        self._enable_tcp_keepalive(ws)
+        self._ws = ws
+        self.connected = True
+        self.state = "CONNECTED"
+        self.last_error = ""
+        connected_since = time.monotonic()
+        if self._subscribed:
+            await self._send_method_batches(
+                ws, "sub", sorted(self._subscribed), "full", "exp_resub"
+            )
+        log.info("Upstox V3 WS connected (%d keys)", len(self._subscribed))
+        last_frame_mono = time.monotonic()
+
+        while not self._stop_event.is_set() and is_market_open_fn():
+            if backoff > 1.0 and (time.monotonic() - connected_since) >= 10.0:
+                backoff = 1.0
+            try:
+                raw = await asyncio.wait_for(
+                    ws.recv(), timeout=cfg.WATCHDOG_REST_SILENT_SEC
+                )
+            except asyncio.TimeoutError:
+                silent_for = time.monotonic() - last_frame_mono
+                if silent_for >= hard_silent_sec:
+                    raise asyncio.TimeoutError(
+                        f"No WS frames for {silent_for:.0f}s"
+                    ) from None
+                pong_waiter = await ws.ping()
+                await asyncio.wait_for(pong_waiter, timeout=8.0)
+                continue
+
+            last_frame_mono = time.monotonic()
+            if isinstance(raw, bytes):
+                for quote in self.decode_protobuf_frame(raw):
+                    if (not quote.is_snapshot) and (
+                        self.last_tick_ts is None or quote.ts > self.last_tick_ts
+                    ):
+                        self.last_tick_ts = quote.ts
+                    self._enqueue_quote(quote)
+        return connected_since, backoff
+
+    async def _sleep_before_reconnect(
+        self,
+        is_market_open_fn,
+        token_backoff: bool,
+        connected_since: float,
+        backoff: float,
+    ) -> float:
+        if self._stop_event.is_set() or not is_market_open_fn():
+            return backoff
+        if token_backoff:
+            await asyncio.sleep(120.0)
+            return backoff
+        if connected_since > 0.0 and (time.monotonic() - connected_since) >= 10.0:
+            backoff = 1.0
+        jitter = backoff * secrets.SystemRandom().uniform(0.85, 1.15)
+        await asyncio.sleep(jitter)
+        return min(15.0, backoff * 2.0)
+
+    def _handle_token_expired(self, exc: TokenExpiredError) -> None:
+        self.token_expired = True
+        self.state = "TOKEN_EXPIRED"
+        self.last_error = str(exc)
+        log.error("%s — waiting 120s for refreshed token in .env", exc)
+        now_m = time.monotonic()
+        if (now_m - self._last_token_alert_mono) >= 600.0:
+            self._last_token_alert_mono = now_m
+            self._emit_alert(
+                "Upstox Access Token Expired",
+                f"{exc}. Refresh UPSTOX_ACCESS_TOKEN in Core Files/.env.",
+                "CRITICAL",
+            )
+
     async def run_forever(self, is_market_open_fn) -> None:
-        """Connects and streams during active market hours; hibernates cleanly off-hours."""
+        """Connects and streams during active market hours; hibernates cleanly
+        off-hours.
+        """
         import websockets  # Lazy import so offline unit tests need no websocket runtime
 
         backoff = 1.0
@@ -412,7 +627,9 @@ class UpstoxV3FeedClient:
             connected_since = 0.0
             token_backoff = False
             try:
-                self.state = "RECONNECTING" if self.reconnect_count > 0 else "CONNECTING"
+                self.state = (
+                    "RECONNECTING" if self.reconnect_count > 0 else "CONNECTING"
+                )
                 uri = await asyncio.to_thread(self._authorize_ws_url)
                 self.token_expired = False
                 async with websockets.connect(
@@ -425,55 +642,19 @@ class UpstoxV3FeedClient:
                     max_size=2**22,
                     max_queue=2048,
                 ) as ws:
-                    self._enable_tcp_keepalive(ws)
-                    self._ws = ws
-                    self.connected = True
-                    self.state = "CONNECTED"
-                    self.last_error = ""
-                    connected_since = time.monotonic()
-                    if self._subscribed:
-                        await self._send_method_batches(ws, "sub", sorted(self._subscribed), "full", "exp_resub")
-                    log.info("Upstox V3 WS connected (%d keys)", len(self._subscribed))
-                    last_frame_mono = time.monotonic()
-
-                    while not self._stop_event.is_set():
-                        if not is_market_open_fn():
-                            break
-                        if backoff > 1.0 and (time.monotonic() - connected_since) >= 10.0:
-                            backoff = 1.0
-                        try:
-                            raw = await asyncio.wait_for(ws.recv(), timeout=cfg.WATCHDOG_REST_SILENT_SEC)
-                        except asyncio.TimeoutError:
-                            silent_for = time.monotonic() - last_frame_mono
-                            if silent_for >= hard_silent_sec:
-                                raise asyncio.TimeoutError(f"No WS frames for {silent_for:.0f}s")
-                            pong_waiter = await ws.ping()
-                            await asyncio.wait_for(pong_waiter, timeout=8.0)
-                            continue
-
-                        last_frame_mono = time.monotonic()
-                        if isinstance(raw, bytes):
-                            for quote in self.decode_protobuf_frame(raw):
-                                if (not quote.is_snapshot) and (self.last_tick_ts is None or quote.ts > self.last_tick_ts):
-                                    self.last_tick_ts = quote.ts
-                                self._enqueue_quote(quote)
+                    connected_since, backoff = await self._stream_ws_session(
+                        ws, is_market_open_fn, backoff, hard_silent_sec
+                    )
             except TokenExpiredError as exc:
                 token_backoff = True
-                self.token_expired = True
-                self.state = "TOKEN_EXPIRED"
-                self.last_error = str(exc)
-                log.error("%s — waiting 120s for refreshed token in .env", exc)
-                now_m = time.monotonic()
-                if (now_m - self._last_token_alert_mono) >= 600.0:
-                    self._last_token_alert_mono = now_m
-                    self._emit_alert(
-                        "Upstox Access Token Expired",
-                        f"{exc}. Refresh UPSTOX_ACCESS_TOKEN in Core Files/.env.",
-                        "CRITICAL",
-                    )
+                self._handle_token_expired(exc)
             except asyncio.TimeoutError as exc:
                 self.last_error = str(exc) or "silent/ping timeout"
-                log.warning("V3 WS health probe failed (%s); reconnecting in %.1fs", self.last_error, backoff)
+                log.warning(
+                    "V3 WS health probe failed (%s); reconnecting in %.1fs",
+                    self.last_error,
+                    backoff,
+                )
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 log.warning("V3 WS disconnected (%s); retrying in %.1fs", exc, backoff)
@@ -483,15 +664,12 @@ class UpstoxV3FeedClient:
                     self.reconnect_count += 1
                 self.connected = False
                 self._ws = None
-                if not self._stop_event.is_set() and is_market_open_fn() and not token_backoff:
+                if (
+                    not self._stop_event.is_set()
+                    and is_market_open_fn()
+                    and not token_backoff
+                ):
                     self.state = "RECONNECTING"
-            if self._stop_event.is_set() or not is_market_open_fn():
-                continue
-            if token_backoff:
-                await asyncio.sleep(120.0)
-                continue
-            if connected_since > 0.0 and (time.monotonic() - connected_since) >= 10.0:
-                backoff = 1.0
-            jitter = backoff * random.uniform(0.85, 1.15)
-            await asyncio.sleep(jitter)
-            backoff = min(15.0, backoff * 2.0)
+            backoff = await self._sleep_before_reconnect(
+                is_market_open_fn, token_backoff, connected_since, backoff
+            )

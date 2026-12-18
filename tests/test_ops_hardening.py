@@ -1,19 +1,18 @@
 """Focused regression tests for MCX-8501 operational hardening fixes."""
+
 from __future__ import annotations
 
 from datetime import timedelta
 import json
 from pathlib import Path
-import sys
 import tempfile
 import unittest
 
-PKG_DIR = Path(__file__).resolve().parent.parent
-if str(PKG_DIR) not in sys.path:
-    sys.path.insert(0, str(PKG_DIR))
-
 from core import clock
-from dashboard.paper_dashboard import _load_open_shadows_from_file, _read_deduped_alerts_tail
+from dashboard.paper_dashboard import (
+    _load_open_shadows_from_file,
+    _read_deduped_alerts_tail,
+)
 
 
 class TestOpsHardening(unittest.TestCase):
@@ -30,7 +29,11 @@ class TestOpsHardening(unittest.TestCase):
                 "symbol": "CRUDEOIL",
                 "entry_fill": 150.0,
                 "opt_risk_pts": 15.0,
-                "contract": {"trading_symbol": "CRUDEOIL26DEC6000CE", "side": "CE", "lot_size": 100},
+                "contract": {
+                    "trading_symbol": "CRUDEOIL26DEC6000CE",
+                    "side": "CE",
+                    "lot_size": 100,
+                },
             }
             # Stale prior-day file must return [] even if positions is non-empty
             (rdir / "open_shadows.json").write_text(
@@ -52,16 +55,28 @@ class TestOpsHardening(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             apath = Path(td) / "daemon_alerts.jsonl"
             lines = [
-                json.dumps({"ts": "2026-12-11T09:00:00+05:30", "level": "INFO", "title": "Start", "message": "Booted"}),
+                json.dumps(
+                    {
+                        "ts": "2026-12-11T09:00:00+05:30",
+                        "level": "INFO",
+                        "title": "Start",
+                        "message": "Booted",
+                    }
+                ),
             ]
             for i in range(50):
                 lines.append(
-                    json.dumps({
-                        "ts": f"2026-12-11T10:{i:02d}:00+05:30",
-                        "level": "ERROR",
-                        "title": "MCX Watchdog Error",
-                        "message": "AttributeError: module 'core.clock' has no attribute 'is_eia_flatten_time'",
-                    })
+                    json.dumps(
+                        {
+                            "ts": f"2026-12-11T10:{i:02d}:00+05:30",
+                            "level": "ERROR",
+                            "title": "MCX Watchdog Error",
+                            "message": (
+                                "AttributeError: module 'core.clock' has no attribute "
+                                "'is_eia_flatten_time'"
+                            ),
+                        }
+                    )
                 )
             apath.write_text("\n".join(lines) + "\n", encoding="utf-8")
             deduped = _read_deduped_alerts_tail(apath, limit=10)

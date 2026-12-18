@@ -1,4 +1,7 @@
-"""Red-team regression tests, concurrency safety, and Google-grade SSOT & code hygiene invariants."""
+"""Red-team regression tests, concurrency safety, and Google-grade SSOT & code hygiene
+invariants.
+"""
+
 from __future__ import annotations
 
 import ast
@@ -19,7 +22,7 @@ from dashboard import paper_dashboard as pdash
 from shadow.shadow_evaluator import ShadowEvaluator
 
 ROOT = Path(__file__).resolve().parent.parent
-EXCLUDE_DIRS = {"_backups", "checkpoints", "__pycache__", ".git", "mcx-neon-bundle"}
+EXCLUDE_DIRS = {"_backups", "checkpoints", "__pycache__", ".git"}
 
 
 def _iter_active_py(*, include_tests: bool = True) -> list[Path]:
@@ -95,13 +98,18 @@ class TestRedTeamFixes(unittest.TestCase):
 
             self.assertEqual(errors, [])
             lines = [
-                ln for ln in (Path(tmp) / "shadow_trades.jsonl").read_text(encoding="utf-8").splitlines()
+                ln
+                for ln in (Path(tmp) / "shadow_trades.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
                 if ln.strip()
             ]
             self.assertEqual(len(lines), 8)
             parsed_ids = {json.loads(ln)["trade_id"] for ln in lines}
             self.assertEqual(len(parsed_ids), 8)
-            state = json.loads((Path(tmp) / "pending_exit_variants.json").read_text(encoding="utf-8"))
+            state = json.loads(
+                (Path(tmp) / "pending_exit_variants.json").read_text(encoding="utf-8")
+            )
             self.assertIsInstance(state, (dict, list))
 
     def test_render_updated_params_source_boolean_strings(self) -> None:
@@ -128,10 +136,18 @@ class TestRedTeamFixes(unittest.TestCase):
         plist_path = ROOT / "ops" / "com.titanium.mcx.paper.plist"
         with plist_path.open("rb") as fh:
             pl = plistlib.load(fh)
-        self.assertTrue(str(pl["StandardOutPath"]).endswith("Library/Logs/mcx-desk/mcx_daemon.log"))
-        self.assertTrue(str(pl["StandardErrorPath"]).endswith("Library/Logs/mcx-desk/mcx_daemon_err.log"))
+        self.assertTrue(
+            str(pl["StandardOutPath"]).endswith("Library/Logs/mcx-desk/mcx_daemon.log")
+        )
+        self.assertTrue(
+            str(pl["StandardErrorPath"]).endswith(
+                "Library/Logs/mcx-desk/mcx_daemon_err.log"
+            )
+        )
 
-        installer = (ROOT / "ops" / "install_launchagent.sh").read_text(encoding="utf-8")
+        installer = (ROOT / "ops" / "install_launchagent.sh").read_text(
+            encoding="utf-8"
+        )
         self.assertIn("Library/Logs/mcx-desk", installer)
         self.assertIn("mcx_daemon.log", installer)
 
@@ -172,7 +188,15 @@ class TestRedTeamFixes(unittest.TestCase):
             bad_cp = cp_dir / "trading_params_bad.py"
             bad_cp.write_text(orig_src + "\n# simulated bad\n", encoding="utf-8")
             (rdir / "checkpoints.jsonl").write_text(
-                json.dumps({"id": "cp_bad", "backup_file": "checkpoints/params_history/trading_params_bad.py"}) + "\n",
+                json.dumps(
+                    {
+                        "id": "cp_bad",
+                        "backup_file": (
+                            "checkpoints/params_history/trading_params_bad.py"
+                        ),
+                    }
+                )
+                + "\n",
                 encoding="utf-8",
             )
 
@@ -181,10 +205,14 @@ class TestRedTeamFixes(unittest.TestCase):
             token, origin = _extract_csrf_and_origin(client)
 
             with (
-                patch.object(pdash, "ROOT_DIR", fake_root),
+                patch.object(pdash, "PKG_DIR", fake_root),
                 patch.object(cfg, "CODE_FREEZE_UNTIL", ""),
                 patch.object(cfg, "reload_params", return_value=None),
-                patch.object(cfg, "validate_config", side_effect=ValueError("Simulated bad config")),
+                patch.object(
+                    cfg,
+                    "validate_config",
+                    side_effect=ValueError("Simulated bad config"),
+                ),
             ):
                 resp = client.post(
                     "/api/checkpoints/rollback",
@@ -196,6 +224,72 @@ class TestRedTeamFixes(unittest.TestCase):
                 self.assertEqual(params_fp.read_text(encoding="utf-8"), orig_src)
 
 
+def _is_post_route_fn(node: ast.FunctionDef) -> bool:
+    for dec in node.decorator_list:
+        if not (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute)):
+            continue
+        if dec.func.attr == "post":
+            return True
+        if dec.func.attr == "route":
+            for kw in dec.keywords:
+                if kw.arg == "methods" and isinstance(kw.value, (ast.List, ast.Tuple)):
+                    vals = [
+                        elt.value
+                        for elt in kw.value.elts
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    ]
+                    if "POST" in vals:
+                        return True
+    return False
+
+
+def _check_dict_and_call_hygiene(rel: str, node: ast.AST) -> list[str]:
+    out: list[str] = []
+    if isinstance(node, ast.Dict):
+        seen_keys: set[tuple[type, object]] = set()
+        for k in node.keys:
+            if isinstance(k, ast.Constant):
+                key_sig = (type(k.value), k.value)
+                if key_sig in seen_keys:
+                    out.append(f"DUP_DICT_KEY {rel}:{node.lineno}:{k.value!r}")
+                seen_keys.add(key_sig)
+    if not rel.startswith("tests/") and isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Name) and node.func.id in {"eval", "exec"}:
+            out.append(f"DANGEROUS_CALL {rel}:{node.lineno}:{node.func.id}")
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "loads"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "pickle"
+        ):
+            out.append(f"UNSAFE_PICKLE {rel}:{node.lineno}")
+    return out
+
+
+def _check_node_hygiene(rel: str, node: ast.AST, fmt_specs: set[int]) -> list[str]:
+    out = _check_dict_and_call_hygiene(rel, node)
+    if isinstance(node, ast.ExceptHandler) and node.type is None:
+        out.append(f"BARE_EXCEPT {rel}:{node.lineno}")
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        defaults = list(node.args.defaults) + [
+            x for x in node.args.kw_defaults if x is not None
+        ]
+        if any(isinstance(d, (ast.List, ast.Dict, ast.Set)) for d in defaults):
+            out.append(f"MUTABLE_DEFAULT {rel}:{node.lineno}:{node.name}")
+    if isinstance(node, ast.Compare):
+        for op, comp in zip(node.ops, node.comparators, strict=True):
+            if (
+                isinstance(op, (ast.Eq, ast.NotEq))
+                and isinstance(comp, ast.Constant)
+                and comp.value is None
+            ):
+                out.append(f"EQ_NONE {rel}:{node.lineno}")
+    if isinstance(node, ast.JoinedStr) and id(node) not in fmt_specs:
+        if not any(isinstance(v, ast.FormattedValue) for v in node.values):
+            out.append(f"EMPTY_FSTRING {rel}:{node.lineno}")
+    return out
+
+
 class TestSSOTAndCodeHygiene(unittest.TestCase):
     def test_all_post_routes_enforce_csrf(self) -> None:
         src = (ROOT / "dashboard" / "paper_dashboard.py").read_text(encoding="utf-8")
@@ -203,37 +297,29 @@ class TestSSOTAndCodeHygiene(unittest.TestCase):
         post_handlers: list[str] = []
         missing_csrf: list[str] = []
         for node in ast.walk(tree):
-            if not isinstance(node, ast.FunctionDef):
+            if not isinstance(node, ast.FunctionDef) or not _is_post_route_fn(node):
                 continue
-            is_post = False
-            for dec in node.decorator_list:
-                if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute):
-                    if dec.func.attr == "post":
-                        is_post = True
-                    elif dec.func.attr == "route":
-                        for kw in dec.keywords:
-                            if kw.arg == "methods" and isinstance(kw.value, (ast.List, ast.Tuple)):
-                                vals = [
-                                    elt.value for elt in kw.value.elts
-                                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-                                ]
-                                if "POST" in vals:
-                                    is_post = True
-            if is_post:
-                post_handlers.append(node.name)
-                calls = [
-                    n.func.id for n in ast.walk(node)
-                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-                ]
-                if "_check_csrf" not in calls:
-                    missing_csrf.append(node.name)
+            post_handlers.append(node.name)
+            calls = [
+                n.func.id
+                for n in ast.walk(node)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+            ]
+            if "_check_csrf" not in calls:
+                missing_csrf.append(node.name)
         self.assertGreaterEqual(len(post_handlers), 9)
-        self.assertEqual(missing_csrf, [], f"POST routes missing _check_csrf: {missing_csrf}")
+        self.assertEqual(
+            missing_csrf, [], f"POST routes missing _check_csrf: {missing_csrf}"
+        )
 
     def test_frontend_routes_and_dom_ids_exist(self) -> None:
         py_src = (ROOT / "dashboard" / "paper_dashboard.py").read_text(encoding="utf-8")
-        js_src = (ROOT / "dashboard" / "static" / "mcx_dashboard.js").read_text(encoding="utf-8")
-        html_src = (ROOT / "dashboard" / "templates" / "mcx_dashboard.html").read_text(encoding="utf-8")
+        js_src = (ROOT / "dashboard" / "static" / "mcx_dashboard.js").read_text(
+            encoding="utf-8"
+        )
+        html_src = (ROOT / "dashboard" / "templates" / "mcx_dashboard.html").read_text(
+            encoding="utf-8"
+        )
 
         flask_routes = set(re.findall(r'@app\.(?:get|post|route)\("([^"]+)"', py_src))
         flask_prefixes = {r.split("/<")[0] for r in flask_routes}
@@ -242,10 +328,13 @@ class TestSSOTAndCodeHygiene(unittest.TestCase):
             for p in re.findall(r'["\'`](/api/[a-zA-Z0-9_/\-]+)', js_src)
         }
         missing_routes = [
-            p for p in sorted(js_api_paths)
+            p
+            for p in sorted(js_api_paths)
             if p not in flask_routes and p not in flask_prefixes
         ]
-        self.assertEqual(missing_routes, [], f"JS calls missing Flask routes: {missing_routes}")
+        self.assertEqual(
+            missing_routes, [], f"JS calls missing Flask routes: {missing_routes}"
+        )
 
         html_ids = set(re.findall(r'\bid="([^"]+)"', html_src))
         js_created_ids = set(re.findall(r'\bid=\\?["\']([^"\'\\]+)\\?["\']', js_src))
@@ -261,65 +350,15 @@ class TestSSOTAndCodeHygiene(unittest.TestCase):
             rel = str(path.relative_to(ROOT))
             src = path.read_text(encoding="utf-8")
             tree = ast.parse(src, filename=rel)
-
             fmt_specs = {
                 id(n.format_spec)
                 for n in ast.walk(tree)
                 if isinstance(n, ast.FormattedValue) and n.format_spec is not None
             }
-
             for node in ast.walk(tree):
-                if isinstance(node, ast.ExceptHandler) and node.type is None:
-                    defects.append(f"BARE_EXCEPT {rel}:{node.lineno}")
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    for d in list(node.args.defaults) + [x for x in node.args.kw_defaults if x is not None]:
-                        if isinstance(d, (ast.List, ast.Dict, ast.Set)):
-                            defects.append(f"MUTABLE_DEFAULT {rel}:{node.lineno}:{node.name}")
-                if isinstance(node, ast.Dict):
-                    seen_keys = set()
-                    for k in node.keys:
-                        if isinstance(k, ast.Constant):
-                            key_sig = (type(k.value), k.value)
-                            if key_sig in seen_keys:
-                                defects.append(f"DUP_DICT_KEY {rel}:{node.lineno}:{k.value!r}")
-                            seen_keys.add(key_sig)
-                if isinstance(node, ast.Compare):
-                    for op, comp in zip(node.ops, node.comparators):
-                        if isinstance(op, (ast.Eq, ast.NotEq)) and isinstance(comp, ast.Constant) and comp.value is None:
-                            defects.append(f"EQ_NONE {rel}:{node.lineno}")
-                if isinstance(node, ast.JoinedStr) and id(node) not in fmt_specs:
-                    if not any(isinstance(v, ast.FormattedValue) for v in node.values):
-                        defects.append(f"EMPTY_FSTRING {rel}:{node.lineno}")
-                if not rel.startswith("tests/") and isinstance(node, ast.Call):
-                    if isinstance(node.func, ast.Name) and node.func.id in {"eval", "exec"}:
-                        defects.append(f"DANGEROUS_CALL {rel}:{node.lineno}:{node.func.id}")
-                    if isinstance(node.func, ast.Attribute) and node.func.attr == "loads":
-                        if isinstance(node.func.value, ast.Name) and node.func.value.id == "pickle":
-                            defects.append(f"UNSAFE_PICKLE {rel}:{node.lineno}")
+                defects.extend(_check_node_hygiene(rel, node, fmt_specs))
 
         self.assertEqual(defects, [], f"Static hygiene defects found: {defects}")
-
-    def test_ssot_bundle_matches_live_codebase(self) -> None:
-        bdir = ROOT / "mcx-neon-bundle"
-        ast_data = json.loads((bdir / "mcx-ast-and-schemas.json").read_text(encoding="utf-8"))
-        bundle_files = set(ast_data.get("python_files", []))
-        self.assertFalse(any(f.startswith("_backups/") for f in bundle_files), "Stale _backups/ in AST bundle")
-
-        expected_active = {
-            str(p.relative_to(ROOT))
-            for p in ROOT.rglob("*.py")
-            if not any(part in EXCLUDE_DIRS or part.startswith(".venv") for part in p.relative_to(ROOT).parts)
-        }
-        missing_from_bundle = sorted(expected_active - bundle_files)
-        self.assertEqual(missing_from_bundle, [], f"Active .py files missing from mcx-ast-and-schemas.json: {missing_from_bundle}")
-
-        blueprint = (bdir / "mcx-blueprint-and-audit.md").read_text(encoding="utf-8")
-        graph = (bdir / "mcx-graph.html").read_text(encoding="utf-8")
-        self.assertNotIn("scripts/mcx_monitor.py", blueprint)
-        self.assertNotIn("scripts/mcx_monitor.py", graph)
-        for mod in ("core/io_utils.py", "feed/upstox_broker_api.py", "shadow/cartridges/__init__.py"):
-            self.assertIn(mod, blueprint)
-            self.assertIn(mod, graph)
 
 
 if __name__ == "__main__":

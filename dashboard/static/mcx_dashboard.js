@@ -42,6 +42,9 @@
     VWAP_RECLAIM_REV: "VWAP Reclaim",
     EMA_PULLBACK_5M: "EMA Pullback",
     EMA_PULLBACK: "EMA Pullback",
+    INTRABAR_EMA_PB: "Intrabar EMA Pullback",
+    INTRABAR_DONCHIAN: "Intrabar Breakout",
+    INTRABAR_PDHL: "Intrabar Prior Day H/L",
     FAILED_BO_REV: "Failed Breakout Reversal",
   };
 
@@ -51,6 +54,7 @@
     EXIT_OFI_PROFIT_LOCK: "Flow Profit Lock",
     EXIT_GREEN_SHIELD: "Green Shield",
     EXIT_RUNG1_FLOOR: "Rung 1 Floor",
+    EXIT_RUNG15_FLOOR: "Rung 1.5 Floor",
     EXIT_RUNG2_FLOOR: "Rung 2 Floor",
     EXIT_RUNG3_TARGET: "Rung 3 Target",
     EXIT_WIDE_TRAIL: "Wide Runner Trail",
@@ -71,24 +75,12 @@
   };
 
   const GATE_LABELS = {
-    OVEREXTENDED: "Chasing Breakout",
-    VWAP_EXTENDED: "Extended from VWAP",
-    LUNCH_CHOP: "Lunch Hour Chop",
-    LOW_EFFICIENCY: "Choppy Price Flow",
-    ADX_EXHAUSTION: "Exhausted Trend",
     EVAPORATING_BID: "Thin Bid Book",
-    SPOOFED_BOOK: "Spoofed Depth",
     OPT_BELOW_ATP: "Below Avg Price",
   };
 
   const GATE_DESCRIPTIONS = {
-    OVEREXTENDED: "Blocks entries when price already stretched far from recent breakout level.",
-    VWAP_EXTENDED: "Blocks entries extended too far above/below intraday VWAP.",
-    LUNCH_CHOP: "Avoids low-volume midday chop where breakouts tend to whipsaw.",
-    LOW_EFFICIENCY: "Skips noisy, overlapping candles with low directional efficiency.",
-    ADX_EXHAUSTION: "Blocks late trend entries when ADX signals overextended momentum.",
     EVAPORATING_BID: "Avoids thin bid books where slippage on exit would spike.",
-    SPOOFED_BOOK: "Detects imbalanced/spoofed L2 depth before filling.",
     OPT_BELOW_ATP: "Avoids buying options trading below their intraday average traded price.",
     DAILY_LOSS_CAP: "Hard risk guardrail stopping entries once daily loss limit is hit.",
     MAX_DAILY_TRADES: "Hard cap on maximum trades allowed per lane in one session.",
@@ -125,10 +117,40 @@
   let activeShadowFilterMode = "ALL";
   let activeActionLane = "";
   let activeActionUrgency = "ALL";
+  let activeAdvisorScope = "CURRENT";
+  let activeAdvisorDateFrom = "";
   let cachedShadowPayload = null;
   let cachedActionPayload = null;
   let renderedActionCards = [];
   let activeWorkbenchFocus = null;
+
+  function buildAdvisorQuery(lane) {
+    const params = new URLSearchParams();
+    if (lane) params.set("lane", lane);
+    params.set("scope", activeAdvisorScope || "CURRENT");
+    if (activeAdvisorScope === "FROM_DATE" && activeAdvisorDateFrom) {
+      params.set("date_from", activeAdvisorDateFrom);
+    }
+    const q = params.toString();
+    return q ? `?${q}` : "";
+  }
+
+  function syncEvalScopeUI(effectiveDate = "") {
+    if (effectiveDate && !activeAdvisorDateFrom) activeAdvisorDateFrom = effectiveDate;
+    ["#shadowEvalScopePills", "#actionEvalScopePills"].forEach((sel) => {
+      document.querySelectorAll(`${sel} .seg-btn`).forEach((b) => {
+        b.classList.toggle("active", b.dataset.evalscope === activeAdvisorScope);
+      });
+    });
+    ["shadowEvalDateFrom", "actionEvalDateFrom"].forEach((id) => {
+      const inp = $(id);
+      if (!inp) return;
+      inp.classList.toggle("hidden", activeAdvisorScope !== "FROM_DATE");
+      if (activeAdvisorDateFrom && inp.value !== activeAdvisorDateFrom) {
+        inp.value = activeAdvisorDateFrom;
+      }
+    });
+  }
 
   // Trades reactive in-memory filter state (0ms instant filtering)
   let allTradesCache = [];
@@ -161,6 +183,7 @@
   let cachedGatePayload = null;
 
   let lastAdvisorSyncKey = null;
+  let lastOrdersSyncKey = null;
   let lastTradesSyncKey = null;
   let lastPreviewHash = "";
   let lastPreviewPayloadKey = "";
@@ -353,7 +376,7 @@
   function applyTradePreset(patch) {
     resetTradeFilters(false);
     Object.assign(tradeFilters, patch);
-    if (tradeFilters.qview === "V4") tradeFilters.version = "v4.0";
+    if (tradeFilters.qview === "V4") tradeFilters.version = (state && state.strategy_version) || "v4.1";
     syncTradeFilterUI();
     switchTab("trades");
     renderFilteredTrades();
@@ -531,7 +554,7 @@
     const hadState = Boolean(state);
     const wasFrozen = hadState ? isFreezeActive() : null;
     state = st;
-    $("versionBadge").textContent = st.strategy_version || "v4.0";
+    $("versionBadge").textContent = st.strategy_version || "v4.1";
     $("clockText").textContent = `${fmtTime(st.server_ts)} IST`;
 
     // Live Observation Freeze sync & automatic unlock on IST day rollover
@@ -546,17 +569,27 @@
       }
     }
 
-    // Live auto-refresh whenever trades.jsonl / shadow_trades.jsonl / shadow_strategies.jsonl changes
+    // Live auto-refresh whenever trades.jsonl / shadow_trades.jsonl / orders / open positions change
     const syncKey = st.advisor_sync_key || "";
+    const ordersSyncKey = st.orders_sync_key || "";
+    let ordersReloadQueued = false;
     if (syncKey && syncKey !== lastAdvisorSyncKey) {
       const hadPrev = lastAdvisorSyncKey !== null;
       lastAdvisorSyncKey = syncKey;
       loadActionPlan(true);
       loadShadowLab(true);
       if (hadPrev) {
-        if (activeTab === "live") loadOrders();
-        if (activeTab === "trades") loadJournal(true);
+        ordersReloadQueued = true;
+        loadOrders();
+        loadJournal(true);
         if (activeTab === "analytics") loadPerformance();
+      }
+    }
+    if (ordersSyncKey && ordersSyncKey !== lastOrdersSyncKey) {
+      const hadPrevOrders = lastOrdersSyncKey !== null;
+      lastOrdersSyncKey = ordersSyncKey;
+      if (hadPrevOrders && !ordersReloadQueued) {
+        loadOrders();
       }
     }
 
@@ -1017,6 +1050,7 @@
         });
       });
     }
+    syncOpenOrdersFromState(openPos);
 
     // Market Radar (12 Columns — Full Microstructure Telemetry + Outside-Window Dimming)
     const radar = st.radar || [];
@@ -1130,6 +1164,58 @@
   // =========================================================================
   // TAB 1: TODAY'S TRADES (1 CONSOLIDATED ROW PER TRADE — 12 COLUMNS)
   // =========================================================================
+  function buildOpenOrderRowFromPosition(p) {
+    const unr = p.unrealized_inr != null ? Number(p.unrealized_inr) : null;
+    const entryChg = Math.round(Number(p.entry_charges_inr || 0) * 100) / 100;
+    const netUnr = unr != null ? Math.round((unr - entryChg) * 100) / 100 : null;
+    const pos1r = Number(p.position_1r_inr || 0);
+    const liveNetR = netUnr != null && pos1r > 0 ? Math.round((netUnr / pos1r) * 100) / 100 : null;
+    return {
+      kind: "OPEN",
+      trade_id: p.trade_id,
+      lane: p.lane,
+      symbol: p.symbol,
+      trading_symbol: p.trading_symbol || p.symbol,
+      side: p.side,
+      setup_reason: p.setup_reason,
+      lots: Number(p.lots || 0),
+      lot_size: Number(p.lot_size || 0),
+      ts: p.entry_ts || "",
+      entry_ts: p.entry_ts || "",
+      exit_ts: null,
+      entry_fill: Number(p.entry_fill || 0),
+      exit_fill: Number(p.live_bid ?? p.entry_fill ?? 0),
+      charges_inr: entryChg,
+      net_pnl_inr: netUnr,
+      gross_pnl_inr: unr,
+      position_1r_inr: pos1r,
+      net_r: liveNetR,
+      current_opt_sl: p.current_opt_sl,
+      exit_stage: p.exit_stage,
+      mfe_r: p.mfe_r,
+      mae_r: p.mae_r,
+      bars_held: p.bars_held,
+      exit_reason: null,
+      state: "OPEN",
+      is_open: true,
+    };
+  }
+
+  function syncOpenOrdersFromState(openPos) {
+    const nonOpen = (lastOrdersCache || []).filter((o) => o && o.kind !== "OPEN" && !o.is_open);
+    const closedIds = new Set(
+      nonOpen
+        .filter((o) => o.kind === "CLOSED" && o.trade_id)
+        .map((o) => String(o.trade_id))
+    );
+    const liveOpenRows = (openPos || [])
+      .filter((p) => p && (!p.trade_id || !closedIds.has(String(p.trade_id))))
+      .map(buildOpenOrderRowFromPosition)
+      .sort((a, b) => String(b.ts || "").localeCompare(String(a.ts || "")));
+    lastOrdersCache = liveOpenRows.concat(nonOpen);
+    renderOrders();
+  }
+
   function renderOrders() {
     const rows = lastOrdersCache.filter((o) => {
       if (activeOrderLane !== "ALL" && o.lane !== activeOrderLane) return false;
@@ -1235,7 +1321,11 @@
     try {
       const rows = await apiJson("/api/orders");
       lastOrdersCache = rows || [];
-      renderOrders();
+      if (state && Array.isArray(state.open_positions)) {
+        syncOpenOrdersFromState(state.open_positions);
+      } else {
+        renderOrders();
+      }
     } catch (_) {}
   }
 
@@ -1375,7 +1465,7 @@
     const stg = String(t.exit_stage || "").toUpperCase();
     if (qv === "WIN") return net > 0;
     if (qv === "LOSS") return net <= 0;
-    if (qv === "TARGET") return er === "EXIT_PROFIT_TARGET";
+    if (qv === "TARGET") return er === "EXIT_RUNG3_TARGET" || er === "EXIT_PROFIT_TARGET";
     if (qv === "NET_1R") return nr >= 1.0;
     if (qv === "NET_2R") return nr >= 2.0;
     if (qv === "MFE_1R") return mfe >= 1.0;
@@ -1384,7 +1474,7 @@
     if (qv === "TIME_DEAD") return er === "EXIT_STALL_TIME" || er === "EXIT_DEAD_TRADE";
     if (qv === "GIVEBACK_05") return mfe >= 0.5 && (mfe - nr) >= 0.5;
     if (qv === "GREEN_TO_RED") return mfe >= 0.5 && net <= 0;
-    if (qv === "GREEN_SHIELD") return er === "EXIT_GREEN_SHIELD";
+    if (qv === "GREEN_SHIELD") return er === "EXIT_RUNG1_FLOOR" || er === "EXIT_RUNG2_FLOOR" || er === "EXIT_GREEN_SHIELD";
     if (qv === "V4") return String(t.strategy_version || "").startsWith("v4");
     return true;
   }
@@ -1401,8 +1491,8 @@
     TIME_DEAD: "Time / Dead",
     GIVEBACK_05: "Giveback ≥0.5R",
     GREEN_TO_RED: "Green → Red",
-    GREEN_SHIELD: "Green Shield",
-    V4: "v4.0 Clean",
+    GREEN_SHIELD: "Profit Floor",
+    V4: "v4.1 Clean",
   };
 
   function filterTradesList(trades, opts = {}) {
@@ -1970,7 +2060,7 @@
     try {
       const trades = await apiJson("/api/trades?limit=0");
       allTradesCache = trades || [];
-      lastTradesSyncKey = curSync;
+      lastTradesSyncKey = (state && state.advisor_sync_key) || lastAdvisorSyncKey || curSync;
       renderFacetCounts();
       syncTradeFilterUI();
       renderFilteredTrades();
@@ -2168,10 +2258,9 @@
   function buildEdgeGroups(trades, dim) {
     if (dim === "by_stage") {
       const stageDefs = [
-        { key: "STAGE3_PROFIT_TARGET", label: "Stage 3 · Profit Target", items: [] },
-        { key: "STAGE2_UNIFIED_TRAIL", label: "Stage 2 · Unified Trail", items: [] },
-        { key: "STAGE2_OFI_LOCK", label: "Stage 2 · OFI Lock", items: [] },
-        { key: "STAGE1_GREEN_SHIELD", label: "Stage 1 · Green Shield", items: [] },
+        { key: "RUNG_3", label: "Rung 3 · Hard Target", items: [] },
+        { key: "RUNG_2", label: "Rung 2 · Profit Floor", items: [] },
+        { key: "RUNG_1", label: "Rung 1 · Breakeven Lock", items: [] },
         { key: "OPEN_RISK", label: "Stage 0 · Open Risk (SL / Time Cut)", items: [] },
       ];
       const byKey = new Map(stageDefs.map((d) => [d.key, d]));
@@ -2406,7 +2495,7 @@
 
   async function loadPerformance() {
     try {
-      const curVer = (state && state.strategy_version) || "v4.0";
+      const curVer = (state && state.strategy_version) || "v4.1";
       const portQs = gonogoVersionScope === "CURRENT" ? `?version=${encodeURIComponent(curVer)}` : "";
       const [data, trades] = await Promise.all([apiJson(`/api/portfolio${portQs}`), apiJson("/api/trades?limit=0")]);
       if (Array.isArray(trades)) allTradesCache = trades;
@@ -2500,19 +2589,19 @@
   // =========================================================================
   function renderShadowLab(data) {
     if (!data) return;
+    syncEvalScopeUI(data.effective_from_date || "");
 
     const vMeta = data.exit_variant_meta || {};
     const pC = Object.entries(data.pillar_c || {});
     const fMap = data.filter_action || {};
     const pBAll = Object.entries(data.pillar_b || {});
-    const pA = Object.entries(data.pillar_a || {});
     const gov = data.filter_governance || {};
     const auditRows = Array.isArray(gov.filter_audit) ? gov.filter_audit : [];
     if (Array.isArray(gov.alerts)) renderFilterAlertBanner(gov.alerts);
 
     const ghostMode = (fn) => fMap[fn] || (fn.startsWith("RISK_") ? "RISK" : "RETIRED");
 
-    // Compute 4-KPI Shadow Verdict Strip (prefer clean v4.0 governance audit when available)
+    // Compute 4-KPI Shadow Verdict Strip
     let liveFilterSaved = 0;
     let liveFilterBlocks = 0;
     let shadowPromoteSaved = 0;
@@ -2557,18 +2646,11 @@
     });
     const hasPairedReplays = pC.some(([vid, v]) => vid !== "V0_BASELINE" && Number(v.count || 0) > 0);
 
-    let bestStrat = null;
-    let bestEarlyStrat = null;
-    pA.forEach(([tag, s]) => {
-      const net = Number(s.net_pnl_inr || 0);
-      const n = Number(s.trades || 0);
-      const lbl = tag.replaceAll("_", " ");
-      if (n >= 10 && net > 0 && (!bestStrat || net > bestStrat.net)) {
-        bestStrat = { label: lbl, net, n };
-      } else if (n > 0 && net > 0 && (!bestEarlyStrat || net > bestEarlyStrat.net)) {
-        bestEarlyStrat = { label: lbl, net, n };
-      }
-    });
+    const evalScope = String(data.evaluation_scope || "CURRENT").toUpperCase();
+    const evalN = Number(data.evaluated_trades_count || 0);
+    const totalN = Number(data.total_trades_count || evalN);
+    const scopeLabel = evalScope === "CURRENT" ? "Current Build" : evalScope === "FROM_DATE" ? `From ${data.effective_from_date || "—"}` : "All History";
+    const scopeSub = evalScope === "CURRENT" ? `${data.active_checkpoint || "Active build"} · ${evalN}/${totalN} trades` : `${evalN} of ${totalN} closed trades`;
 
     const openShCount = (state && state.open_shadows ? state.open_shadows.length : 0);
     const liveExitTrackers = pC.reduce((a, [vid, v]) => a + (vid === "V0_BASELINE" ? 0 : Number(v.tracking || 0)), 0);
@@ -2584,20 +2666,16 @@
       [
         "Best Paired Exit Rule",
         bestExit ? fmtInr(bestExit.delta, true) : hasPairedReplays ? "Active Exit Leads" : "—",
-        bestExit ? `${bestExit.label} (${bestExit.n} paired trades)` : hasPairedReplays ? "No alternative beats active exit yet" : "Collecting paired replays",
+        bestExit ? `${bestExit.label} (${bestExit.n} paired trades)` : hasPairedReplays ? "Classic 3-Rung matches baseline" : "Collecting paired replays",
         bestExit ? "pos" : hasPairedReplays ? "pos" : "muted",
         bestExit || hasPairedReplays ? "accent-green" : "accent-blue",
       ],
       [
-        "Top Parallel Strategy",
-        bestStrat ? fmtInr(bestStrat.net, true) : pA.length ? "Collecting" : "—",
-        bestStrat
-          ? `${bestStrat.label} (${bestStrat.n} trades)`
-          : bestEarlyStrat
-          ? `Best early: ${bestEarlyStrat.label} (${fmtInr(bestEarlyStrat.net, true)} · ${bestEarlyStrat.n}t)`
-          : "Need 10+ trades & positive P&L",
-        bestStrat ? "pos" : "muted",
-        bestStrat ? "accent-green" : "accent-amber",
+        "Evaluation Scope",
+        scopeLabel,
+        scopeSub,
+        "accent-blue",
+        "accent-blue",
       ],
       [
         "Active Shadow Trackers",
@@ -2643,9 +2721,11 @@
       const m = vMeta[vid] || {};
       const v = (data.pillar_c || {})[vid] || {};
       const isBase = vid === "V0_BASELINE";
-      const fields = isBase
-        ? ["unified_stage1_trigger_r", "unified_stage2_start_r", "unified_hard_target_r"]
-        : (m.target_fields || []);
+      const fields = (m.target_fields && m.target_fields.length)
+        ? m.target_fields
+        : isBase
+        ? ["rung1_arm_r", "rung2_arm_r", "rung3_target_r"]
+        : [];
       if (!fields.length) return;
       const delta = Number(v.delta_vs_baseline || 0);
       const cnt = Number(v.count || 0);
@@ -2902,49 +2982,11 @@
       });
     });
 
-    // Parallel Test Strategies (Direct Settings Focus — zero drill-down clutter)
-    $("pillarABody").innerHTML = pA.length
-      ? pA
-          .map(([tag, s]) => {
-            const cnt = Number(s.trades || 0);
-            const lbl = tag.replaceAll("_", " ");
-            return `
-        <tr class="clickable" data-strat-tag="${esc(tag)}" title="Open ${esc(lbl)} lab toggle in Settings">
-          <td><strong>${esc(lbl)}</strong></td>
-          <td class="muted">${esc(LANE_SHORT[s.lane] || s.lane)}</td>
-          <td class="num">${cnt}</td>
-          <td class="num">${fmtNum(s.win_rate_pct, 1)}%</td>
-          <td class="num">${fmtNum(s.profit_factor, 2)}</td>
-          <td class="num ${pnlCls(s.avg_r)}">${fmtNum(s.avg_r, 2)}R</td>
-          <td class="num ${pnlCls(s.net_pnl_inr)}"><strong>${fmtInr(s.net_pnl_inr, true)}</strong></td>
-        </tr>`;
-          })
-          .join("")
-      : `<tr><td colspan="7" class="empty-cell">No parallel test strategy trades closed yet.</td></tr>`;
-
-    document.querySelectorAll("[data-strat-tag]").forEach((tr) => {
-      tr.addEventListener("click", () => {
-        const tag = tr.dataset.stratTag;
-        const toggleKey = String(tag || "").toUpperCase().includes("FULL_DAY")
-          ? "SHADOW_MCX_FULL_DAY_ENABLED"
-          : "SHADOW_STRATEGY_LAB_ENABLED";
-        openSettingsWithFocus({
-          action: "KEEP",
-          scope: "Test Strategy",
-          subject: String(tag || "").replaceAll("_", " "),
-          headline: `${String(tag || "").replaceAll("_", " ")} · Lab Toggle`,
-          rule_summary: `Manage ${toggleKey} in Global Settings.`,
-          workbench_section: "global",
-          target_fields: [toggleKey],
-          changes: [],
-        });
-      });
-    });
   }
 
   async function loadShadowLab(silent = false) {
     try {
-      const qs = activeShadowLane ? `?lane=${encodeURIComponent(activeShadowLane)}` : "";
+      const qs = buildAdvisorQuery(activeShadowLane);
       cachedShadowPayload = await apiJson(`/api/advisor${qs}`);
       renderShadowLab(cachedShadowPayload);
     } catch (err) {
@@ -2967,6 +3009,30 @@
       btn.classList.add("active");
       activeShadowFilterMode = btn.dataset.fmode;
       renderShadowLab(cachedShadowPayload);
+    });
+  });
+
+  function setAdvisorEvalScope(newScope, newDate = "") {
+    activeAdvisorScope = newScope || "CURRENT";
+    if (newDate) activeAdvisorDateFrom = newDate;
+    if (activeAdvisorScope === "FROM_DATE" && !activeAdvisorDateFrom) {
+      activeAdvisorDateFrom = (cachedActionPayload && cachedActionPayload.effective_from_date) || (cachedShadowPayload && cachedShadowPayload.effective_from_date) || currentServerDate();
+    }
+    syncEvalScopeUI();
+    loadShadowLab(true);
+    loadActionPlan();
+  }
+
+  ["#shadowEvalScopePills", "#actionEvalScopePills"].forEach((sel) => {
+    document.querySelectorAll(`${sel} .seg-btn`).forEach((btn) => {
+      btn.addEventListener("click", () => setAdvisorEvalScope(btn.dataset.evalscope));
+    });
+  });
+  ["shadowEvalDateFrom", "actionEvalDateFrom"].forEach((id) => {
+    const inp = $(id);
+    if (!inp) return;
+    inp.addEventListener("change", () => {
+      if (inp.value) setAdvisorEvalScope("FROM_DATE", inp.value);
     });
   });
 
@@ -3017,6 +3083,19 @@
       });
 
     renderedActionCards = cards;
+    syncEvalScopeUI(data.effective_from_date || "");
+    const scopePill = $("advisorScopePill");
+    if (scopePill) {
+      const sc = String(data.evaluation_scope || "CURRENT").toUpperCase();
+      const evN = Number(data.evaluated_trades_count || 0);
+      const totN = Number(data.total_trades_count || evN);
+      scopePill.textContent = sc === "CURRENT"
+        ? `Current Build · ${evN}/${totN} trades`
+        : sc === "FROM_DATE"
+        ? `From ${data.effective_from_date || "—"} · ${evN}/${totN} trades`
+        : `All History · ${evN} trades`;
+      scopePill.title = data.active_checkpoint ? `Active checkpoint: ${data.active_checkpoint}` : "";
+    }
     $("advisorCountPill").textContent = `${cards.length} items`;
     $("advisorCardsGrid").innerHTML = cards.length
       ? cards
@@ -3246,8 +3325,6 @@
   }
 
   const QB_HUMAN_TOKENS = {
-    OFI_EARLY_IGNITION: "Order-Flow Ignition",
-    OFI_IGNITION: "Order-Flow Ignition",
     DONCHIAN_5M: "5m Breakout",
     DONCHIAN_15M: "15m Breakout",
     PDHL_5M: "Prior Day High/Low",
@@ -3255,9 +3332,17 @@
     VWAP_RECLAIM_REV: "VWAP Reclaim",
     EMA_PULLBACK_5M: "EMA Pullback",
     EMA_PULLBACK: "EMA Pullback",
+    INTRABAR_EMA_PB: "Intrabar EMA Pullback",
+    INTRABAR_DONCHIAN: "Intrabar Breakout",
+    INTRABAR_PDHL: "Intrabar Prior Day H/L",
     FAILED_BO_REV: "Failed Breakout Reversal",
-    STAGE1_GREEN_SHIELD: "Green Shield",
-    EXIT_GREEN_SHIELD: "Green Shield",
+    RUNG_3: "Rung 3 Target",
+    RUNG_2: "Rung 2 Floor",
+    RUNG_1: "Rung 1 Breakeven",
+    EXIT_RUNG3_TARGET: "Rung 3 Target",
+    EXIT_RUNG2_FLOOR: "Rung 2 Floor",
+    EXIT_RUNG1_FLOOR: "Rung 1 Floor",
+    EXIT_RUNG15_FLOOR: "Rung 1.5 Floor",
     EXIT_STALL_TIME: "Stall Time Exit",
     EXIT_DEAD_TRADE: "Dead Trade Exit",
     EXIT_OPT_SL: "Option Stop",
@@ -3265,11 +3350,9 @@
     EXIT_PROFIT_TARGET: "Profit Target",
     EXIT_PROFIT_LOCK: "Profit Lock",
     V0_BASELINE: "V0 Active",
-    V1_LOOSE_TRAIL: "V1 Loose Trail",
-    V2_WIDE_RUNNER: "V2 Wide Runner",
-    V3_BREAKEVEN_LOCK: "V3 Breakeven Lock",
-    V4_FIXED_2R: "V4 Fixed 2R",
-    V5_NO_TRAIL_EOD: "V5 No Trail EOD",
+    V1_CLASSIC_3RUNG: "V1 Classic 3-Rung",
+    V2_CRUDE_TIGHT_3RUNG: "V2 Crude Compressed 3-Rung",
+    V3_RUNG15_LOCK: "V3 Rung 1.5 Lock (0.85R → +0.45R)",
     RISK_CONSEC_LOSS_PAUSE: "Consecutive Loss Pause",
     RISK_MAX_DAILY_TRADES: "Max Daily Trades Cap",
     RISK_SLOT_FULL: "Max Concurrent Slots",
@@ -3278,11 +3361,6 @@
     RISK_SYMBOL_ALREADY_OPEN: "Symbol Already Open",
     OPT_BELOW_ATP: "Below Avg Price",
     EVAPORATING_BID: "Thin Bid Book",
-    LOW_EFFICIENCY: "Choppy Price Flow",
-    VWAP_EXTENDED: "Extended from VWAP",
-    NSE_OFI_EARLY_IGNITION: "NSE Order-Flow Ignition (Shadow)",
-    MCX_NG_VWAP_SWEEP: "NatGas VWAP Sweep (Shadow)",
-    MCX_COIL_IGNITION: "MCX Coil Ignition (Shadow)",
   };
 
   const QB_STATUS_PILLS = {
@@ -3621,13 +3699,13 @@
       ? `Stall Time (${st.trades}t): ${st.wins}W · <span class="neg">${fmtInr(st.net_pnl_inr, true)}</span>`
       : "No major exit friction detected";
 
-    // Card 4: Regime Divergence, MFE Capture & Worst Tail
+    // Card 4: Market Split (NSE vs MCX), MFE Capture & Worst Tail
     const useRoll = (rd.nse_n || 0) + (rd.mcx_n || 0) === 0;
     const regObj = useRoll ? rdRoll : rd;
     const regTag = useRoll ? "Cum" : "Today";
     const regLine = (regObj.nse_n || 0) + (regObj.mcx_n || 0) > 0
-      ? `V5 No-Trail (${regTag}): NSE <strong class="${pnlCls(regObj.nse_v5_delta_inr)}">${fmtInr(regObj.nse_v5_delta_inr, true)}</strong> · MCX <strong class="${pnlCls(regObj.mcx_v5_delta_inr)}">${fmtInr(regObj.mcx_v5_delta_inr, true)}</strong>`
-      : "Collecting paired V5 vs Active exit replays";
+      ? `Market Split (${regTag}): NSE <strong class="${pnlCls(regObj.nse_net_inr)}">${fmtInr(regObj.nse_net_inr, true)}</strong> (${regObj.nse_n || 0}t) · MCX <strong class="${pnlCls(regObj.mcx_net_inr)}">${fmtInr(regObj.mcx_net_inr, true)}</strong> (${regObj.mcx_n || 0}t)`
+      : "Collecting NSE vs MCX session trades";
     const capLine = lanes.length
       ? lanes
           .map((lc) => {
@@ -3985,7 +4063,7 @@
 
   async function loadActionPlan(silent = false) {
     try {
-      const qs = activeActionLane ? `?lane=${encodeURIComponent(activeActionLane)}` : "";
+      const qs = buildAdvisorQuery(activeActionLane);
       cachedActionPayload = await apiJson(`/api/advisor${qs}`);
       renderActionPlan(cachedActionPayload);
     } catch (err) {
@@ -4231,9 +4309,7 @@
     MCX_NATGAS_MORNING_CAP_RS: "NatGas Morning Cap (₹)",
     PROFIT_LOCK_CONFIRM_TICKS: "Profit-Lock Confirm Ticks",
     OPT_STOP_DEEP_BREACH_R: "Deep SL Bypass (R)",
-    SHADOW_STRATEGY_LAB_ENABLED: "Parallel Test Strategies",
     SHADOW_GHOST_LAB_ENABLED: "Filter Impact Tracker",
-    SHADOW_MCX_FULL_DAY_ENABLED: "MCX Full-Day Session Test",
   };
 
   let activeFreezeUntil = "";
@@ -4794,6 +4870,9 @@
         )
         .join("");
 
+      const wbTargetsBlock = $("wb-targets");
+      const nseUsesUnified = Boolean(p.use_unified_exit_by_profile && p.use_unified_exit_by_profile.NSE_STOCK);
+      if (wbTargetsBlock) wbTargetsBlock.classList.toggle("hidden", !nseUsesUnified);
       $("wbTargetsGrid").innerHTML = Object.entries(p.symbol_hard_target_pts || {})
         .map(
           ([sym, pts]) => `
@@ -5053,19 +5132,33 @@
     refreshOnce();
   });
 
+  const STANDBY_POLL_MS = 60000;
+  const REALTIME_WATCHDOG_CHECK_MS = 5000;
+  const REALTIME_STALE_MS = 8000;
+
   let inFlightState = false;
   let sseWatchdogTimer = null;
+  let standbyPollTimer = null;
   let lastSseAt = 0;
+  let transportMode = "IDLE"; // "IDLE" | "REALTIME" | "STANDBY"
+  let pendingRenderState = null;
+  let renderRafId = null;
 
-  async function refreshOnce() {
-    if (inFlightState) return;
-    inFlightState = true;
-    try {
-      const st = await apiJson("/api/state");
-      renderState(st);
-    } catch (_) {
-    } finally {
-      inFlightState = false;
+  function scheduleRenderState(st) {
+    pendingRenderState = st;
+    if (renderRafId !== null) return;
+    renderRafId = requestAnimationFrame(() => {
+      renderRafId = null;
+      const next = pendingRenderState;
+      pendingRenderState = null;
+      if (next) renderState(next);
+    });
+  }
+
+  function stopStandbyPoll() {
+    if (standbyPollTimer) {
+      clearTimeout(standbyPollTimer);
+      standbyPollTimer = null;
     }
   }
 
@@ -5078,28 +5171,83 @@
       clearInterval(sseWatchdogTimer);
       sseWatchdogTimer = null;
     }
+    stopStandbyPoll();
+    transportMode = "IDLE";
+  }
+
+  function scheduleStandbyPoll() {
+    stopStandbyPoll();
+    if (document.hidden) return;
+    standbyPollTimer = setTimeout(async () => {
+      standbyPollTimer = null;
+      if (document.hidden) return;
+      await refreshOnce();
+    }, STANDBY_POLL_MS);
+  }
+
+  function syncTransportMode(st) {
+    const feedPill = $("feedPill");
+    if (document.hidden) {
+      stopLiveStream();
+      return;
+    }
+    const isClosed = Boolean(st && st.market_closed);
+    if (isClosed) {
+      if (feedPill) feedPill.title = "Standby mode — minimal resources (60s market-open check)";
+      if (transportMode !== "STANDBY" || es) {
+        stopLiveStream();
+        transportMode = "STANDBY";
+      }
+      scheduleStandbyPoll();
+      return;
+    }
+    if (feedPill) feedPill.title = "Realtime SSE stream active during market hours";
+    stopStandbyPoll();
+    if (transportMode !== "REALTIME" || !es) {
+      connectStream();
+    }
+  }
+
+  async function refreshOnce() {
+    if (inFlightState) return;
+    inFlightState = true;
+    try {
+      const st = await apiJson("/api/state");
+      renderState(st);
+      syncTransportMode(st);
+    } catch (_) {
+      if (!document.hidden && transportMode === "STANDBY") {
+        scheduleStandbyPoll();
+      }
+    } finally {
+      inFlightState = false;
+    }
   }
 
   function connectStream() {
     if (document.hidden) return;
     stopLiveStream();
+    transportMode = "REALTIME";
     lastSseAt = Date.now();
     es = new EventSource("/api/stream");
     es.onmessage = (ev) => {
       lastSseAt = Date.now();
       try {
         const st = JSON.parse(ev.data);
-        renderState(st);
-        } catch (_) {}
+        scheduleRenderState(st);
+        if (st && st.market_closed) {
+          syncTransportMode(st);
+        }
+      } catch (_) {}
     };
     es.onerror = () => {};
     sseWatchdogTimer = setInterval(() => {
-      if (document.hidden) return;
-      if (Date.now() - lastSseAt > 12000) {
+      if (document.hidden || transportMode !== "REALTIME") return;
+      if (Date.now() - lastSseAt > REALTIME_STALE_MS) {
         refreshOnce();
-        connectStream();
+        if (transportMode === "REALTIME") connectStream();
       }
-    }, 6000);
+    }, REALTIME_WATCHDOG_CHECK_MS);
   }
 
   window.addEventListener("pagehide", stopLiveStream);
@@ -5108,17 +5256,14 @@
       stopLiveStream();
     } else {
       refreshOnce();
-      connectStream();
     }
   });
   window.addEventListener("online", () => {
     refreshOnce();
-    connectStream();
   });
 
   // Initial bootstrap (pre-load trades cache so Cmd+K recent trades & facets work immediately)
   refreshOnce();
   loadOrders();
   loadJournal(true);
-  connectStream();
 })();

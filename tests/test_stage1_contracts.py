@@ -1,15 +1,11 @@
-"""Stage 1 Unit Tests — SSOT Config Validation & Core Model Contracts (stdlib unittest)."""
+"""Stage 1 Unit Tests — SSOT Config Validation & Core Model Contracts (stdlib unittest).
+"""
+
 from __future__ import annotations
 
 from dataclasses import replace
 from datetime import date, datetime
-from pathlib import Path
-import sys
 import unittest
-
-PKG_DIR = Path(__file__).resolve().parent.parent
-if str(PKG_DIR) not in sys.path:
-    sys.path.insert(0, str(PKG_DIR))
 
 from core import config as cfg
 from core import models as m
@@ -24,9 +20,10 @@ class TestStage1Contracts(unittest.TestCase):
         self.assertTrue(cfg.PROFILES["CRUDEOIL"].paper_only)
         self.assertTrue(cfg.PROFILES["NATGASMINI"].paper_only)
         self.assertTrue(cfg.PROFILES["NSE_STOCK"].paper_only)
-        self.assertEqual(len(cfg.SHADOW_VARIANTS), 2)
-        self.assertEqual(len(cfg.SHADOW_STRATEGIES), 0)
-        self.assertEqual(set(cfg.SHADOW_STRATEGIES_BY_PROFILE.keys()), {"CRUDEOIL", "NATGASMINI", "NSE_STOCK"})
+        self.assertEqual(len(cfg.SHADOW_VARIANTS), 4)
+        self.assertFalse(hasattr(cfg, "SHADOW_STRATEGIES"))
+        self.assertFalse(hasattr(cfg, "SHADOW_STRATEGIES_BY_PROFILE"))
+        self.assertFalse(hasattr(cfg, "SHADOW_STRATEGY_LAB_ENABLED"))
         self.assertEqual(len(cfg.STOCK_UNIVERSE), 9)
         for purged in ("TMPV", "AXISBANK", "SBIN", "HAL", "HINDALCO", "TCS"):
             self.assertNotIn(purged, cfg.STOCK_UNIVERSE)
@@ -45,37 +42,61 @@ class TestStage1Contracts(unittest.TestCase):
 
     def test_shadow_variant_cap_enforced(self) -> None:
         too_many = dict(cfg.SHADOW_VARIANTS)
-        for i in range(2, 9):
-            too_many[f"V{i}_EXTRA"] = {"mode": "FIXED_TARGET", "target_r": 2.0 + 0.5 * i}
+        for i in range(3, 10):
+            too_many[f"V{i}_EXTRA"] = {
+                "mode": "FIXED_TARGET",
+                "target_r": 2.0 + 0.5 * i,
+            }
         with self.assertRaisesRegex(cfg.ConfigValidationError, "1..8"):
             cfg.validate_config(shadow_variants=too_many)
 
     def test_non_monotonic_three_rung_rejected(self) -> None:
-        bad_r1 = replace(cfg.PROFILES["NSE_STOCK"], rung1_floor_r=0.65, rung1_arm_r=0.60)
+        bad_r1 = replace(
+            cfg.PROFILES["NSE_STOCK"], rung1_floor_r=0.65, rung1_arm_r=0.60
+        )
         with self.assertRaisesRegex(cfg.ConfigValidationError, "3-rung"):
             cfg.validate_config(profiles={"NSE_STOCK": bad_r1})
 
-        bad_r3 = replace(cfg.PROFILES["CRUDEOIL"], rung2_arm_r=1.90, rung3_target_r=1.85)
+        bad_r3 = replace(
+            cfg.PROFILES["CRUDEOIL"], rung2_arm_r=1.90, rung3_target_r=1.85
+        )
         with self.assertRaisesRegex(cfg.ConfigValidationError, "3-rung"):
             cfg.validate_config(profiles={"CRUDEOIL": bad_r3})
 
-        bad_floor = replace(cfg.PROFILES["NSE_STOCK"], rung1_floor_r=0.80, rung2_floor_r=0.75)
+        bad_floor = replace(
+            cfg.PROFILES["NSE_STOCK"], rung1_floor_r=0.80, rung2_floor_r=0.75
+        )
         with self.assertRaisesRegex(cfg.ConfigValidationError, "3-rung|floor"):
             cfg.validate_config(profiles={"NSE_STOCK": bad_floor})
 
     def test_invalid_risk_bounds_rejected(self) -> None:
-        bad_risk = replace(cfg.PROFILES["NSE_STOCK"], min_trade_risk_rs=3500.0, max_trade_risk_rs=3200.0)
+        bad_risk = replace(
+            cfg.PROFILES["NSE_STOCK"],
+            min_trade_risk_rs=3500.0,
+            max_trade_risk_rs=3200.0,
+        )
         with self.assertRaisesRegex(cfg.ConfigValidationError, "risk bounds"):
             cfg.validate_config(profiles={"NSE_STOCK": bad_risk})
 
     def test_invalid_time_and_ema_bounds_rejected(self) -> None:
-        bad_time = replace(cfg.PROFILES["CRUDEOIL"], entry_start_hhmm=2200, entry_end_hhmm=1700)
+        bad_time = replace(
+            cfg.PROFILES["CRUDEOIL"], entry_start_hhmm=2200, entry_end_hhmm=1700
+        )
         with self.assertRaisesRegex(cfg.ConfigValidationError, "entry_start"):
             cfg.validate_config(profiles={"CRUDEOIL": bad_time})
 
         bad_ema = replace(cfg.PROFILES["NSE_STOCK"], ema_fast=21, ema_slow=9)
         with self.assertRaisesRegex(cfg.ConfigValidationError, "ema_fast"):
             cfg.validate_config(profiles={"NSE_STOCK": bad_ema})
+
+    def test_invalid_allowed_setups_rejected(self) -> None:
+        empty_setups = replace(cfg.PROFILES["NSE_STOCK"], allowed_setups=())
+        with self.assertRaisesRegex(cfg.ConfigValidationError, "allowed_setups"):
+            cfg.validate_config(profiles={"NSE_STOCK": empty_setups})
+
+        bad_setup = replace(cfg.PROFILES["NSE_STOCK"], allowed_setups=("UNKNOWN_SETUP",))
+        with self.assertRaisesRegex(cfg.ConfigValidationError, "UNKNOWN_SETUP"):
+            cfg.validate_config(profiles={"NSE_STOCK": bad_setup})
 
     def test_models_quote_and_position_properties(self) -> None:
         q = m.Quote(

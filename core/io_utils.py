@@ -1,14 +1,66 @@
 """Atomic file persistence and thread-safe per-path locked JSONL append utilities."""
+
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
+import subprocess
 import threading
-from typing import Any, Dict
+from typing import Any, Dict, Optional, Sequence
+import urllib.parse
+import urllib.request
 
 _LOCK_REGISTRY_GUARD = threading.Lock()
 _PATH_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _assert_https_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"Refusing non-HTTPS URL scheme: {parsed.scheme!r}")
+    return url
+
+
+def https_request(
+    url: str,
+    *,
+    data: Any = None,
+    headers: Optional[Dict[str, str]] = None,
+    method: Optional[str] = None,
+) -> urllib.request.Request:
+    """Builds a urllib Request after validating the URL uses the https:// scheme."""
+    _assert_https_url(url)
+    return urllib.request.Request(  # noqa: S310
+        url,
+        data=data,
+        headers=headers or {},
+        method=method,
+    )
+
+
+def https_urlopen(req: Any, *, timeout: float = 15.0) -> Any:
+    """Opens an HTTPS URL after validating the scheme (blocks file:// or custom
+    schemes).
+    """
+    raw_url = req.full_url if hasattr(req, "full_url") else str(req)
+    _assert_https_url(raw_url)
+    return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310
+
+
+def spawn_detached_process(
+    cmd: Sequence[str], cwd: Optional[str] = None
+) -> subprocess.Popen[bytes]:
+    """Spawns a detached background process with stdio redirected to DEVNULL."""
+    return subprocess.Popen(  # noqa: S603
+        list(cmd),
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
 
 
 def get_path_lock(path: Path) -> threading.Lock:
@@ -29,7 +81,9 @@ def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> P
     """Atomically writes text via sibling temp file -> flush -> fsync -> os.replace."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp_path = (
+        target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
     lock = get_path_lock(target)
     with lock:
         try:
@@ -49,10 +103,14 @@ def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> P
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> Path:
-    """Atomically writes binary bytes via sibling temp file -> flush -> fsync -> os.replace."""
+    """Atomically writes binary bytes via sibling temp file -> flush -> fsync ->
+    os.replace.
+    """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp_path = (
+        target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
     lock = get_path_lock(target)
     with lock:
         try:
@@ -73,7 +131,11 @@ def atomic_write_bytes(path: Path, data: bytes) -> Path:
 
 def atomic_write_json(path: Path, payload: Any, *, indent: int = 2) -> Path:
     """Atomically writes JSON via sibling temp file -> flush -> fsync -> os.replace."""
-    text = json.dumps(payload, indent=indent, default=lambda v: v.isoformat() if hasattr(v, "isoformat") else str(v))
+    text = json.dumps(
+        payload,
+        indent=indent,
+        default=lambda v: v.isoformat() if hasattr(v, "isoformat") else str(v),
+    )
     return atomic_write_text(path, text, encoding="utf-8")
 
 
@@ -90,3 +152,100 @@ def append_jsonl_locked(path: Path, record: Any, *, fsync: bool = False) -> Path
             if fsync:
                 os.fsync(fh.fileno())
     return target
+
+
+def build_state_snapshot_tail(
+    open_positions: list[Any],
+    open_shadows: list[Any],
+    lane_status: dict[str, Any],
+    cfg_mod: Any,
+) -> dict[str, Any]:
+    """Builds the shared trailing state snapshot fields for daemon and standalone
+    dashboard.
+    """
+    return {
+        "open_positions": open_positions,
+        "open_shadows_count": len(open_shadows),
+        "open_shadows": open_shadows,
+        "lane_pnl": {k: v["day_pnl_inr"] for k, v in lane_status.items()},
+        "lane_status": lane_status,
+        "filter_action": dict(cfg_mod.FILTER_ACTION),
+        "filter_action_by_profile": dict(cfg_mod.FILTER_ACTION_BY_PROFILE),
+        "unified_exit_by_profile": {
+            k: p.use_unified_exit for k, p in cfg_mod.PROFILES.items()
+        },
+    }
+
+
+def default_radar_row(
+    symbol: str,
+    profile_key: str,
+    lane: str,
+    exchange: str,
+    timeframe_min: int,
+    gate_proximity: str,
+    *,
+    include_fut_oi: bool = False,
+) -> dict[str, Any]:
+    """Builds a neutral standby/warmup radar row for daemon and dashboard."""
+    row: dict[str, Any] = {
+        "symbol": symbol,
+        "profile_key": profile_key,
+        "lane": lane,
+        "exchange": exchange,
+        "timeframe_min": timeframe_min,
+        "ltp": 0.0,
+        "chg_pct": None,
+        "vwap": 0.0,
+        "atp": 0.0,
+        "vwap_bias": "FLAT",
+        "ema_bias": "FLAT",
+        "rs_vs_nifty_pct": None,
+        "ofi_z": 0.0,
+        "micro_skew": 0.0,
+        "tape_delta_60s": 0.0,
+        "oi_delta_5m": 0.0,
+    }
+    if include_fut_oi:
+        row["fut_oi_delta_15m"] = None
+        row["oi_regime"] = None
+    row.update(
+        {
+            "er_13": 0.0,
+            "adx14": 0.0,
+            "atr14": 0.0,
+            "bars_count": 0,
+            "gate_proximity": gate_proximity,
+        }
+    )
+    return row
+
+
+def default_ticker_row(symbol: str, label: str, exchange: str) -> dict[str, Any]:
+    """Builds a neutral standby ticker row for daemon and dashboard."""
+    return {
+        "symbol": symbol,
+        "label": label,
+        "exchange": exchange,
+        "ltp": 0.0,
+        "chg_pct": None,
+        "vwap": 0.0,
+        "ema_bias": "FLAT",
+    }
+
+
+def run_dashboard_server(app: Any, host: str, port: int) -> None:
+    """Starts the Flask paper dashboard with standard threaded settings."""
+    app.run(
+        host=host,
+        port=port,
+        debug=False,
+        use_reloader=False,
+        threaded=True,
+    )
+
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 "
+    "Safari/537.36"
+)

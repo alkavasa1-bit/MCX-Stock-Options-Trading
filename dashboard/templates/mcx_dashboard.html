@@ -15,7 +15,7 @@
       <div class="brand-group">
         <span class="brand-dot" id="brandDot"></span>
         <span class="brand-title">Options Paper Desk</span>
-        <span class="pill pill-blue" id="versionBadge">v4.0</span>
+        <span class="pill pill-blue" id="versionBadge">v4.1</span>
         <span class="pill pill-muted" id="sessionPhasePill">Standby</span>
       </div>
 
@@ -335,7 +335,7 @@
               <button class="chip-btn" data-qview="TIME_DEAD" title="Cut by Stall Time or Dead Trade exit before hitting SL">Time / Dead</button>
               <button class="chip-btn" data-qview="GIVEBACK_05" title="Peak MFE &ge; +0.5R and gave back &ge; 0.5R from peak">Giveback &ge;0.5R</button>
               <button class="chip-btn" data-qview="GREEN_TO_RED" title="Reached &ge; +0.5R profit intraday then closed flat or red">Green &rarr; Red</button>
-              <button class="chip-btn" data-qview="GREEN_SHIELD" title="Exited on Stage 1 Green Shield (breakeven lock)">Green Shield</button>
+              <button class="chip-btn" data-qview="GREEN_SHIELD" title="Exited on Rung 1 / Rung 2 profit floor (or legacy Green Shield)">Profit Floor</button>
             </div>
           </div>
         </div>
@@ -461,7 +461,7 @@
           <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 12px">
             <p class="card-desc" style="margin:0">Every lane is graded against 5 promotion gates once it reaches 50 trades: 50+ trades, Profit Factor &ge; 1.35, Win% &ge; 42%, Expectancy &ge; +0.15R, Fee Drag &le; 15%. Verdicts appear only after 50 trades. Click any lane row to filter Edge Explorer below.</p>
             <div class="seg-group" id="gonogoVersionFilter">
-              <button class="seg-btn active" data-gver="CURRENT">v4.0 Only</button>
+              <button class="seg-btn active" data-gver="CURRENT">v4.1 Only</button>
               <button class="seg-btn" data-gver="ALL">All Versions</button>
             </div>
           </div>
@@ -513,7 +513,7 @@
                 <button class="seg-btn active" data-escope="ALL">All</button>
                 <button class="seg-btn" data-escope="7D">7D</button>
                 <button class="seg-btn" data-escope="30D">30D</button>
-                <button class="seg-btn" data-escope="V4">v4.0</button>
+                <button class="seg-btn" data-escope="V4">v4.1</button>
               </div>
             </div>
           </div>
@@ -567,6 +567,15 @@
             </div>
           </div>
           <div class="filter-cluster">
+            <span class="cluster-lbl">Eval Scope</span>
+            <div class="seg-group" id="shadowEvalScopePills">
+              <button class="seg-btn active" data-evalscope="CURRENT" title="Evaluate only trades from the active checkpoint build">Current Build</button>
+              <button class="seg-btn" data-evalscope="FROM_DATE" title="Evaluate trades on or after the chosen date">From Date</button>
+              <button class="seg-btn" data-evalscope="ALL" title="Evaluate entire trade history including legacy builds">All History</button>
+            </div>
+            <input type="date" class="input-sm hidden" id="shadowEvalDateFrom" aria-label="Shadow evaluation start date" />
+          </div>
+          <div class="filter-cluster">
             <span class="cluster-lbl">Filter Mode</span>
             <div class="seg-group" id="shadowFilterModePills">
               <button class="seg-btn active" data-fmode="ALL">All</button>
@@ -617,7 +626,7 @@
             <h2>1. Alternative Exit Rules (Paired Replay)</h2>
             <p class="card-desc">Every exit rule is compared strictly against your active exit on the exact same uncensored trades. Click any editable rule to open its parameters in Settings.</p>
           </div>
-          <span class="pill pill-muted" id="pillarCCountPill">6 rules</span>
+          <span class="pill pill-muted" id="pillarCCountPill">2 rules</span>
         </div>
         <div class="table-wrap">
           <table class="data-table">
@@ -667,33 +676,8 @@
       <div class="card section-card">
         <div class="card-head">
           <div>
-            <h2>3. Parallel Test Strategies</h2>
-            <p class="card-desc">Alternative entry setups running in the background on live ticks without risking paper capital. Click any row to open its lab toggle in Settings.</p>
-          </div>
-        </div>
-        <div class="table-wrap scroll-y-sm">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Test Strategy</th>
-                <th>Lane</th>
-                <th class="num">Trades</th>
-                <th class="num">Win %</th>
-                <th class="num">PF</th>
-                <th class="num">Avg R</th>
-                <th class="num">Net P&amp;L</th>
-              </tr>
-            </thead>
-            <tbody id="pillarABody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="card section-card">
-        <div class="card-head">
-          <div>
-            <h2>Active Test Positions</h2>
-            <p class="card-desc">Background parallel strategies and blocked-filter trackers currently open.</p>
+            <h2>Active Ghost Trackers</h2>
+            <p class="card-desc">Blocked-filter ghost positions currently tracking live option bids.</p>
           </div>
           <span class="pill pill-muted" id="openShadowsPill">0 open</span>
         </div>
@@ -734,6 +718,15 @@
             </div>
           </div>
           <div class="filter-cluster">
+            <span class="cluster-lbl">Eval Scope</span>
+            <div class="seg-group" id="actionEvalScopePills">
+              <button class="seg-btn active" data-evalscope="CURRENT" title="Evaluate only trades from the active checkpoint build">Current Build</button>
+              <button class="seg-btn" data-evalscope="FROM_DATE" title="Evaluate trades on or after the chosen date">From Date</button>
+              <button class="seg-btn" data-evalscope="ALL" title="Evaluate entire trade history including legacy builds">All History</button>
+            </div>
+            <input type="date" class="input-sm hidden" id="actionEvalDateFrom" aria-label="Action Plan evaluation start date" />
+          </div>
+          <div class="filter-cluster">
             <span class="cluster-lbl">Lane</span>
             <div class="seg-group" id="actionLaneFilter">
               <button class="seg-btn active" data-lane="">All Lanes</button>
@@ -750,9 +743,12 @@
         <div class="card-head">
           <div>
             <h2>Action Plan — What to Change, Keep, or Watch</h2>
-            <p class="card-desc">Sorted by urgency. Auto-updates after every closed trade or anomaly with exact Current &rarr; Update To values.</p>
+            <p class="card-desc">Sorted by urgency. Evaluates your selected checkpoint or date window with exact Current &rarr; Update To values.</p>
           </div>
-          <span class="pill pill-muted" id="advisorCountPill">0 items</span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="pill pill-blue" id="advisorScopePill">Current Build</span>
+            <span class="pill pill-muted" id="advisorCountPill">0 items</span>
+          </div>
         </div>
         <div class="advisor-grid" id="advisorCardsGrid"></div>
       </div>

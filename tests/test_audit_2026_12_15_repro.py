@@ -1,7 +1,8 @@
-"""Standalone read-only reproduction suite for Audit_2026-12-15.md (DEFECT-01 .. DEFECT-22).
+"""Standalone read-only reproduction suite for Audit_2026-12-15.md (DEFECT-01 ..
+DEFECT-22).
 
-Compatible with both `pytest tests/test_audit_2026_12_15_repro.py -v --tb=short`
-and `.venv/bin/python -m unittest tests/test_audit_2026_12_15_repro.py -v`.
+Compatible with both `pytest tests/test_audit_2026_12_15_repro.py -v --tb=short` and
+`.venv/bin/python -m unittest tests/test_audit_2026_12_15_repro.py -v`.
 
 Each test asserts the *correct* expected invariant:
 - FAIL  => Defect is 100% reproduced on current production code.
@@ -9,17 +10,19 @@ Each test asserts the *correct* expected invariant:
 - ERROR => Test harness bug (must be zero).
 
 Strictly isolated: uses tempfile.TemporaryDirectory(), unittest.mock.patch, and Flask
-test_client(); mutates zero production files, configs, reports/, cache/, or existing tests.
+test_client(); mutates zero production files, configs, reports/, cache/, or existing
+tests.
 """
+
 from __future__ import annotations
 
+import ast
 import asyncio
 from datetime import date, datetime, timedelta, timezone
 import io
 import json
 from pathlib import Path
 import re
-import sys
 import tempfile
 import threading
 import time
@@ -27,10 +30,6 @@ from typing import Any, Dict, List
 import unittest
 from unittest.mock import patch
 import urllib.request
-
-ROOT_DIR = Path(__file__).resolve().parent.parent
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
 
 from core import clock
 from core import config as cfg
@@ -47,6 +46,8 @@ from feed.upstox_broker_api import UpstoxBrokerAPI
 from feed.v3_feed import UpstoxV3FeedClient
 from shadow.shadow_evaluator import _PendingExitVariant
 from shadow.shadow_lab import ShadowPosition, ShadowStrategyLab
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
 
 
 def _sample_contract(
@@ -141,15 +142,22 @@ class TestAudit20261215Repro(unittest.TestCase):
                 exit_reason="EXIT_TARGET",
             )
 
-            with patch.object(pm, "_append_closed_trade", side_effect=OSError("Simulated crash before trades.jsonl")):
+            with patch.object(
+                pm,
+                "_append_closed_trade",
+                side_effect=OSError("Simulated crash before trades.jsonl"),
+            ):
                 with self.assertRaises(OSError):
                     pm.close_position(pos.trade_id, exit_fill)
 
-            persisted = json.loads((tmp_path / "open_positions.json").read_text(encoding="utf-8"))
+            persisted = json.loads(
+                (tmp_path / "open_positions.json").read_text(encoding="utf-8")
+            )
             self.assertIn(
                 pos.trade_id,
                 persisted,
-                "DEFECT-01: close_position() erased open_positions.json BEFORE appending to trades.jsonl; "
+                "DEFECT-01: close_position() erased open_positions.json BEFORE "
+                "appending to trades.jsonl; "
                 "crash between them drops the trade from both stores.",
             )
 
@@ -162,21 +170,19 @@ class TestAudit20261215Repro(unittest.TestCase):
             resolver = InstrumentResolver(cache_dir=tmp_path)
             today = date(2026, 4, 15)
 
-            class _FakeResp(io.BytesIO):
-                def __enter__(self):
-                    return self
-
-                def __exit__(self, *args):
-                    return False
-
-            with patch.object(urllib.request, "urlopen", return_value=_FakeResp(b"NOT_VALID_GZIP_BYTES")):
-                with self.assertRaises(Exception):
+            with patch.object(
+                urllib.request,
+                "urlopen",
+                return_value=io.BytesIO(b"NOT_VALID_GZIP_BYTES"),
+            ):
+                with self.assertRaises(RuntimeError):
                     resolver.refresh_bod_master(today=today)
 
             cache_file = tmp_path / f"bod_complete_{today.isoformat()}.json.gz"
             self.assertFalse(
                 cache_file.exists(),
-                f"DEFECT-02: refresh_bod_master() persisted unvalidated corrupt bytes to {cache_file.name} "
+                "DEFECT-02: refresh_bod_master() persisted unvalidated corrupt bytes "
+                f"to {cache_file.name} "
                 "before verifying gzip/JSON integrity.",
             )
 
@@ -187,16 +193,19 @@ class TestAudit20261215Repro(unittest.TestCase):
         orig_src = (ROOT_DIR / "trading_params.py").read_text(encoding="utf-8")
         with self.assertRaises(
             ValueError,
-            msg="DEFECT-03: _render_updated_params_source() accepted float('nan') and passed ast.parse() as identifier 'nan'.",
+            msg= (
+                "DEFECT-03: _render_updated_params_source() accepted float('nan') and "
+                "passed ast.parse() as identifier 'nan'."
+            ),
         ):
-            pdash._render_updated_params_source(orig_src, {"scalars": {"OPT_STOP_DEEP_BREACH_R": float("nan")}})
+            pdash._render_updated_params_source(
+                orig_src, {"scalars": {"OPT_STOP_DEEP_BREACH_R": float("nan")}}
+            )
 
     # -------------------------------------------------------------------------
     # DEFECT-04: Snapshot quote (is_snapshot=True) must not update feed.last_tick_ts
     # -------------------------------------------------------------------------
     def test_defect_04_snapshot_quote_must_not_reset_last_tick_ts(self) -> None:
-        import feed.v3_feed as v3_mod
-
         q: asyncio.Queue = asyncio.Queue()
         feed = UpstoxV3FeedClient(q)
         snap_ts = datetime(2026, 4, 15, 11, 0, tzinfo=clock.IST)
@@ -239,7 +248,9 @@ class TestAudit20261215Repro(unittest.TestCase):
         import websockets
 
         with (
-            patch.object(feed, "_authorize_ws_url", return_value="wss://fake.local/feed"),
+            patch.object(
+                feed, "_authorize_ws_url", return_value="wss://fake.local/feed"
+            ),
             patch.object(feed, "decode_protobuf_frame", return_value=[snap_quote]),
             patch.object(websockets, "connect", return_value=_FakeConnectCM()),
         ):
@@ -247,7 +258,8 @@ class TestAudit20261215Repro(unittest.TestCase):
 
         self.assertIsNone(
             feed.last_tick_ts,
-            "DEFECT-04: Reconnect initial_feed snapshot (is_snapshot=True) overwrote feed.last_tick_ts, "
+            "DEFECT-04: Reconnect initial_feed snapshot (is_snapshot=True) overwrote "
+            "feed.last_tick_ts, "
             "defeating the 30s feed-stale circuit breaker.",
         )
 
@@ -259,19 +271,39 @@ class TestAudit20261215Repro(unittest.TestCase):
         key = "MCX_FO|CRUDE_FUT"
         t0 = datetime(2026, 4, 15, 11, 0, 0, tzinfo=clock.IST)
 
-        store.on_tick(m.Quote(instrument_key=key, ts=t0, ltp=6000.0, bid=5999.0, ask=6001.0))
-        store.on_tick(m.Quote(instrument_key=key, ts=t0 + timedelta(minutes=30), ltp=6050.0, bid=6049.0, ask=6051.0))
-        store.on_tick(m.Quote(instrument_key=key, ts=t0 + timedelta(seconds=5), ltp=6002.0, bid=6001.0, ask=6003.0))
+        store.on_tick(
+            m.Quote(instrument_key=key, ts=t0, ltp=6000.0, bid=5999.0, ask=6001.0)
+        )
+        store.on_tick(
+            m.Quote(
+                instrument_key=key,
+                ts=t0 + timedelta(minutes=30),
+                ltp=6050.0,
+                bid=6049.0,
+                ask=6051.0,
+            )
+        )
+        store.on_tick(
+            m.Quote(
+                instrument_key=key,
+                ts=t0 + timedelta(seconds=5),
+                ltp=6002.0,
+                bid=6001.0,
+                ask=6003.0,
+            )
+        )
 
         latest = store.latest_quote(key)
-        self.assertIsNotNone(latest)
+        if latest is None:
+            self.fail("expected latest quote")
         self.assertAlmostEqual(
             latest.ltp,
             6002.0,
             places=4,
             msg=(
                 f"DEFECT-05: Future-timestamped quote poisoned _last_quote[{key}].ts; "
-                f"subsequent valid tick (ltp=6002.0) was dropped (latest.ltp={latest.ltp})."
+                "subsequent valid tick (ltp=6002.0) was dropped "
+                f"(latest.ltp={latest.ltp})."
             ),
         )
 
@@ -287,8 +319,12 @@ class TestAudit20261215Repro(unittest.TestCase):
             cp_dir.mkdir(parents=True, exist_ok=True)
             rdir.mkdir(parents=True, exist_ok=True)
 
-            orig_params_src = (ROOT_DIR / "trading_params.py").read_text(encoding="utf-8")
-            (fake_root / "trading_params.py").write_text(orig_params_src, encoding="utf-8")
+            orig_params_src = (ROOT_DIR / "trading_params.py").read_text(
+                encoding="utf-8"
+            )
+            (fake_root / "trading_params.py").write_text(
+                orig_params_src, encoding="utf-8"
+            )
             backup_rel = "checkpoints/params_history/trading_params_20260415_110000.py"
             (fake_root / backup_rel).write_text(orig_params_src, encoding="utf-8")
 
@@ -326,31 +362,42 @@ class TestAudit20261215Repro(unittest.TestCase):
             )
 
             with (
-                patch.object(pdash, "ROOT_DIR", fake_root),
+                patch.object(pdash, "PKG_DIR", fake_root),
                 patch.object(cfg, "CODE_FREEZE_UNTIL", ""),
                 patch.object(cfg, "reload_params", lambda: None),
-                patch.object(cfg, "validate_config", lambda check_env_exists=False: None),
+                patch.object(cfg, "validate_config", lambda *_a, **_k: None),
                 patch.object(pdash, "_check_csrf", lambda _tok, _act="": None),
             ):
                 app = pdash.create_app(lambda: {}, reports_dir=rdir)
                 client = app.test_client()
-                resp = client.post("/api/checkpoints/rollback", json={"id": "20260415_110000"})
+                resp = client.post(
+                    "/api/checkpoints/rollback", json={"id": "20260415_110000"}
+                )
                 self.assertEqual(resp.status_code, 200)
 
             exp_after = load_experiments(rdir)
             self.assertFalse(
                 exp_after.get("active"),
-                "DEFECT-06: api_checkpoints_rollback() restored trading_params.py without reconciling "
+                "DEFECT-06: api_checkpoints_rollback() restored trading_params.py "
+                "without reconciling "
                 "filter_experiments.json, leaving active experiments stuck.",
             )
 
     # -------------------------------------------------------------------------
     # DEFECT-07: mcx_dashboard.js calls undefined loadState() on experiment graduation
     # -------------------------------------------------------------------------
-    def test_defect_07_dashboard_js_graduate_handler_uses_defined_function(self) -> None:
-        js_src = (ROOT_DIR / "dashboard" / "static" / "mcx_dashboard.js").read_text(encoding="utf-8")
+    def test_defect_07_dashboard_js_graduate_handler_uses_defined_function(
+        self,
+    ) -> None:
+        js_src = (ROOT_DIR / "dashboard" / "static" / "mcx_dashboard.js").read_text(
+            encoding="utf-8"
+        )
         grad_idx = js_src.find("/api/experiments/graduate")
-        self.assertNotEqual(grad_idx, -1, "Could not locate /api/experiments/graduate in mcx_dashboard.js")
+        self.assertNotEqual(
+            grad_idx,
+            -1,
+            "Could not locate /api/experiments/graduate in mcx_dashboard.js",
+        )
         handler_snippet = js_src[grad_idx : grad_idx + 800]
 
         if "loadState(" in handler_snippet:
@@ -363,7 +410,8 @@ class TestAudit20261215Repro(unittest.TestCase):
             self.assertTrue(
                 defined,
                 "DEFECT-07: /api/experiments/graduate handler calls loadState(), "
-                "which is never defined in dashboard/static/mcx_dashboard.js (actual function is refreshOnce).",
+                "which is never defined in dashboard/static/mcx_dashboard.js (actual "
+                "function is refreshOnce).",
             )
 
     # -------------------------------------------------------------------------
@@ -377,7 +425,9 @@ class TestAudit20261215Repro(unittest.TestCase):
             with (
                 patch.object(cfg, "REPORTS_DIR", rdir),
                 patch.object(cfg, "CACHE_DIR", cdir),
-                patch.object(dm, "send_desktop_alert", lambda *a, **k: tmp_path / "alerts.jsonl"),
+                patch.object(
+                    dm, "send_desktop_alert", lambda *a, **k: tmp_path / "alerts.jsonl"
+                ),
             ):
                 daemon = dm.ExpansionDaemon(check_env_exists=False)
                 (rdir / "trades.jsonl").write_text("", encoding="utf-8")
@@ -389,8 +439,10 @@ class TestAudit20261215Repro(unittest.TestCase):
                 daemon._restore_risk_from_trades_ledger("2026-04-15")
                 self.assertTrue(
                     daemon.risk.is_lane_paused("MCX_CRUDE"),
-                    "DEFECT-08: _restore_risk_from_trades_ledger() replaced self.risk = RiskManager() "
-                    "without preserving _manual_lane_paused, silently unpausing MCX_CRUDE.",
+                    "DEFECT-08: _restore_risk_from_trades_ledger() replaced self.risk "
+                    "= RiskManager() "
+                    "without preserving _manual_lane_paused, silently unpausing "
+                    "MCX_CRUDE.",
                 )
 
     # -------------------------------------------------------------------------
@@ -403,7 +455,8 @@ class TestAudit20261215Repro(unittest.TestCase):
             quotes = client.decode_protobuf_frame(malformed)
         except Exception as exc:
             self.fail(
-                f"DEFECT-09: decode_protobuf_frame() raised {type(exc).__name__} on malformed binary frame "
+                f"DEFECT-09: decode_protobuf_frame() raised {type(exc).__name__} on "
+                "malformed binary frame "
                 f"instead of returning []: {exc}"
             )
         self.assertEqual(quotes, [])
@@ -411,7 +464,9 @@ class TestAudit20261215Repro(unittest.TestCase):
     # -------------------------------------------------------------------------
     # DEFECT-10: JSON {"data": null} raises AttributeError across API/feed parsers
     # -------------------------------------------------------------------------
-    def test_defect_10_null_data_json_payload_handled_without_attribute_error(self) -> None:
+    def test_defect_10_null_data_json_payload_handled_without_attribute_error(
+        self,
+    ) -> None:
         api = UpstoxBrokerAPI(
             token_provider=lambda: "dummy-token",
             http_opener=lambda _req, _timeout: {"status": "success", "data": None},
@@ -419,33 +474,40 @@ class TestAudit20261215Repro(unittest.TestCase):
         try:
             api.get_funds_and_margin()
         except AttributeError as exc:
-            self.fail(f"DEFECT-10: UpstoxBrokerAPI.get_funds_and_margin raised AttributeError on data=None: {exc}")
-        except Exception:
-            pass
-
-        class _NullDataResp(io.BytesIO):
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
+            self.fail(
+                "DEFECT-10: UpstoxBrokerAPI.get_funds_and_margin raised "
+                f"AttributeError on data=None: {exc}"
+            )
+        except (RuntimeError, ValueError, KeyError, OSError) as exc:
+            self.assertIsNotNone(exc)
 
         with (
-            patch.object(urllib.request, "urlopen", return_value=_NullDataResp(b'{"status":"success","data":null}')),
-            patch("feed.v3_feed.read_access_token_readonly", return_value="dummy-token"),
+            patch.object(
+                urllib.request,
+                "urlopen",
+                return_value=io.BytesIO(b'{"status":"success","data":null}'),
+            ),
+            patch(
+                "feed.v3_feed.read_access_token_readonly", return_value="dummy-token"
+            ),
         ):
             client = UpstoxV3FeedClient(asyncio.Queue())
             try:
                 client._authorize_ws_url()
             except AttributeError as exc:
-                self.fail(f"DEFECT-10: UpstoxV3FeedClient._authorize_ws_url raised AttributeError on data=None: {exc}")
-            except Exception:
-                pass
+                self.fail(
+                    "DEFECT-10: UpstoxV3FeedClient._authorize_ws_url raised "
+                    f"AttributeError on data=None: {exc}"
+                )
+            except (RuntimeError, ValueError, KeyError, OSError) as exc:
+                self.assertIsNotNone(exc)
 
     # -------------------------------------------------------------------------
     # DEFECT-11: _gov_cache does not cache sync_key on governance exception
     # -------------------------------------------------------------------------
-    def test_defect_11_gov_cache_does_not_recompute_on_same_sync_key_after_error(self) -> None:
+    def test_defect_11_gov_cache_does_not_recompute_on_same_sync_key_after_error(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)
             calls = {"n": 0}
@@ -465,8 +527,10 @@ class TestAudit20261215Repro(unittest.TestCase):
             self.assertEqual(
                 calls["n"],
                 1,
-                f"DEFECT-11: evaluate_filter_governance() was re-executed {calls['n']} times for unchanged "
-                "sync_key because the exception handler failed to update _gov_cache['sync_key'].",
+                f"DEFECT-11: evaluate_filter_governance() was re-executed {calls['n']} "
+                "times for unchanged "
+                "sync_key because the exception handler failed to update "
+                "_gov_cache['sync_key'].",
             )
 
     # -------------------------------------------------------------------------
@@ -475,12 +539,15 @@ class TestAudit20261215Repro(unittest.TestCase):
     def test_defect_12_shadow_lab_init_survives_corrupt_open_shadows_json(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)
-            (tmp_path / "open_shadows.json").write_text("{CORRUPT_JSON", encoding="utf-8")
+            (tmp_path / "open_shadows.json").write_text(
+                "{CORRUPT_JSON", encoding="utf-8"
+            )
             try:
                 lab = ShadowStrategyLab(reports_dir=tmp_path)
             except Exception as exc:
                 self.fail(
-                    f"DEFECT-12: ShadowStrategyLab.__init__() crashed with {type(exc).__name__} "
+                    "DEFECT-12: ShadowStrategyLab.__init__() crashed with "
+                    f"{type(exc).__name__} "
                     f"on corrupt open_shadows.json: {exc}"
                 )
             self.assertEqual(len(lab.open_shadows), 0)
@@ -494,25 +561,29 @@ class TestAudit20261215Repro(unittest.TestCase):
             resp = app.test_client().get("/health")
             csp = resp.headers.get("Content-Security-Policy", "")
             m_script = re.search(r"script-src\s+([^;]+)", csp)
-            self.assertIsNotNone(m_script, f"Missing script-src directive in CSP: {csp}")
+            if m_script is None:
+                self.fail(f"Missing script-src directive in CSP: {csp}")
             self.assertNotIn(
                 "'unsafe-inline'",
                 m_script.group(1),
-                f"DEFECT-13: CSP script-src unnecessarily permits 'unsafe-inline': {csp}",
+                "DEFECT-13: CSP script-src unnecessarily permits 'unsafe-inline': "
+                f"{csp}",
             )
 
     # -------------------------------------------------------------------------
     # DEFECT-14: core/clock.py helpers fail to normalize UTC datetimes to IST
     # -------------------------------------------------------------------------
     def test_defect_14_clock_helpers_normalize_utc_datetimes_to_ist(self) -> None:
-        # Wednesday 2026-04-15 14:35 UTC == 20:05 IST (inside US-DST CRUDEOIL EIA blackout 19:55-20:20 IST)
+        # Wednesday 2026-04-15 14:35 UTC == 20:05 IST (inside US-DST CRUDEOIL EIA
+        # blackout 19:55-20:20 IST)
         utc_dt = datetime(2026, 4, 15, 14, 35, tzinfo=timezone.utc)
         ist_dt = clock.to_ist(utc_dt)
 
         self.assertTrue(clock.is_eia_blackout("CRUDEOIL", ist_dt))
         self.assertTrue(
             clock.is_eia_blackout("CRUDEOIL", utc_dt),
-            "DEFECT-14: clock.is_eia_blackout() did not convert UTC-aware datetime to IST "
+            "DEFECT-14: clock.is_eia_blackout() did not convert UTC-aware datetime to "
+            "IST "
             "(evaluated 14:35 instead of 20:05 IST).",
         )
 
@@ -528,7 +599,9 @@ class TestAudit20261215Repro(unittest.TestCase):
             with (
                 patch.object(cfg, "REPORTS_DIR", tmp_path / "reports"),
                 patch.object(cfg, "CACHE_DIR", tmp_path / "cache"),
-                patch.object(dm, "send_desktop_alert", lambda *a, **k: tmp_path / "alerts.jsonl"),
+                patch.object(
+                    dm, "send_desktop_alert", lambda *a, **k: tmp_path / "alerts.jsonl"
+                ),
                 patch.object(clock, "now_ist", return_value=rollover_now),
                 patch.object(dm, "is_trading_day", return_value=True),
                 patch.object(dm, "should_auto_shutdown", return_value=False),
@@ -547,8 +620,12 @@ class TestAudit20261215Repro(unittest.TestCase):
                     return None
 
                 with (
-                    patch.object(daemon.resolver, "refresh_holidays_from_upstox", lambda: None),
-                    patch.object(daemon, "_bootstrap_instruments_and_candles", _fake_bootstrap),
+                    patch.object(
+                        daemon.resolver, "refresh_holidays_from_upstox", lambda: None
+                    ),
+                    patch.object(
+                        daemon, "_bootstrap_instruments_and_candles", _fake_bootstrap
+                    ),
                     patch.object(daemon.feed, "subscribe", _noop_sub),
                     patch.object(daemon.feed, "unsubscribe", _noop_sub),
                 ):
@@ -557,7 +634,8 @@ class TestAudit20261215Repro(unittest.TestCase):
             self.assertEqual(
                 observed,
                 [True],
-                f"DEFECT-15: _clock_watchdog() invoked _bootstrap_instruments_and_candles() with "
+                "DEFECT-15: _clock_watchdog() invoked "
+                "_bootstrap_instruments_and_candles() with "
                 f"self._bootstrapping={observed} instead of [True].",
             )
 
@@ -573,13 +651,19 @@ class TestAudit20261215Repro(unittest.TestCase):
             with (
                 patch.object(cfg, "REPORTS_DIR", rdir),
                 patch.object(cfg, "CACHE_DIR", tmp_path / "cache"),
-                patch.object(dm, "send_desktop_alert", lambda *a, **k: tmp_path / "alerts.jsonl"),
+                patch.object(
+                    dm, "send_desktop_alert", lambda *a, **k: tmp_path / "alerts.jsonl"
+                ),
                 patch.object(clock, "now_ist", return_value=now),
             ):
                 daemon = dm.ExpansionDaemon(check_env_exists=False)
                 c = _sample_contract()
                 sig, fill = _sample_signal_and_fill(
-                    now, contract=c, entry_fill=100.0, underlying_price=6050.0, underlying_sl=6000.0
+                    now,
+                    contract=c,
+                    entry_fill=100.0,
+                    underlying_price=6050.0,
+                    underlying_sl=6000.0,
                 )
                 pos = daemon.positions.open_position(sig, fill)
                 pos.last_live_bid = 90.0
@@ -589,7 +673,9 @@ class TestAudit20261215Repro(unittest.TestCase):
                 daemon._symbol_to_ukey["CRUDEOIL"] = ukey
                 daemon._subscribed_keys.add(ukey)
 
-                breach_quote = m.Quote(instrument_key=ukey, ts=now, ltp=5995.0, bid=5994.0, ask=5996.0)
+                breach_quote = m.Quote(
+                    instrument_key=ukey, ts=now, ltp=5995.0, bid=5994.0, ask=5996.0
+                )
 
                 async def _run_one_tick() -> None:
                     await daemon.tick_queue.put(breach_quote)
@@ -605,11 +691,14 @@ class TestAudit20261215Repro(unittest.TestCase):
                 asyncio.run(_run_one_tick())
                 self.assertEqual(pos.u_sl_breach_ticks, 1)
 
-                persisted = json.loads((rdir / "open_positions.json").read_text(encoding="utf-8"))
+                persisted = json.loads(
+                    (rdir / "open_positions.json").read_text(encoding="utf-8")
+                )
                 self.assertEqual(
                     persisted[pos.trade_id]["u_sl_breach_ticks"],
                     1,
-                    "DEFECT-16: _tick_router incremented pos.u_sl_breach_ticks in memory to 1 "
+                    "DEFECT-16: _tick_router incremented pos.u_sl_breach_ticks in "
+                    "memory to 1 "
                     "without calling persist_open_positions().",
                 )
 
@@ -621,12 +710,14 @@ class TestAudit20261215Repro(unittest.TestCase):
         r2 = round_to_tick(10.075, 0.05)
         self.assertTrue(
             r1 == 10.05 and r2 == 10.10,
-            f"DEFECT-17: round_to_tick() exhibits IEEE-754 float/banker's rounding drift: "
+            "DEFECT-17: round_to_tick() exhibits IEEE-754 float/banker's rounding "
+            "drift: "
             f"round_to_tick(10.025, 0.05)={r1}, round_to_tick(10.075, 0.05)={r2}.",
         )
 
     # -------------------------------------------------------------------------
-    # DEFECT-18: Divergent fee_drag_pct formula between analytics.py and paper_dashboard.py
+    # DEFECT-18: Divergent fee_drag_pct formula between analytics.py and
+    # paper_dashboard.py
     # -------------------------------------------------------------------------
     def test_defect_18_fee_drag_pct_consistent_across_dashboard_modules(self) -> None:
         rows = [
@@ -670,8 +761,10 @@ class TestAudit20261215Repro(unittest.TestCase):
             kpi_analytics["fee_drag_pct"],
             places=2,
             msg=(
-                f"DEFECT-18: fee_drag_pct diverges: analytics._compute_group_kpis={kpi_analytics['fee_drag_pct']}% "
-                f"vs paper_dashboard._calc_trade_slice_stats={kpi_brief['fee_drag_pct']}%."
+                "DEFECT-18: fee_drag_pct diverges: "
+                f"analytics._compute_group_kpis={kpi_analytics['fee_drag_pct']}% "
+                "vs "
+                f"paper_dashboard._calc_trade_slice_stats={kpi_brief['fee_drag_pct']}%."
             ),
         )
 
@@ -685,7 +778,9 @@ class TestAudit20261215Repro(unittest.TestCase):
             c = _sample_contract()
 
             pm = PositionManager(reports_dir=tmp_path / "pm")
-            sig, fill = _sample_signal_and_fill(now, contract=c, entry_fill=100.0, opt_risk_pts=20.0)
+            sig, fill = _sample_signal_and_fill(
+                now, contract=c, entry_fill=100.0, opt_risk_pts=20.0
+            )
             pos = pm.open_position(sig, fill)
 
             lab = ShadowStrategyLab(reports_dir=tmp_path / "sh")
@@ -710,15 +805,32 @@ class TestAudit20261215Repro(unittest.TestCase):
             )
             lab.open_shadows[sp.shadow_id] = sp
 
-            # 2 consecutive ticks at 112.0 -> confirmed peak=112.0, MFE=0.60R (between 0.55R and 0.70R)
+            # 2 consecutive ticks at 112.0 -> confirmed peak=112.0, MFE=0.60R (between
+            # 0.55R and 0.70R)
             # with bearish option microstructure to trigger Mid-Zone G2R Shield.
             from types import SimpleNamespace
 
-            bearish_micro = SimpleNamespace(ofi_z=-3.0, micro_skew_avg=-0.6, top3_flow_ratio=0.25, iv=None)
+            bearish_micro = SimpleNamespace(
+                ofi_z=-3.0, micro_skew_avg=-0.6, top3_flow_ratio=0.25, iv=None
+            )
             t1 = now + timedelta(seconds=10)
             t2 = now + timedelta(seconds=12)
-            pm.on_tick(pos.trade_id, 112.0, 6080.0, t1, opt_micro=bearish_micro, executable_bid=112.0)
-            pm.on_tick(pos.trade_id, 112.0, 6080.0, t2, opt_micro=bearish_micro, executable_bid=112.0)
+            pm.on_tick(
+                pos.trade_id,
+                112.0,
+                6080.0,
+                t1,
+                opt_micro=bearish_micro,
+                executable_bid=112.0,
+            )
+            pm.on_tick(
+                pos.trade_id,
+                112.0,
+                6080.0,
+                t2,
+                opt_micro=bearish_micro,
+                executable_bid=112.0,
+            )
             lab.on_tick(c.instrument_key, 112.0, 6080.0, t1, opt_micro=bearish_micro)
             lab.on_tick(c.instrument_key, 112.0, 6080.0, t2, opt_micro=bearish_micro)
 
@@ -728,23 +840,38 @@ class TestAudit20261215Repro(unittest.TestCase):
                 places=4,
                 msg=(
                     f"DEFECT-19: Mid-Zone G2R Shield parity drift at 0.60R MFE: "
-                    f"ShadowStrategyLab.current_opt_sl={sp.current_opt_sl} (armed at 0.55R) vs "
-                    f"PositionManager.current_opt_sl={pos.current_opt_sl} (threshold 0.70R)."
+                    f"ShadowStrategyLab.current_opt_sl={sp.current_opt_sl} (armed at "
+                    "0.55R) vs "
+                    f"PositionManager.current_opt_sl={pos.current_opt_sl} (threshold "
+                    "0.70R)."
                 ),
             )
 
             # 2. executable_bid pullback protection parity at >= 0.70R:
-            # Push both positions to confirmed peak 115.0 (0.75R), then pull back to 99.0 with bearish opt_micro.
-            # Neither PositionManager nor ShadowStrategyLab should arm STAGE1_OFI_SHIELD above live_bid (99.0).
+            # Push both positions to confirmed peak 115.0 (0.75R), then pull back to
+            # 99.0 with bearish opt_micro.
+            # Neither PositionManager nor ShadowStrategyLab should arm STAGE1_OFI_SHIELD
+            # above live_bid (99.0).
             t3 = now + timedelta(seconds=14)
             t4 = now + timedelta(seconds=16)
             t5 = now + timedelta(seconds=18)
-            pm.on_tick(pos.trade_id, 115.0, 6090.0, t3, opt_micro=None, executable_bid=115.0)
-            pm.on_tick(pos.trade_id, 115.0, 6090.0, t4, opt_micro=None, executable_bid=115.0)
+            pm.on_tick(
+                pos.trade_id, 115.0, 6090.0, t3, opt_micro=None, executable_bid=115.0
+            )
+            pm.on_tick(
+                pos.trade_id, 115.0, 6090.0, t4, opt_micro=None, executable_bid=115.0
+            )
             lab.on_tick(c.instrument_key, 115.0, 6090.0, t3, opt_micro=None)
             lab.on_tick(c.instrument_key, 115.0, 6090.0, t4, opt_micro=None)
 
-            pm.on_tick(pos.trade_id, 99.0, 6060.0, t5, opt_micro=bearish_micro, executable_bid=99.0)
+            pm.on_tick(
+                pos.trade_id,
+                99.0,
+                6060.0,
+                t5,
+                opt_micro=bearish_micro,
+                executable_bid=99.0,
+            )
             lab.on_tick(c.instrument_key, 99.0, 6060.0, t5, opt_micro=bearish_micro)
 
             self.assertAlmostEqual(
@@ -752,14 +879,17 @@ class TestAudit20261215Repro(unittest.TestCase):
                 pos.current_opt_sl,
                 places=4,
                 msg=(
-                    f"DEFECT-19: executable_bid pullback protection drift at 0.75R MFE / 99.0 bid: "
+                    "DEFECT-19: executable_bid pullback protection drift at 0.75R MFE "
+                    "/ 99.0 bid: "
                     f"ShadowStrategyLab.current_opt_sl={sp.current_opt_sl} vs "
                     f"PositionManager.current_opt_sl={pos.current_opt_sl}."
                 ),
             )
 
-            # 3. _PendingExitVariant._check_stop must compute real u_healthy (not hardcode True):
-            # When underlying_ltp breaches underlying_sl (CE: 5990 <= 6000), u_healthy=False must NOT suppress stop.
+            # 3. _PendingExitVariant._check_stop must compute real u_healthy (not
+            # hardcode True):
+            # When underlying_ltp breaches underlying_sl (CE: 5990 <= 6000),
+            # u_healthy=False must NOT suppress stop.
             pv = _PendingExitVariant(
                 trade_id="T1",
                 variant_id="V0_BASELINE",
@@ -787,7 +917,8 @@ class TestAudit20261215Repro(unittest.TestCase):
             )
             self.assertTrue(
                 pv._check_stop(70.0, 80.0, False, 100.0, underlying_ltp=5990.0),
-                "DEFECT-19: _PendingExitVariant._check_stop() ignored underlying_sl breach (u_healthy=False).",
+                "DEFECT-19: _PendingExitVariant._check_stop() ignored underlying_sl "
+                "breach (u_healthy=False).",
             )
 
     # -------------------------------------------------------------------------
@@ -825,7 +956,8 @@ class TestAudit20261215Repro(unittest.TestCase):
             self.assertEqual(
                 calls["n"],
                 1,
-                f"DEFECT-20: 4 concurrent SSE clients on cold cache invoked state_provider() {calls['n']} times "
+                "DEFECT-20: 4 concurrent SSE clients on cold cache invoked "
+                f"state_provider() {calls['n']} times "
                 "(missing single-flight build lock).",
             )
 
@@ -834,21 +966,29 @@ class TestAudit20261215Repro(unittest.TestCase):
     # -------------------------------------------------------------------------
     def test_defect_21_symbol_hard_target_pts_regex_is_scoped(self) -> None:
         synthetic_src = (
-            'OTHER_SYMBOL_LIMITS = {\n'
+            "OTHER_SYMBOL_LIMITS = {\n"
             '    "CRUDEOIL": 100.0,\n'
-            '}\n'
-            'SYMBOL_HARD_TARGET_PTS = {\n'
+            "}\n"
+            "SYMBOL_HARD_TARGET_PTS = {\n"
             '    "CRUDEOIL": 50.0,\n'
-            '}\n'
+            "}\n"
         )
         rendered = pdash._render_updated_params_source(
             synthetic_src, {"symbol_hard_target_pts": {"CRUDEOIL": 75.0}}
         )
         ns: Dict[str, Any] = {}
-        exec(rendered, ns)
+        for stmt in ast.parse(rendered).body:
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+            ):
+                ns[stmt.targets[0].id] = ast.literal_eval(stmt.value)
         self.assertTrue(
-            ns["OTHER_SYMBOL_LIMITS"]["CRUDEOIL"] == 100.0 and ns["SYMBOL_HARD_TARGET_PTS"]["CRUDEOIL"] == 75.0,
-            f"DEFECT-21: Unscoped regex corrupted OTHER_SYMBOL_LIMITS={ns['OTHER_SYMBOL_LIMITS']} "
+            ns["OTHER_SYMBOL_LIMITS"]["CRUDEOIL"] == 100.0
+            and ns["SYMBOL_HARD_TARGET_PTS"]["CRUDEOIL"] == 75.0,
+            "DEFECT-21: Unscoped regex corrupted "
+            f"OTHER_SYMBOL_LIMITS={ns['OTHER_SYMBOL_LIMITS']} "
             f"and left SYMBOL_HARD_TARGET_PTS={ns['SYMBOL_HARD_TARGET_PTS']}.",
         )
 
@@ -863,11 +1003,18 @@ class TestAudit20261215Repro(unittest.TestCase):
             with (
                 patch.object(cfg, "REPORTS_DIR", tmp_path / "reports"),
                 patch.object(cfg, "CACHE_DIR", tmp_path / "cache"),
-                patch.object(dm, "send_desktop_alert", lambda *a, **k: tmp_path / "alerts.jsonl"),
+                patch.object(
+                    dm, "send_desktop_alert", lambda *a, **k: tmp_path / "alerts.jsonl"
+                ),
                 patch.object(clock, "now_ist", return_value=now),
             ):
                 daemon = dm.ExpansionDaemon(check_env_exists=False)
-                c = _sample_contract(symbol="RELIANCE", exchange="NSE_FO", key="NSE_FO|OPT_TEST", lot_size=100)
+                c = _sample_contract(
+                    symbol="RELIANCE",
+                    exchange="NSE_FO",
+                    key="NSE_FO|OPT_TEST",
+                    lot_size=100,
+                )
                 sp = ShadowPosition(
                     shadow_id="SH_DEPTH_01",
                     category="GHOST",
@@ -898,15 +1045,26 @@ class TestAudit20261215Repro(unittest.TestCase):
                     bid_depth=(m.DepthLevel(105.0, 10, 1), m.DepthLevel(95.0, 90, 2)),
                 )
                 expected_sized = book_price(q_opt, c, m.OrderSide.SELL, 1)
+                if expected_sized is None:
+                    self.fail("expected depth-sized book_price")
                 self.assertAlmostEqual(expected_sized, 96.0, places=4)
 
                 captured: List[float] = []
 
-                def _spy_on_tick(_ikey: str, live_bid: float, _ultp: float, _now: datetime, *, opt_micro=None):
+                def _spy_on_tick(
+                    _ikey: str,
+                    live_bid: float,
+                    _ultp: float,
+                    _now: datetime,
+                    *,
+                    opt_micro=None,
+                ):
+                    _ = opt_micro
                     captured.append(live_bid)
                     return []
 
                 with patch.object(daemon.shadow_lab, "on_tick", _spy_on_tick):
+
                     async def _run_one_tick() -> None:
                         await daemon.tick_queue.put(q_opt)
                         task = asyncio.create_task(daemon._tick_router())
@@ -920,13 +1078,16 @@ class TestAudit20261215Repro(unittest.TestCase):
 
                     asyncio.run(_run_one_tick())
 
-                self.assertTrue(captured, "Harness did not observe shadow_lab.on_tick call")
+                self.assertTrue(
+                    captured, "Harness did not observe shadow_lab.on_tick call"
+                )
                 self.assertAlmostEqual(
                     captured[0],
                     expected_sized,
                     places=4,
                     msg=(
-                        f"DEFECT-22: _tick_router passed top-of-book quote.bid={captured[0]} to shadow_lab.on_tick() "
+                        "DEFECT-22: _tick_router passed top-of-book "
+                        f"quote.bid={captured[0]} to shadow_lab.on_tick() "
                         f"instead of depth-sized book_price={expected_sized}."
                     ),
                 )

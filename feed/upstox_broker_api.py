@@ -5,6 +5,7 @@ Implements official Upstox endpoints for brokerage, margin, V3 funds & margin
 market timings, exchange status, and V3 option greeks, paired with a strict
 zero-fallback 2-second retry policy for live market data.
 """
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -18,11 +19,14 @@ import urllib.parse
 import urllib.request
 
 from core import clock
+from core.io_utils import https_request, https_urlopen
 from feed.v3_feed import read_access_token_readonly
 
 log = logging.getLogger("expansion.upstox_broker_api")
 
-UPSTOX_API_HOST = os.getenv("UPSTOX_API_HOST", "api.upstox.com").strip() or "api.upstox.com"
+UPSTOX_API_HOST = (
+    os.getenv("UPSTOX_API_HOST", "api.upstox.com").strip() or "api.upstox.com"
+)
 UPSTOX_SCHEME = "https"
 
 PATH_V2_BROKERAGE = "/v2/charges/brokerage"
@@ -38,11 +42,15 @@ FUNDS_MAINTENANCE_ERROR_CODE = "UDAPI100072"
 
 
 class LiveDataUnavailableError(RuntimeError):
-    """Raised when live Upstox market data cannot be fetched after strict retries (zero fallback)."""
+    """Raised when live Upstox market data cannot be fetched after strict retries (zero
+    fallback).
+    """
 
 
 def is_funds_maintenance_window(now: Optional[datetime] = None) -> bool:
-    """Returns True during Upstox's daily 00:00-05:30 IST settlement/maintenance window (HTTP 423)."""
+    """Returns True during Upstox's daily 00:00-05:30 IST settlement/maintenance window
+    (HTTP 423).
+    """
     dt = clock.to_ist(now) if now is not None else clock.now_ist()
     hm = clock.hhmm(dt)
     return FUNDS_MAINTENANCE_START_HHMM <= hm < FUNDS_MAINTENANCE_END_HHMM
@@ -55,7 +63,10 @@ def retry_live_zero_fallback(
     max_attempts: int = 3,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Any:
-    """Retries a live-data fetch every `retry_delay_sec` seconds without ever returning a fabricated fallback."""
+    """Retries a live-data fetch every `retry_delay_sec` seconds without ever returning
+    a
+    fabricated fallback.
+    """
     if max_attempts < 1:
         raise ValueError("max_attempts must be >= 1")
     last_exc: Optional[Exception] = None
@@ -70,7 +81,8 @@ def retry_live_zero_fallback(
         if attempt < max_attempts:
             sleep_fn(float(retry_delay_sec))
     raise LiveDataUnavailableError(
-        f"Live Upstox data unavailable after {max_attempts} attempts ({retry_delay_sec:.1f}s retry): {last_exc}"
+        f"Live Upstox data unavailable after {max_attempts} attempts "
+        f"({retry_delay_sec:.1f}s retry): {last_exc}"
     ) from last_exc
 
 
@@ -85,7 +97,9 @@ class UpstoxBrokerAPI:
         timeout_sec: float = 10.0,
         retry_delay_sec: float = 2.0,
         max_retries: int = 3,
-        http_opener: Optional[Callable[[urllib.request.Request, float], Dict[str, Any]]] = None,
+        http_opener: Optional[
+            Callable[[urllib.request.Request, float], Dict[str, Any]]
+        ] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._base_url = f"{UPSTOX_SCHEME}://{host.strip('/')}"
@@ -120,7 +134,7 @@ class UpstoxBrokerAPI:
         payload: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        req = urllib.request.Request(
+        req = https_request(
             url,
             data=data,
             headers=self._headers(json_body=payload is not None),
@@ -128,7 +142,7 @@ class UpstoxBrokerAPI:
         )
         if self._http_opener is not None:
             return self._http_opener(req, self._timeout_sec)
-        with urllib.request.urlopen(req, timeout=self._timeout_sec) as resp:
+        with https_urlopen(req, timeout=self._timeout_sec) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def get_brokerage(
@@ -155,7 +169,9 @@ class UpstoxBrokerAPI:
     def post_margin(self, instruments: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Queries POST /v2/charges/margin for official broker margin requirements."""
         url = self._build_url(PATH_V2_MARGIN)
-        return self._request_json(url, method="POST", payload={"instruments": instruments})
+        return self._request_json(
+            url, method="POST", payload={"instruments": instruments}
+        )
 
     def get_funds_and_margin(
         self,
@@ -163,14 +179,19 @@ class UpstoxBrokerAPI:
         *,
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
-        """Queries GET /v3/user/get-funds-and-margin with 00:00-05:30 IST 423 Locked guard."""
+        """Queries GET /v3/user/get-funds-and-margin with 00:00-05:30 IST 423 Locked
+        guard.
+        """
         if is_funds_maintenance_window(now):
             return {
                 "ok": False,
                 "maintenance_window": True,
                 "http_status": 423,
                 "error_code": FUNDS_MAINTENANCE_ERROR_CODE,
-                "message": "Upstox V3 funds API is locked during 00:00-05:30 IST settlement window.",
+                "message": (
+                    "Upstox V3 funds API is locked during 00:00-05:30 IST settlement "
+                    "window."
+                ),
             }
         query = {"segment": str(segment).upper()} if segment else None
         url = self._build_url(PATH_V3_FUNDS, query)
@@ -180,7 +201,9 @@ class UpstoxBrokerAPI:
             return {
                 "ok": True,
                 "maintenance_window": False,
-                "data": inner if inner is not None else (data if isinstance(data, dict) else {}),
+                "data": inner
+                if inner is not None
+                else (data if isinstance(data, dict) else {}),
             }
         except urllib.error.HTTPError as exc:
             if exc.code == 423:
@@ -189,22 +212,32 @@ class UpstoxBrokerAPI:
                     "maintenance_window": True,
                     "http_status": 423,
                     "error_code": FUNDS_MAINTENANCE_ERROR_CODE,
-                    "message": "Upstox V3 funds API returned HTTP 423 Locked (settlement window).",
+                    "message": (
+                        "Upstox V3 funds API returned HTTP 423 Locked (settlement "
+                        "window)."
+                    ),
                 }
             raise
 
     def get_market_timings(self, date_iso: str) -> Dict[str, Any]:
-        """Queries GET /v2/market/timings/{date} for official exchange session windows."""
-        path = PATH_V2_MARKET_TIMINGS.format(date=urllib.parse.quote(str(date_iso), safe=""))
+        """Queries GET /v2/market/timings/{date} for official exchange session windows.
+        """
+        path = PATH_V2_MARKET_TIMINGS.format(
+            date=urllib.parse.quote(str(date_iso), safe="")
+        )
         return self._request_json(self._build_url(path), method="GET")
 
     def get_market_status(self, exchange: str) -> Dict[str, Any]:
         """Queries GET /v2/market/status/{exchange} (e.g. NSE, NFO, MCX)."""
-        path = PATH_V2_MARKET_STATUS.format(exchange=urllib.parse.quote(str(exchange).upper(), safe=""))
+        path = PATH_V2_MARKET_STATUS.format(
+            exchange=urllib.parse.quote(str(exchange).upper(), safe="")
+        )
         return self._request_json(self._build_url(path), method="GET")
 
     def get_option_greek(self, instrument_keys: Iterable[str]) -> Dict[str, Any]:
-        """Queries GET /v3/market-quote/option-greek with strict 2-second zero-fallback retry."""
+        """Queries GET /v3/market-quote/option-greek with strict 2-second zero-fallback
+        retry.
+        """
         keys = [str(k).strip() for k in instrument_keys if str(k).strip()]
         if not keys:
             raise ValueError("instrument_keys must be non-empty")

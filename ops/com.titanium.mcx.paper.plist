@@ -7,7 +7,7 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/raj/Desktop/MCX &amp; Stock Options Trading/.venv/bin/python</string>
+        <string>/opt/homebrew/bin/python3</string>
         <string>/Users/raj/Desktop/MCX &amp; Stock Options Trading/daemon.py</string>
     </array>
 
@@ -22,12 +22,18 @@
         <string>/Users/raj/Desktop/Intraday Automated Trading/.env</string>
         <key>PYTHONDONTWRITEBYTECODE</key>
         <string>1</string>
+        <key>PYTHONPATH</key>
+        <string>/Users/raj/Desktop/MCX &amp; Stock Options Trading/.venv/lib/python3.15/site-packages:/Users/raj/Desktop/MCX &amp; Stock Options Trading</string>
         <key>PATH</key>
         <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     </dict>
 
     <key>ProcessType</key>
     <string>Background</string>
+    <key>LowPriorityIO</key>
+    <true/>
+    <key>Nice</key>
+    <integer>10</integer>
 
     <!-- Start automatically on login/boot and keep dashboard + 24/7 standby daemon online -->
     <key>RunAtLoad</key>
@@ -35,7 +41,7 @@
     <key>KeepAlive</key>
     <true/>
     <key>ThrottleInterval</key>
-    <integer>5</integer>
+    <integer>10</integer>
 
     <key>StandardOutPath</key>
     <string>/Users/raj/Library/Logs/mcx-desk/mcx_daemon.log</string>

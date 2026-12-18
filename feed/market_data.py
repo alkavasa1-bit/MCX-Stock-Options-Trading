@@ -1,10 +1,14 @@
-"""Incremental O(1) multi-timeframe bar builder, ignition ER, and orderbook flow analytics (v4.0)."""
+"""Incremental O(1) multi-timeframe bar builder, ignition ER, and orderbook flow
+analytics
+(v4.0).
+"""
+
 from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import Deque, Dict, List, Optional, Set, Tuple
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 from core import clock
 from core import config as cfg
@@ -30,7 +34,9 @@ class OrderbookFlow:
     spoof_reason: str = ""
 
 
-def analyze_orderbook(quote: m.Quote, evap_ratio: Optional[float] = None) -> OrderbookFlow:
+def analyze_orderbook(
+    quote: m.Quote, evap_ratio: Optional[float] = None
+) -> OrderbookFlow:
     """Zero-lag orderbook spoof, ask-block-wall, and evaporating-bid detector."""
     if not quote.bid_depth or not quote.ask_depth:
         return OrderbookFlow(has_depth=False)
@@ -46,7 +52,9 @@ def analyze_orderbook(quote: m.Quote, evap_ratio: Optional[float] = None) -> Ord
     else:
         total_ratio = (top5_b / float(top5_a)) if top5_a > 0 else 1.0
 
-    eff_evap_ratio = float(cfg.BOOK_EVAPORATING_BID_RATIO if evap_ratio is None else evap_ratio)
+    eff_evap_ratio = float(
+        cfg.BOOK_EVAPORATING_BID_RATIO if evap_ratio is None else evap_ratio
+    )
     evap = eff_evap_ratio > 0.0 and top3_a > 0 and top3_ratio < eff_evap_ratio
 
     spoofed = False
@@ -77,8 +85,13 @@ def analyze_orderbook(quote: m.Quote, evap_ratio: Optional[float] = None) -> Ord
     )
 
 
-def classify_oi_regime(price_delta: Optional[float], oi_delta: Optional[int]) -> Optional[str]:
-    """4-quadrant OI buildup/unwinding classifier. Returns None if live price/OI delta is absent or flat."""
+def classify_oi_regime(
+    price_delta: Optional[float], oi_delta: Optional[int]
+) -> Optional[str]:
+    """4-quadrant OI buildup/unwinding classifier. Returns None if live price/OI delta
+    is
+    absent or flat.
+    """
     if price_delta is None or oi_delta is None or price_delta == 0.0 or oi_delta == 0:
         return None
     if price_delta > 0.0 and oi_delta > 0:
@@ -92,7 +105,10 @@ def classify_oi_regime(price_delta: Optional[float], oi_delta: Optional[int]) ->
 
 @dataclass(frozen=True)
 class MicrostructureSnapshot:
-    """Zero-lag institutional microstructure telemetry (OFI + Micro-Price + Tape Delta + OI/IV)."""
+    """Zero-lag institutional microstructure telemetry (OFI + Micro-Price + Tape Delta +
+    OI/IV).
+    """
+
     instrument_key: str
     ticks_seen: int = 0
     ofi_60s: float = 0.0
@@ -114,7 +130,10 @@ class MicrostructureSnapshot:
 
 
 class _MicroTracker:
-    """O(1) per-tick Order Flow Imbalance (OFI), Aggressor Tape Delta, Micro-Price, OI & IV velocity."""
+    """O(1) per-tick Order Flow Imbalance (OFI), Aggressor Tape Delta, Micro-Price, OI &
+    IV
+    velocity.
+    """
 
     def __init__(self, instrument_key: str) -> None:
         self.instrument_key = instrument_key
@@ -140,6 +159,60 @@ class _MicroTracker:
         self._px_win_15m: Deque[Tuple[float, float]] = deque()
         self._iv_win: Deque[Tuple[float, float]] = deque()
 
+    def _update_ofi(self, q: m.Quote, ts_s: float) -> None:
+        bq = q.bid_depth[0].qty if q.bid_depth else 0
+        aq = q.ask_depth[0].qty if q.ask_depth else 0
+        valid_book = 0 < q.bid <= q.ask and bq > 0 and aq > 0
+        if (
+            self._prev_bid > 0
+            and self._prev_ask > 0
+            and valid_book
+            and not q.is_snapshot
+        ):
+            if q.bid > self._prev_bid:
+                e_bid = float(bq)
+            elif q.bid < self._prev_bid:
+                e_bid = -float(self._prev_bid_q)
+            else:
+                e_bid = float(bq - self._prev_bid_q)
+            if q.ask > self._prev_ask:
+                e_ask = -float(self._prev_ask_q)
+            elif q.ask < self._prev_ask:
+                e_ask = float(aq)
+            else:
+                e_ask = float(aq - self._prev_ask_q)
+            ofi_tick = e_bid - e_ask
+            self._ofi_win.append((ts_s, ofi_tick))
+            self._ofi_hist.append(ofi_tick)
+        if valid_book:
+            self._prev_bid, self._prev_bid_q = q.bid, bq
+            self._prev_ask, self._prev_ask_q = q.ask, aq
+        else:
+            self._prev_bid = self._prev_ask = 0.0
+
+    def _update_tape(self, q: m.Quote, trade_qty: int) -> None:
+        if trade_qty > 0:
+            if q.ask > 0 and q.ltp >= q.ask:
+                signed = float(trade_qty)
+            elif q.bid > 0 and q.ltp <= q.bid:
+                signed = -float(trade_qty)
+            elif self._prev_ltp > 0 and q.ltp > self._prev_ltp:
+                signed = float(trade_qty)
+            elif self._prev_ltp > 0 and q.ltp < self._prev_ltp:
+                signed = -float(trade_qty)
+            else:
+                signed = 0.0
+            if signed != 0.0:
+                self.cvd += signed
+                self._tape_win.append((q.trade_ts.timestamp(), signed))
+        if q.ltp > 0:
+            self._prev_ltp = q.ltp
+
+    @staticmethod
+    def _prune_window(win: Deque[Any], cutoff: float) -> None:
+        while win and win[0][0] < cutoff:
+            win.popleft()
+
     def on_tick(self, q: m.Quote, trade_qty: int) -> None:
         self.ticks_seen += 1
         ts_s = q.ts.timestamp()
@@ -153,54 +226,9 @@ class _MicroTracker:
         if q.tbq > 0 and q.tsq > 0:
             self.last_tbq_tsq = q.tbq / float(q.tsq)
 
-        # 1. Cont-Kukanov-Stoikov Order Flow Imbalance (Level-1 queue events)
-        bq = q.bid_depth[0].qty if q.bid_depth else 0
-        aq = q.ask_depth[0].qty if q.ask_depth else 0
-        valid_book = 0 < q.bid <= q.ask and bq > 0 and aq > 0
-        if self._prev_bid > 0 and self._prev_ask > 0 and valid_book and not q.is_snapshot:
-            if q.bid > self._prev_bid:
-                e_bid = float(bq)
-            elif q.bid < self._prev_bid:
-                e_bid = -float(self._prev_bid_q)
-            else:
-                e_bid = float(bq - self._prev_bid_q)
+        self._update_ofi(q, ts_s)
+        self._update_tape(q, trade_qty)
 
-            if q.ask > self._prev_ask:
-                e_ask = -float(self._prev_ask_q)
-            elif q.ask < self._prev_ask:
-                e_ask = float(aq)
-            else:
-                e_ask = float(aq - self._prev_ask_q)
-
-            ofi_tick = e_bid - e_ask
-            self._ofi_win.append((ts_s, ofi_tick))
-            self._ofi_hist.append(ofi_tick)
-        if valid_book:
-            self._prev_bid, self._prev_bid_q = q.bid, bq
-            self._prev_ask, self._prev_ask_q = q.ask, aq
-        else:
-            self._prev_bid = self._prev_ask = 0.0
-
-        # 2. Estimate direction only for observed last-trade quantity.
-        qty = trade_qty
-        if qty > 0:
-            if q.ask > 0 and q.ltp >= q.ask:
-                signed = float(qty)
-            elif q.bid > 0 and q.ltp <= q.bid:
-                signed = -float(qty)
-            elif self._prev_ltp > 0 and q.ltp > self._prev_ltp:
-                signed = float(qty)
-            elif self._prev_ltp > 0 and q.ltp < self._prev_ltp:
-                signed = -float(qty)
-            else:
-                signed = 0.0
-            if signed != 0.0:
-                self.cvd += signed
-                self._tape_win.append((q.trade_ts.timestamp(), signed))
-        if q.ltp > 0:
-            self._prev_ltp = q.ltp
-
-        # 3. 5-Minute & 15-Minute OI, Price & IV Velocity (observed-only; zero fabricated values)
         if q.oi > 0:
             self.last_oi = q.oi
             self._oi_win.append((ts_s, q.oi))
@@ -211,21 +239,39 @@ class _MicroTracker:
             self.last_iv = q.iv
             self._iv_win.append((ts_s, q.iv))
 
-        cut_60 = ts_s - 60.0
-        while self._ofi_win and self._ofi_win[0][0] < cut_60:
-            self._ofi_win.popleft()
-        while self._tape_win and self._tape_win[0][0] < cut_60:
-            self._tape_win.popleft()
-        cut_300 = ts_s - 300.0
-        while self._oi_win and self._oi_win[0][0] < cut_300:
-            self._oi_win.popleft()
-        while self._iv_win and self._iv_win[0][0] < cut_300:
-            self._iv_win.popleft()
-        cut_900 = ts_s - 900.0
-        while self._oi_win_15m and self._oi_win_15m[0][0] < cut_900:
-            self._oi_win_15m.popleft()
-        while self._px_win_15m and self._px_win_15m[0][0] < cut_900:
-            self._px_win_15m.popleft()
+        self._prune_window(self._ofi_win, ts_s - 60.0)
+        self._prune_window(self._tape_win, ts_s - 60.0)
+        self._prune_window(self._oi_win, ts_s - 300.0)
+        self._prune_window(self._iv_win, ts_s - 300.0)
+        self._prune_window(self._oi_win_15m, ts_s - 900.0)
+        self._prune_window(self._px_win_15m, ts_s - 900.0)
+
+    def price_ago(
+        self,
+        seconds_ago: float,
+        *,
+        ref_ts: Optional[float] = None,
+        max_tolerance_sec: float = 45.0,
+    ) -> Optional[float]:
+        """Returns the observed LTP closest to `ref_ts - seconds_ago` within
+        `max_tolerance_sec`, or None if unobserved (zero fabrication).
+        """
+        if not self._px_win_15m or seconds_ago <= 0:
+            return None
+        anchor = float(ref_ts) if ref_ts is not None else self._px_win_15m[-1][0]
+        target = anchor - float(seconds_ago)
+        best_px: Optional[float] = None
+        best_diff = float("inf")
+        for t_s, px in self._px_win_15m:
+            if px <= 0:
+                continue
+            diff = abs(t_s - target)
+            if diff < best_diff:
+                best_diff = diff
+                best_px = px
+        if best_px is not None and best_diff <= max_tolerance_sec:
+            return round(float(best_px), 4)
+        return None
 
     def snapshot(self) -> MicrostructureSnapshot:
         ofi_60 = sum(v for _, v in self._ofi_win)
@@ -236,15 +282,31 @@ class _MicroTracker:
             rms_v = (sum(x * x for x in vals) / len(vals)) ** 0.5
             if rms_v > 1e-6:
                 n_w = max(1, len(self._ofi_win))
-                ofi_z = ofi_60 / (rms_v * (n_w ** 0.5))
+                ofi_z = ofi_60 / (rms_v * (n_w**0.5))
             elif ofi_60 != 0.0:
                 ofi_z = 2.5 if ofi_60 > 0 else -2.5
-        skew_avg = (sum(self._skew_win) / len(self._skew_win)) if self._skew_win else 0.0
-        oi_d5 = (self._oi_win[-1][1] - self._oi_win[0][1]) if len(self._oi_win) >= 2 else 0
-        oi_d15 = int(self._oi_win_15m[-1][1] - self._oi_win_15m[0][1]) if len(self._oi_win_15m) >= 2 else None
-        px_d15 = round(self._px_win_15m[-1][1] - self._px_win_15m[0][1], 4) if len(self._px_win_15m) >= 2 else None
+        skew_avg = (
+            (sum(self._skew_win) / len(self._skew_win)) if self._skew_win else 0.0
+        )
+        oi_d5 = (
+            (self._oi_win[-1][1] - self._oi_win[0][1]) if len(self._oi_win) >= 2 else 0
+        )
+        oi_d15 = (
+            int(self._oi_win_15m[-1][1] - self._oi_win_15m[0][1])
+            if len(self._oi_win_15m) >= 2
+            else None
+        )
+        px_d15 = (
+            round(self._px_win_15m[-1][1] - self._px_win_15m[0][1], 4)
+            if len(self._px_win_15m) >= 2
+            else None
+        )
         oi_reg = classify_oi_regime(px_d15, oi_d15)
-        iv_d5 = (self._iv_win[-1][1] - self._iv_win[0][1]) if len(self._iv_win) >= 2 else 0.0
+        iv_d5 = (
+            (self._iv_win[-1][1] - self._iv_win[0][1])
+            if len(self._iv_win) >= 2
+            else 0.0
+        )
         return MicrostructureSnapshot(
             instrument_key=self.instrument_key,
             ticks_seen=self.ticks_seen,
@@ -291,7 +353,9 @@ def _compute_kaufman_er(closes: List[float], window: int) -> float:
     if len(closes) <= window:
         return 0.5
     net = abs(closes[-1] - closes[-(window + 1)])
-    path = sum(abs(closes[i] - closes[i - 1]) for i in range(len(closes) - window, len(closes)))
+    path = sum(
+        abs(closes[i] - closes[i - 1]) for i in range(len(closes) - window, len(closes))
+    )
     if path <= 1e-9:
         return 0.0
     return max(0.0, min(1.0, net / path))
@@ -329,6 +393,20 @@ class _BarSeries:
     _prev_high: Optional[float] = None
     _prev_low: Optional[float] = None
 
+    def _compute_tr_dm(self, bar: m.Bar) -> Tuple[float, float, float]:
+        if self._prev_close is None:
+            return bar.high - bar.low, 0.0, 0.0
+        tr = max(
+            bar.high - bar.low,
+            abs(bar.high - self._prev_close),
+            abs(bar.low - self._prev_close),
+        )
+        up = bar.high - (self._prev_high or bar.high)
+        dn = (self._prev_low or bar.low) - bar.low
+        pdm = up if (up > dn and up > 0) else 0.0
+        mdm = dn if (dn > up and dn > 0) else 0.0
+        return tr, pdm, mdm
+
     def ingest_closed_bar(self, bar: m.Bar) -> m.Bar:
         if self.bars and bar.ts <= self.bars[-1].ts:
             return self.bars[-1]
@@ -355,20 +433,7 @@ class _BarSeries:
             self.ema_slow = as_ * bar.close + (1.0 - as_) * self.ema_slow
 
         n = 14
-        if self._prev_close is None:
-            tr = bar.high - bar.low
-            pdm = 0.0
-            mdm = 0.0
-        else:
-            tr = max(
-                bar.high - bar.low,
-                abs(bar.high - self._prev_close),
-                abs(bar.low - self._prev_close),
-            )
-            up = bar.high - (self._prev_high or bar.high)
-            dn = (self._prev_low or bar.low) - bar.low
-            pdm = up if (up > dn and up > 0) else 0.0
-            mdm = dn if (dn > up and dn > 0) else 0.0
+        tr, pdm, mdm = self._compute_tr_dm(bar)
 
         count = len(self.bars) + 1
         if count <= n:
@@ -481,7 +546,10 @@ class _BarSeries:
 
 
 class MarketDataStore:
-    """Single writer of live quotes, zero-lag microstructure (OFI/Tape/ATP/IV/OI), multi-TF bars, and Option VWAP."""
+    """Single writer of live quotes, zero-lag microstructure (OFI/Tape/ATP/IV/OI),
+    multi-TF
+    bars, and Option VWAP.
+    """
 
     def __init__(self) -> None:
         self.quotes: Dict[str, m.Quote] = {}
@@ -490,17 +558,31 @@ class MarketDataStore:
         self._micro: Dict[str, _MicroTracker] = {}
         self._prev_ts_before_jump: Dict[str, datetime] = {}
 
-    def ensure_series(self, instrument_key: str, tf_min: int, ema_fast: int = 9, ema_slow: int = 21) -> _BarSeries:
+    def ensure_series(
+        self, instrument_key: str, tf_min: int, ema_fast: int = 9, ema_slow: int = 21
+    ) -> _BarSeries:
         k = (instrument_key, tf_min)
         if k not in self._series:
-            self._series[k] = _BarSeries(tf_min=tf_min, ema_fast_n=ema_fast, ema_slow_n=ema_slow)
+            self._series[k] = _BarSeries(
+                tf_min=tf_min, ema_fast_n=ema_fast, ema_slow_n=ema_slow
+            )
         return self._series[k]
 
-    def set_daily_levels(self, instrument_key: str, pdh: float, pdl: float, daily_close: float, daily_ema20: float) -> None:
+    def set_daily_levels(
+        self,
+        instrument_key: str,
+        pdh: float,
+        pdl: float,
+        daily_close: float,
+        daily_ema20: float,
+    ) -> None:
         self._daily_levels[instrument_key] = (pdh, pdl, daily_close, daily_ema20)
 
     def prune_instruments(self, keep_keys: Set[str]) -> int:
-        """Evicts expired/inactive option quotes, bar series, and micro trackers on daily rollover."""
+        """Evicts expired/inactive option quotes, bar series, and micro trackers on
+        daily
+        rollover.
+        """
         removed = 0
         for k in list(self.quotes.keys()):
             if k not in keep_keys:
@@ -528,7 +610,43 @@ class MarketDataStore:
         now: Optional[datetime] = None,
     ) -> None:
         s = self.ensure_series(instrument_key, tf_min, ema_fast, ema_slow)
-        for b in sorted(bars, key=lambda x: x.ts):
+        if not bars:
+            return
+        ordered = sorted(bars, key=lambda x: x.ts)
+        # If live ticks already closed a bar before a delayed bootstrap retry,
+        # rebuild the series from the merged chronological bar union so historical
+        # candles are not silently dropped by ingest_closed_bar's monotonicity guard.
+        if s.bars and ordered[0].ts < s.bars[-1].ts:
+            prev_cur = (
+                s.cur_ts,
+                s.cur_o,
+                s.cur_h,
+                s.cur_l,
+                s.cur_c,
+                s.cur_v,
+                s.cur_oi,
+                s.cur_atp,
+            )
+            merged: Dict[datetime, m.Bar] = {b.ts: b for b in s.bars}
+            for b in ordered:
+                merged[b.ts] = b
+            s = _BarSeries(tf_min=tf_min, ema_fast_n=ema_fast, ema_slow_n=ema_slow)
+            self._series[(instrument_key, tf_min)] = s
+            ordered = [merged[ts] for ts in sorted(merged.keys())]
+            if prev_cur[0] is not None and (
+                not ordered or prev_cur[0] > ordered[-1].ts
+            ):
+                (
+                    s.cur_ts,
+                    s.cur_o,
+                    s.cur_h,
+                    s.cur_l,
+                    s.cur_c,
+                    s.cur_v,
+                    s.cur_oi,
+                    s.cur_atp,
+                ) = prev_cur
+        for b in ordered:
             if now is not None and b.ts > now:
                 continue
             if now is not None and b.ts + timedelta(minutes=tf_min) > now:
@@ -543,35 +661,53 @@ class MarketDataStore:
                 continue
             s.ingest_closed_bar(b)
 
-    def on_tick(self, quote: m.Quote, timeframes: Tuple[int, ...] = (1, 5, 15, 60)) -> List[m.Bar]:
-        """Updates live quote, microstructure tracker (preserving OFI/CVD on reconnect snapshots), and bar series."""
-        if (clock.to_ist(quote.ts) - clock.now_ist()).total_seconds() > 10.0:
-            return []
-        prev = self.quotes.get(quote.instrument_key)
+    def _accept_tick_timestamp(self, quote: m.Quote, prev: Optional[m.Quote]) -> bool:
         if prev is not None and quote.ts < prev.ts:
             pre_jump = self._prev_ts_before_jump.get(quote.instrument_key)
             if pre_jump is not None and pre_jump < quote.ts < prev.ts:
                 self._prev_ts_before_jump.pop(quote.instrument_key, None)
-            else:
-                return []
-        elif prev is not None and prev.ts.date() == quote.ts.date() and (quote.ts - prev.ts).total_seconds() > 300.0 and not quote.is_snapshot:
+                return True
+            return False
+        if (
+            prev is not None
+            and prev.ts.date() == quote.ts.date()
+            and (quote.ts - prev.ts).total_seconds() > 300.0
+            and not quote.is_snapshot
+        ):
             self._prev_ts_before_jump[quote.instrument_key] = prev.ts
         else:
             self._prev_ts_before_jump.pop(quote.instrument_key, None)
+        return True
+
+    @staticmethod
+    def _compute_tick_qty(
+        quote: m.Quote, prev: Optional[m.Quote], same_session: bool
+    ) -> Tuple[int, bool]:
+        if quote.is_snapshot or not same_session or prev is None:
+            return 0, not quote.is_snapshot
+        if quote.vtt > 0 and prev.vtt > 0:
+            qty = max(0, quote.vtt - prev.vtt)
+            return qty, qty > 0
+        new_trade = not quote.ltt_ms or quote.ltt_ms > prev.ltt_ms
+        return (quote.ltq if new_trade else 0), new_trade
+
+    def on_tick(
+        self, quote: m.Quote, timeframes: Tuple[int, ...] = (1, 5, 15, 60)
+    ) -> List[m.Bar]:
+        """Updates live quote, microstructure tracker (preserving OFI/CVD on reconnect
+        snapshots), and bar series.
+        """
+        if (clock.to_ist(quote.ts) - clock.now_ist()).total_seconds() > 10.0:
+            return []
+        prev = self.quotes.get(quote.instrument_key)
+        if not self._accept_tick_timestamp(quote, prev):
+            return []
         self.quotes[quote.instrument_key] = quote
         same_session = prev is not None and prev.ts.date() == quote.ts.date()
+        qty, new_trade = self._compute_tick_qty(quote, prev, same_session)
 
-        if quote.is_snapshot or not same_session:
-            qty = 0
-            new_trade = not quote.is_snapshot
-        elif quote.vtt > 0 and prev.vtt > 0:
-            qty = max(0, quote.vtt - prev.vtt)
-            new_trade = qty > 0
-        else:
-            new_trade = not quote.ltt_ms or quote.ltt_ms > prev.ltt_ms
-            qty = quote.ltq if new_trade else 0
-
-        # Preserve _MicroTracker OFI/CVD history across mid-session WS reconnect snapshots;
+        # Preserve _MicroTracker OFI/CVD history across mid-session WS reconnect
+        # snapshots;
         # only reset when starting a fresh trading date or first tick ever.
         tr = self._micro.get(quote.instrument_key)
         if tr is None or not same_session:
@@ -616,12 +752,62 @@ class MarketDataStore:
             return MicrostructureSnapshot(instrument_key=instrument_key)
         return tr.snapshot()
 
+    def price_ago(
+        self,
+        instrument_key: str,
+        seconds_ago: float,
+        *,
+        now: Optional[datetime] = None,
+        max_tolerance_sec: Optional[float] = None,
+    ) -> Optional[float]:
+        """Returns strictly observed price `seconds_ago` before `now` (from rolling
+        15m tick buffer, falling back to 1m bars if present), or None if unavailable.
+        """
+        if not instrument_key or seconds_ago <= 0:
+            return None
+        tol = (
+            float(max_tolerance_sec)
+            if max_tolerance_sec is not None
+            else min(60.0, max(20.0, float(seconds_ago) * 0.25))
+        )
+        ref_ts = now.timestamp() if now is not None else None
+        tr = self._micro.get(instrument_key)
+        if tr is not None:
+            px = tr.price_ago(seconds_ago, ref_ts=ref_ts, max_tolerance_sec=tol)
+            if px is not None:
+                return px
+        s1 = self._series.get((instrument_key, 1))
+        if s1 is not None and s1.bars:
+            anchor = (
+                ref_ts
+                if ref_ts is not None
+                else (s1.bars[-1].ts.timestamp() + 60.0)
+            )
+            target = anchor - float(seconds_ago)
+            bar_tol = max(tol, 60.0)
+            best_px: Optional[float] = None
+            best_diff = float("inf")
+            for b in s1.bars:
+                if b.close <= 0:
+                    continue
+                diff = abs((b.ts.timestamp() + 60.0) - target)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_px = b.close
+            if best_px is not None and best_diff <= bar_tol:
+                return round(float(best_px), 4)
+        return None
+
     def latest_quote(self, instrument_key: str) -> Optional[m.Quote]:
         return self.quotes.get(instrument_key)
 
-    def snapshot(self, instrument_key: str, tf_min: int, *, closed: bool = False) -> IndicatorSnapshot:
+    def snapshot(
+        self, instrument_key: str, tf_min: int, *, closed: bool = False
+    ) -> IndicatorSnapshot:
         s = self._series.get((instrument_key, tf_min))
-        pdh, pdl, d_close, d_ema20 = self._daily_levels.get(instrument_key, (0.0, 0.0, 0.0, 0.0))
+        pdh, pdl, d_close, d_ema20 = self._daily_levels.get(
+            instrument_key, (0.0, 0.0, 0.0, 0.0)
+        )
         q = self.quotes.get(instrument_key)
         live_atp = q.atp if (q is not None and q.atp > 0) else 0.0
         if closed:
@@ -667,12 +853,46 @@ class MarketDataStore:
         if s is None:
             return None
         bucket = _floor_bar_ts(bar_ts, s.tf_min) if bar_ts is not None else None
-        if bucket is not None and s.cur_ts == bucket and (not s.bars or s.cur_ts > s.bars[-1].ts):
+        cur_ts = s.cur_ts
+        if (
+            bucket is not None
+            and cur_ts is not None
+            and cur_ts == bucket
+            and (not s.bars or cur_ts > s.bars[-1].ts)
+        ):
             rng = s.cur_h - s.cur_l
             return (s.cur_c - s.cur_l) / rng if rng > 0 else 0.5
         if not s.bars or (bucket is not None and s.bars[-1].ts != bucket):
             return None
         return s.bars[-1].close_location
+
+    @staticmethod
+    def _check_forming_option_demand(
+        s: _BarSeries, cur_ts: datetime, min_opt_vol_ratio: float
+    ) -> Tuple[bool, str]:
+        o, h, low_px, c, v = (
+            s.cur_o,
+            s.cur_h,
+            s.cur_l,
+            s.cur_c,
+            max(0.0, float(s.cur_v)),
+        )
+        if c <= o:
+            return False, "OPT_BAR_RED"
+        tp = (h + low_px + c) / 3.0
+        if s.sess_date == cur_ts.date():
+            tot_pv = s.sess_pv + tp * v
+            tot_vol = s.sess_vol + v
+            tot_cnt = s.sess_bar_count + 1
+        else:
+            tot_pv, tot_vol, tot_cnt = tp * v, v, 1
+        vwap = (tot_pv / tot_vol) if tot_vol > 0 else c
+        if c <= vwap:
+            return False, "OPT_BELOW_VWAP"
+        avg_v = (tot_vol / tot_cnt) if tot_cnt > 0 else 0.0
+        if avg_v <= 0 or (v / avg_v) < min_opt_vol_ratio:
+            return False, "OPT_VOL_WEAK"
+        return True, "OK"
 
     def option_demand_check(
         self,
@@ -684,27 +904,14 @@ class MarketDataStore:
         if s is None:
             return False, "OPT_BARS_MISSING"
         bucket = _floor_bar_ts(bar_ts, s.tf_min) if bar_ts is not None else None
-        use_forming = bucket is not None and s.cur_ts == bucket and (not s.bars or s.cur_ts > s.bars[-1].ts)
-        if use_forming:
-            o, h, l, c, v = s.cur_o, s.cur_h, s.cur_l, s.cur_c, max(0.0, float(s.cur_v))
-            if c <= o:
-                return False, "OPT_BAR_RED"
-            tp = (h + l + c) / 3.0
-            if s.sess_date == s.cur_ts.date():
-                tot_pv = s.sess_pv + tp * v
-                tot_vol = s.sess_vol + v
-                tot_cnt = s.sess_bar_count + 1
-            else:
-                tot_pv = tp * v
-                tot_vol = v
-                tot_cnt = 1
-            vwap = (tot_pv / tot_vol) if tot_vol > 0 else c
-            if c <= vwap:
-                return False, "OPT_BELOW_VWAP"
-            avg_v = (tot_vol / tot_cnt) if tot_cnt > 0 else 0.0
-            if avg_v <= 0 or (v / avg_v) < min_opt_vol_ratio:
-                return False, "OPT_VOL_WEAK"
-            return True, "OK"
+        cur_ts = s.cur_ts
+        if (
+            bucket is not None
+            and cur_ts is not None
+            and cur_ts == bucket
+            and (not s.bars or cur_ts > s.bars[-1].ts)
+        ):
+            return self._check_forming_option_demand(s, cur_ts, min_opt_vol_ratio)
         if not s.bars or (bucket is not None and s.bars[-1].ts != bucket):
             return False, "OPT_BARS_MISSING"
         bar = s.bars[-1]
@@ -717,19 +924,32 @@ class MarketDataStore:
             return False, "OPT_VOL_WEAK"
         return True, "OK"
 
-    def donchian_levels(self, instrument_key: str, tf_min: int, lookback: int, *, include_latest: bool = False) -> Tuple[float, float]:
+    def donchian_levels(
+        self,
+        instrument_key: str,
+        tf_min: int,
+        lookback: int,
+        *,
+        include_latest: bool = False,
+    ) -> Tuple[float, float]:
         s = self._series.get((instrument_key, tf_min))
         required = lookback if include_latest else lookback + 1
         if s is None or lookback <= 0 or len(s.bars) < required:
             return 0.0, 0.0
-        window = list(s.bars)[-lookback:] if include_latest else list(s.bars)[-(lookback + 1) : -1]
+        window = (
+            list(s.bars)[-lookback:]
+            if include_latest
+            else list(s.bars)[-(lookback + 1) : -1]
+        )
         return max(b.high for b in window), min(b.low for b in window)
 
     def session_open_price(self, instrument_key: str, tf_min: int = 15) -> float:
         quote = self.latest_quote(instrument_key)
         if quote is not None and quote.session_open > 0:
             return quote.session_open
-        s = self._series.get((instrument_key, tf_min)) or self._series.get((instrument_key, 5))
+        s = self._series.get((instrument_key, tf_min)) or self._series.get(
+            (instrument_key, 5)
+        )
         if s is None or not s.bars:
             return 0.0
         cur_day = quote.ts.date() if quote is not None else s.bars[-1].ts.date()
@@ -738,26 +958,57 @@ class MarketDataStore:
                 return b.open
         return 0.0
 
-    def intraday_change_pct(self, instrument_key: str, tf_min: int = 15) -> Optional[float]:
+    def intraday_change_pct(
+        self, instrument_key: str, tf_min: int = 15
+    ) -> Optional[float]:
         q = self.quotes.get(instrument_key)
-        s = self._series.get((instrument_key, tf_min)) or self._series.get((instrument_key, 5))
-        ltp = q.ltp if (q is not None and q.ltp > 0) else (s.bars[-1].close if (s is not None and s.bars) else 0.0)
+        s = self._series.get((instrument_key, tf_min)) or self._series.get(
+            (instrument_key, 5)
+        )
+        ltp = (
+            q.ltp
+            if (q is not None and q.ltp > 0)
+            else (s.bars[-1].close if (s is not None and s.bars) else 0.0)
+        )
         if ltp <= 0:
             return None
         ref = self.session_open_price(instrument_key, tf_min)
         if ref <= 0:
-            _, _, d_close, _ = self._daily_levels.get(instrument_key, (0.0, 0.0, 0.0, 0.0))
+            _, _, d_close, _ = self._daily_levels.get(
+                instrument_key, (0.0, 0.0, 0.0, 0.0)
+            )
             ref = d_close
         if ref <= 0:
             return None
         return round(((ltp - ref) / ref) * 100.0, 3)
 
-    def relative_strength_vs(self, instrument_key: str, bench_key: str = cfg.NIFTY_SPOT_KEY, tf_min: int = 15) -> Optional[float]:
+    def relative_strength_vs(
+        self, instrument_key: str, bench_key: str = cfg.NIFTY_SPOT_KEY, tf_min: int = 15
+    ) -> Optional[float]:
         sym_chg = self.intraday_change_pct(instrument_key, tf_min)
         bench_chg = self.intraday_change_pct(bench_key, 15)
         if sym_chg is None or bench_chg is None:
             return None
         return round(sym_chg - bench_chg, 3)
+
+    def _aggregate_side_oi(
+        self, contracts: List[m.Contract]
+    ) -> Tuple[List[int], int, int]:
+        deltas: List[int] = []
+        oi_cur = 0
+        oi_prev = 0
+        for c in contracts:
+            ms = self.microstructure(c.instrument_key)
+            q = self.latest_quote(c.instrument_key)
+            oi_val = q.oi if (q is not None and q.oi > 0) else ms.oi
+            if oi_val > 0:
+                oi_cur += oi_val
+                if ms.oi_delta_15m is not None:
+                    deltas.append(ms.oi_delta_15m)
+                    oi_prev += max(0, oi_val - ms.oi_delta_15m)
+                else:
+                    oi_prev += oi_val
+        return deltas, oi_cur, oi_prev
 
     def option_band_oi_summary(
         self,
@@ -766,45 +1017,24 @@ class MarketDataStore:
         underlying_ltp: float,
         side: m.Side,
     ) -> Dict[str, Optional[float]]:
-        """Aggregates live 15m OI delta, PCR delta, and nearest OI wall across the subscribed option band.
+        """Aggregates live 15m OI delta, PCR delta, and nearest OI wall across the
+        subscribed option band.
 
-        Strictly returns None for any metric lacking live OI data (zero fabricated values).
+        Strictly returns None for any metric lacking live OI data (zero fabricated
+        values).
         """
-        ce_deltas: List[int] = []
-        pe_deltas: List[int] = []
-        ce_oi_cur = 0
-        ce_oi_prev = 0
-        pe_oi_cur = 0
-        pe_oi_prev = 0
-
-        for c in ce_contracts:
-            ms = self.microstructure(c.instrument_key)
-            q = self.latest_quote(c.instrument_key)
-            oi_val = q.oi if (q is not None and q.oi > 0) else ms.oi
-            if oi_val > 0:
-                ce_oi_cur += oi_val
-                if ms.oi_delta_15m is not None:
-                    ce_deltas.append(ms.oi_delta_15m)
-                    ce_oi_prev += max(0, oi_val - ms.oi_delta_15m)
-                else:
-                    ce_oi_prev += oi_val
-
-        for c in pe_contracts:
-            ms = self.microstructure(c.instrument_key)
-            q = self.latest_quote(c.instrument_key)
-            oi_val = q.oi if (q is not None and q.oi > 0) else ms.oi
-            if oi_val > 0:
-                pe_oi_cur += oi_val
-                if ms.oi_delta_15m is not None:
-                    pe_deltas.append(ms.oi_delta_15m)
-                    pe_oi_prev += max(0, oi_val - ms.oi_delta_15m)
-                else:
-                    pe_oi_prev += oi_val
+        ce_deltas, ce_oi_cur, ce_oi_prev = self._aggregate_side_oi(ce_contracts)
+        pe_deltas, pe_oi_cur, pe_oi_prev = self._aggregate_side_oi(pe_contracts)
 
         band_ce_d15: Optional[int] = sum(ce_deltas) if ce_deltas else None
         band_pe_d15: Optional[int] = sum(pe_deltas) if pe_deltas else None
         band_pcr_delta: Optional[float] = None
-        if ce_oi_cur > 0 and pe_oi_cur > 0 and ce_oi_prev > 0 and (ce_deltas or pe_deltas):
+        if (
+            ce_oi_cur > 0
+            and pe_oi_cur > 0
+            and ce_oi_prev > 0
+            and (ce_deltas or pe_deltas)
+        ):
             pcr_cur = pe_oi_cur / float(ce_oi_cur)
             pcr_prev = pe_oi_prev / float(ce_oi_prev)
             band_pcr_delta = round(pcr_cur - pcr_prev, 4)

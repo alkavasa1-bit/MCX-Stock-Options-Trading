@@ -22,10 +22,10 @@ if launchctl print "gui/$(id -u)/com.titanium.mcx.paper" >/dev/null 2>&1; then
   exit 0
 fi
 
-"${PYTHON_BIN}" - "${PROJECT_DIR}" "${PYTHON_BIN}" "${LOG_FILE}" <<'PY'
+"${PYTHON_BIN}" - "${PROJECT_DIR}" "${PYTHON_BIN}" "${LOG_FILE}" "${CORE_DIR}" <<'PY'
 import fcntl, os, subprocess, sys, time
 
-project_dir, py_bin, log_file = sys.argv[1], sys.argv[2], sys.argv[3]
+project_dir, py_bin, log_file, core_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 lock_path = os.path.join(project_dir, ".daemon.lock")
 os.makedirs(os.path.dirname(lock_path), exist_ok=True)
 
@@ -41,6 +41,7 @@ if os.path.exists(lock_path):
 
 env = os.environ.copy()
 env["EXPANSION_EXECUTION_MODE"] = "PAPER"
+env["TITANIUM_ENV_FILE"] = os.environ.get("TITANIUM_ENV_FILE", os.path.join(core_dir, ".env"))
 env["PYTHONDONTWRITEBYTECODE"] = "1"
 
 with open(log_file, "ab") as lf:

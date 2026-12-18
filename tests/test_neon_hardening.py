@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 from core import clock
+from core import config as cfg
 from core.io_utils import append_jsonl_locked, atomic_write_json, atomic_write_text
 from dashboard import paper_dashboard
 from feed.upstox_broker_api import (
@@ -26,9 +27,9 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 
 class TestNeonHardening(unittest.TestCase):
     def test_real_data_trades_waterfall_and_forensics(self) -> None:
-        trades_path = ROOT_DIR / "reports" / "trades.jsonl"
+        trades_path = cfg.REPORTS_DIR / "trades.jsonl"
         self.assertTrue(
-            trades_path.is_file(), "Expected real reports/trades.jsonl on disk"
+            trades_path.is_file(), f"Expected real trades.jsonl on disk at {trades_path}"
         )
         rows = [
             json.loads(ln)

@@ -138,10 +138,6 @@ def is_eia_flatten_window(symbol: str, now: datetime, *, active_rung: int = 0) -
     return lo <= hm <= hi
 
 
-# Backward-compatible alias for older callers/bytecode referencing is_eia_flatten_time
-is_eia_flatten_time = is_eia_flatten_window
-
-
 def classify_session_bucket(exchange: str, dt: datetime) -> str:
     """Label intraday session regimes for analytics & Shadow Lab expectancy tracking."""
     dt = to_ist(dt)

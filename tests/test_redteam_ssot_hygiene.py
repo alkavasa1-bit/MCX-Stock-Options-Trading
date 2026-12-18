@@ -206,6 +206,7 @@ class TestRedTeamFixes(unittest.TestCase):
 
             with (
                 patch.object(pdash, "PKG_DIR", fake_root),
+                patch.object(cfg, "CHECKPOINTS_DIR", cp_dir),
                 patch.object(cfg, "CODE_FREEZE_UNTIL", ""),
                 patch.object(cfg, "reload_params", return_value=None),
                 patch.object(
@@ -292,28 +293,33 @@ def _check_node_hygiene(rel: str, node: ast.AST, fmt_specs: set[int]) -> list[st
 
 class TestSSOTAndCodeHygiene(unittest.TestCase):
     def test_all_post_routes_enforce_csrf(self) -> None:
-        src = (ROOT / "dashboard" / "paper_dashboard.py").read_text(encoding="utf-8")
-        tree = ast.parse(src)
-        post_handlers: list[str] = []
-        missing_csrf: list[str] = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.FunctionDef) or not _is_post_route_fn(node):
-                continue
-            post_handlers.append(node.name)
-            calls = [
-                n.func.id
-                for n in ast.walk(node)
-                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-            ]
-            if "_check_csrf" not in calls:
-                missing_csrf.append(node.name)
-        self.assertGreaterEqual(len(post_handlers), 9)
+        from dashboard.paper_dashboard import create_app
+
+        app = create_app(
+            lambda: {},
+            restart_handler=lambda: None,
+            lane_pause_handler=lambda _l, _p: {"ok": True},
+            flatten_handler=lambda _t, _r: {"ok": True},
+            flatten_all_handler=lambda _r: {"ok": True},
+        )
+        post_rules = [
+            r.rule for r in app.url_map.iter_rules() if "POST" in (r.methods or set())
+        ]
+        self.assertGreaterEqual(len(post_rules), 8)
+        client = app.test_client()
+        missing_csrf = []
+        for rule in post_rules:
+            resp = client.post(rule, json={})
+            if resp.status_code != 403:
+                missing_csrf.append((rule, resp.status_code))
         self.assertEqual(
-            missing_csrf, [], f"POST routes missing _check_csrf: {missing_csrf}"
+            missing_csrf, [], f"POST routes missing CSRF enforcement: {missing_csrf}"
         )
 
     def test_frontend_routes_and_dom_ids_exist(self) -> None:
-        py_src = (ROOT / "dashboard" / "paper_dashboard.py").read_text(encoding="utf-8")
+        from dashboard.paper_dashboard import create_app
+
+        app = create_app(lambda: {})
         js_src = (ROOT / "dashboard" / "static" / "mcx_dashboard.js").read_text(
             encoding="utf-8"
         )
@@ -321,7 +327,7 @@ class TestSSOTAndCodeHygiene(unittest.TestCase):
             encoding="utf-8"
         )
 
-        flask_routes = set(re.findall(r'@app\.(?:get|post|route)\("([^"]+)"', py_src))
+        flask_routes = {r.rule for r in app.url_map.iter_rules()}
         flask_prefixes = {r.split("/<")[0] for r in flask_routes}
         js_api_paths = {
             p.split("?")[0].rstrip("/")

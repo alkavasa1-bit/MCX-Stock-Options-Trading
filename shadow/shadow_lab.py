@@ -28,8 +28,6 @@ from strategy import exits
 
 log = logging.getLogger(__name__)
 
-# Re-export shared session classifier for backward compatibility
-classify_session_bucket = clock.classify_session_bucket
 
 
 def shadow_entry_price(
@@ -105,7 +103,6 @@ class ShadowStrategyLab:
     def __init__(self, reports_dir: Optional[Path] = None) -> None:
         self.reports_dir = reports_dir or cfg.REPORTS_DIR
         self.reports_dir.mkdir(parents=True, exist_ok=True)
-        self._entries_file = self.reports_dir / "shadow_entries.jsonl"
         self._ghosts_file = self.reports_dir / "shadow_ghosts.jsonl"
         self.open_shadows: Dict[str, ShadowPosition] = {}
         self._day: Optional[date] = None
@@ -129,9 +126,7 @@ class ShadowStrategyLab:
         if not isinstance(positions, list):
             return
         closed_ids = {
-            r.get("shadow_id")
-            for path in (self._entries_file, self._ghosts_file)
-            for r in _journal_rows(path)
+            r.get("shadow_id") for r in _journal_rows(self._ghosts_file)
         }
         for row in positions:
             if not isinstance(row, dict) or row.get("shadow_id") in closed_ids:
@@ -194,10 +189,6 @@ class ShadowStrategyLab:
             return
         self._day = today
         self._daily_counts.clear()
-        for row in _journal_rows(self._entries_file):
-            if str(row.get("entry_ts", ""))[:10] == today.isoformat():
-                key = (row["tag"], row["symbol"])
-                self._daily_counts[key] = self._daily_counts.get(key, 0) + 1
         self._seen_signals.clear()
 
     def _has_open(self, tag: str, symbol: str) -> bool:
@@ -368,8 +359,7 @@ class ShadowStrategyLab:
             "strategy_version": cfg.STRATEGY_VERSION,
             "checkpoint": cfg.STRATEGY_CHECKPOINT,
         }
-        target = self._entries_file if pos.category == "STRATEGY" else self._ghosts_file
-        append_jsonl_locked(target, rec)
+        append_jsonl_locked(self._ghosts_file, rec)
         del self.open_shadows[shadow_id]
         self.persist_state()
         return rec
@@ -380,28 +370,7 @@ class ShadowStrategyLab:
         profile: cfg.AssetProfile,
         live_bid: float,
         be_buf: float,
-        units: int,
     ) -> Optional[str]:
-        if profile.use_unified_exit:
-            stg, fl, rng = exits.compute_unified_floor(
-                pos.entry_fill,
-                pos.peak_bid,
-                pos.opt_risk_pts,
-                be_buf,
-                units,
-                pos.contract.tick_size,
-                profile,
-                prev_floor=pos.current_opt_sl if pos.active_rung >= 1 else 0.0,
-            )
-            if fl > pos.current_opt_sl:
-                pos.current_opt_sl = fl
-                pos.exit_stage = stg
-            elif pos.exit_stage != "STAGE2_OFI_LOCK" and rng >= pos.active_rung:
-                pos.exit_stage = stg
-            pos.active_rung = max(pos.active_rung, rng)
-            return exits.check_unified_target_hit(
-                pos, live_bid, units, pos.contract.tick_size, profile
-            )
         stg, new_sl, new_rng, r3_exit = exits.evaluate_classic_three_rung(
             pos.entry_fill,
             pos.peak_bid,
@@ -417,10 +386,6 @@ class ShadowStrategyLab:
         pos.current_opt_sl = max(pos.current_opt_sl, new_sl)
         pos.active_rung = max(pos.active_rung, new_rng)
         return r3_exit
-
-    @staticmethod
-    def _resolve_sl_exit_reason(pos: ShadowPosition, profile: cfg.AssetProfile) -> str:
-        return exits.resolve_sl_exit_reason(pos, profile)
 
     def _check_shadow_stop_breach(
         self,
@@ -450,7 +415,7 @@ class ShadowStrategyLab:
             if exits.check_sl_breach_tick(
                 pos, live_bid, profile, u_healthy, repeated_stub
             ):
-                return self._resolve_sl_exit_reason(pos, profile)
+                return exits.resolve_sl_exit_reason(pos, profile)
         else:
             pos.sl_breach_ticks = max(0, pos.sl_breach_ticks - 1)
         if pos.active_rung == 0 and u_breached and live_bid < pos.entry_fill:
@@ -494,7 +459,7 @@ class ShadowStrategyLab:
             pos.peak_bid = conf_pk
             pos.bars_since_peak = 0
         pos.mfe_r = max(pos.mfe_r, (pos.peak_bid - pos.entry_fill) / pos.opt_risk_pts)
-        floor_exit = self._update_shadow_floor(pos, profile, live_bid, be_buf, units)
+        floor_exit = self._update_shadow_floor(pos, profile, live_bid, be_buf)
         if floor_exit is not None:
             return self._close_shadow(sid, live_bid, floor_exit, now)
         if opt_micro is not None and (
@@ -545,7 +510,14 @@ class ShadowStrategyLab:
     ) -> Optional[str]:
         if pos.active_rung != 0:
             return None
-        dt_rsn = exits.check_pos_dead_trade(pos, live_bid, profile)
+        dt_rsn = exits.check_dead_trade_guard(
+            pos.bars_held,
+            pos.mfe_r,
+            live_bid,
+            pos.entry_fill,
+            pos.opt_risk_pts,
+            profile,
+        )
         if dt_rsn:
             return dt_rsn
         iv_rsn = exits.check_iv_crush_stall(
@@ -553,12 +525,6 @@ class ShadowStrategyLab:
         )
         if iv_rsn:
             return iv_rsn
-        if (
-            profile.stall_max_bars > 0
-            and pos.bars_held >= profile.stall_max_bars
-            and (pos.mfe_r < profile.stall_min_mfe_r or live_bid <= pos.entry_fill)
-        ):
-            return "EXIT_STALL_TIME"
         return None
 
     def on_5m_bar_close(
@@ -695,15 +661,6 @@ def _summarize_jsonl_by_tag(
     return out
 
 
-def summarize_shadow_strategies(
-    reports_dir: Optional[Path] = None, lane_filter: str = "", *, exit_day: str = ""
-) -> Dict[str, Dict[str, Any]]:
-    rdir = reports_dir or cfg.REPORTS_DIR
-    return _summarize_jsonl_by_tag(
-        rdir / "shadow_entries.jsonl", lane_filter=lane_filter, exit_day=exit_day
-    )
-
-
 def summarize_shadow_ghosts(
     reports_dir: Optional[Path] = None, lane_filter: str = "", *, exit_day: str = ""
 ) -> Dict[str, Dict[str, Any]]:
@@ -711,61 +668,3 @@ def summarize_shadow_ghosts(
     return _summarize_jsonl_by_tag(
         rdir / "shadow_ghosts.jsonl", lane_filter=lane_filter, exit_day=exit_day
     )
-
-
-def summarize_shadow_sessions(
-    reports_dir: Optional[Path] = None, lane_filter: str = "", *, exit_day: str = ""
-) -> Dict[str, Dict[str, Any]]:
-    """Groups closed Shadow Lab entries by (lane, session_bucket)."""
-    rdir = reports_dir or cfg.REPORTS_DIR
-    path = rdir / "shadow_entries.jsonl"
-    if not path.is_file():
-        return {}
-    buckets: Dict[str, List[Dict[str, Any]]] = {}
-    lf = lane_filter.strip().upper()
-    for ln in path.read_text(encoding="utf-8").splitlines():
-        if not ln.strip():
-            continue
-        try:
-            rec = json.loads(ln)
-            if exit_day and str(rec.get("exit_ts", ""))[:10] != exit_day:
-                continue
-            lane = str(rec.get("lane", "UNKNOWN")).upper()
-            if lf and lf != "ALL" and lane != lf:
-                continue
-            sess = str(rec.get("session_bucket", "UNKNOWN")).upper()
-            buckets.setdefault(f"{lane} | {sess}", []).append(rec)
-        except Exception as exc:
-            log.warning("Skipping malformed shadow session record in %s: %s", path, exc)
-            continue
-    out: Dict[str, Dict[str, Any]] = {}
-    for key, rows in sorted(buckets.items()):
-        n = len(rows)
-        wins = sum(1 for r in rows if float(r.get("net_pnl_inr", 0.0)) > 0)
-        net_sum = sum(float(r.get("net_pnl_inr", 0.0)) for r in rows)
-        gw = sum(
-            float(r.get("net_pnl_inr", 0.0))
-            for r in rows
-            if float(r.get("net_pnl_inr", 0.0)) > 0
-        )
-        gl = sum(
-            abs(float(r.get("net_pnl_inr", 0.0)))
-            for r in rows
-            if float(r.get("net_pnl_inr", 0.0)) < 0
-        )
-        avg_r = sum(float(r.get("net_r", 0.0)) for r in rows) / max(1, n)
-        avg_mfe = sum(float(r.get("mfe_r", 0.0)) for r in rows) / max(1, n)
-        pf = round(gw / gl, 2) if gl > 0 else (99.0 if gw > 0 else 0.0)
-        lane_part, sess_part = key.split(" | ", 1)
-        out[key] = {
-            "lane": lane_part,
-            "session_bucket": sess_part,
-            "trades": n,
-            "wins": wins,
-            "win_rate_pct": round((wins / max(1, n)) * 100.0, 1),
-            "net_pnl_inr": round(net_sum, 2),
-            "avg_r": round(avg_r, 3),
-            "avg_mfe_r": round(avg_mfe, 2),
-            "profit_factor": pf,
-        }
-    return out

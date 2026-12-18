@@ -51,6 +51,7 @@ from dashboard.analytics import (
     compute_gate_funnel,
     compute_max_dd_pcts,
     compute_trade_giveback,
+    FILTER_DISPLAY,
     compute_version_comparison,
     get_exit_variants_metadata,
     get_performance_summary,
@@ -64,8 +65,8 @@ from dashboard.filter_governance import (
     save_experiments,
 )
 from execution.execution_engine import compute_order_charges
+from execution.position_manager import load_open_positions_from_disk
 from execution.risk_manager import RiskManager
-from shadow.shadow_lab import summarize_shadow_sessions
 from strategy import exits
 
 DASH_DIR = Path(__file__).resolve().parent
@@ -415,86 +416,23 @@ def _available_dates(rdir: Path) -> List[str]:
 
 
 def _load_open_positions_from_file(rdir: Path) -> List[Dict[str, Any]]:
-    path = rdir / "open_positions.json"
-    if not path.is_file():
-        return []
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return []
-    if not isinstance(raw, dict):
+    positions = load_open_positions_from_disk(rdir)
+    if not positions:
         return []
     rows: List[Dict[str, Any]] = []
-    for tid, d in raw.items():
-        if not isinstance(d, dict):
-            continue
+    for tid, pos in positions.items():
         try:
-            cd = d.get("contract") or {}
-            lots = int(d.get("lots", 0))
-            lot_size = int(cd.get("lot_size", 0))
-            total_units = lots * lot_size
-            entry_fill = float(d.get("entry_fill", 0.0))
-            opt_risk_pts = float(d.get("opt_risk_pts", 0.0))
-            peak_bid = float(d.get("peak_bid", entry_fill))
-            live_bid = float(
-                d.get("last_live_bid")
-                if d.get("last_live_bid") is not None
-                else peak_bid
-            )
-            unr_inr = round((live_bid - entry_fill) * total_units, 2)
-            prof_key = str(d.get("profile_key") or "")
+            c = pos.contract
+            total_units = pos.lots * c.lot_size
+            live_bid = float(pos.last_live_bid if pos.last_live_bid is not None else pos.peak_bid)
+            unr_inr = round((live_bid - pos.entry_fill) * total_units, 2)
+            prof_key = pos.profile_key
             milestones: Dict[str, Any] = {}
-            if prof_key in cfg.PROFILES and cd:
+            if prof_key in cfg.PROFILES:
                 try:
                     prof = cfg.PROFILES[prof_key]
-                    contract = m.Contract(
-                        symbol=str(cd.get("symbol", d.get("symbol", ""))),
-                        exchange=str(cd.get("exchange", prof.exchange)),
-                        instrument_key=str(cd.get("instrument_key", "")),
-                        trading_symbol=str(cd.get("trading_symbol", "")),
-                        side=m.Side(str(cd.get("side", "CE"))),
-                        strike=float(cd.get("strike", 0.0)),
-                        expiry=date.fromisoformat(str(cd["expiry"]))
-                        if cd.get("expiry")
-                        else clock.today_ist(),
-                        lot_size=lot_size,
-                        tick_size=float(cd.get("tick_size", 0.05)),
-                        freeze_qty=int(cd.get("freeze_qty", 0)),
-                    )
-                    pos = m.Position(
-                        trade_id=str(d.get("trade_id", tid)),
-                        lane=m.Lane(str(d["lane"])),
-                        profile_key=prof_key,
-                        symbol=str(d.get("symbol", "")),
-                        contract=contract,
-                        lots=lots,
-                        entry_ts=datetime.fromisoformat(str(d["entry_ts"])),
-                        entry_fill=entry_fill,
-                        initial_opt_sl=float(d.get("initial_opt_sl", 0.0)),
-                        current_opt_sl=float(d.get("current_opt_sl", 0.0)),
-                        opt_risk_pts=opt_risk_pts,
-                        underlying_entry=float(d.get("underlying_entry", 0.0)),
-                        underlying_sl=float(d.get("underlying_sl", 0.0)),
-                        underlying_sl_active=bool(d.get("underlying_sl_active", True)),
-                        state=m.PositionState(
-                            str(d.get("state", m.PositionState.OPEN_ACTIVE.value))
-                        ),
-                        peak_bid=peak_bid,
-                        last_live_bid=live_bid,
-                        exit_stage=str(d.get("exit_stage", "OPEN_RISK")),
-                        active_rung=int(d.get("active_rung", 0)),
-                        bars_held=int(d.get("bars_held", 0)),
-                        bars_since_peak=int(d.get("bars_since_peak", 0)),
-                        mfe_r=float(d.get("mfe_r", 0.0)),
-                        mae_r=float(d.get("mae_r", 0.0)),
-                        sl_breach_ticks=int(d.get("sl_breach_ticks", 0)),
-                        u_sl_breach_ticks=int(d.get("u_sl_breach_ticks", 0)),
-                        entry_charges_inr=float(d.get("entry_charges_inr", 0.0)),
-                        setup_reason=str(d.get("setup_reason", "")),
-                        shadow_tags=tuple(d.get("shadow_tags", ())),
-                    )
                     est_sell = compute_order_charges(
-                        contract.exchange, "SELL", total_units, live_bid or entry_fill
+                        c.exchange, "SELL", total_units, live_bid or pos.entry_fill
                     )["total"]
                     be_buf = exits.compute_be_buf_pts(
                         pos.entry_charges_inr,
@@ -504,69 +442,46 @@ def _load_open_positions_from_file(rdir: Path) -> List[Dict[str, Any]]:
                         prof.exit_slip_ticks,
                     )
                     milestones = exits.describe_exit_milestones(pos, prof, be_buf)
-                except Exception:
-                    milestones: Dict[str, Any] = {}
-            active_rung = int(d.get("active_rung", 0))
-            s1_trg = (
-                float(milestones["stage1_trigger_px"])
-                if milestones.get("stage1_trigger_px")
-                else 0.0
-            )
-            s2_trg = (
-                float(milestones["stage2_trigger_px"])
-                if milestones.get("stage2_trigger_px")
-                else 0.0
-            )
-            tp_trg = (
-                float(milestones["target_px"]) if milestones.get("target_px") else 0.0
-            )
+                except Exception as exc:
+                    log.debug("Failed computing milestones for %s: %s", tid, exc)
+                    milestones = {}
+            active_rung = int(pos.active_rung)
+            s1_trg = float(milestones["stage1_trigger_px"]) if milestones.get("stage1_trigger_px") else 0.0
+            s2_trg = float(milestones["stage2_trigger_px"]) if milestones.get("stage2_trigger_px") else 0.0
+            tp_trg = float(milestones["target_px"]) if milestones.get("target_px") else 0.0
             rows.append(
                 {
-                    "trade_id": str(d.get("trade_id", tid)),
-                    "lane": str(d.get("lane", "")),
-                    "symbol": str(d.get("symbol", "")),
-                    "trading_symbol": str(
-                        cd.get("trading_symbol", d.get("symbol", ""))
-                    ),
-                    "side": str(cd.get("side", "")),
-                    "setup_reason": str(d.get("setup_reason", "")),
-                    "lots": lots,
-                    "lot_size": lot_size,
-                    "entry_ts": str(d.get("entry_ts", "")),
-                    "entry_fill": entry_fill,
-                    "initial_opt_sl": float(d.get("initial_opt_sl", 0.0)),
-                    "position_1r_inr": round(opt_risk_pts * total_units, 2),
+                    "trade_id": pos.trade_id,
+                    "lane": pos.lane.value,
+                    "symbol": pos.symbol,
+                    "trading_symbol": c.trading_symbol or pos.symbol,
+                    "side": c.side.value,
+                    "setup_reason": pos.setup_reason,
+                    "lots": pos.lots,
+                    "lot_size": c.lot_size,
+                    "entry_ts": pos.entry_ts.isoformat(),
+                    "entry_fill": pos.entry_fill,
+                    "initial_opt_sl": pos.initial_opt_sl,
+                    "position_1r_inr": round(pos.opt_risk_pts * total_units, 2),
                     "live_bid": round(live_bid, 2),
                     "last_live_bid": round(live_bid, 2),
-                    "s1_pending_confirm": bool(
-                        s1_trg > 0 and live_bid >= s1_trg and active_rung < 1
-                    ),
-                    "s2_pending_confirm": bool(
-                        s2_trg > 0 and live_bid >= s2_trg and active_rung < 2
-                    ),
-                    "tp_pending_confirm": bool(
-                        tp_trg > 0 and live_bid >= tp_trg and peak_bid < tp_trg
-                    ),
+                    "s1_pending_confirm": bool(s1_trg > 0 and live_bid >= s1_trg and active_rung < 1),
+                    "s2_pending_confirm": bool(s2_trg > 0 and live_bid >= s2_trg and active_rung < 2),
+                    "tp_pending_confirm": bool(tp_trg > 0 and live_bid >= tp_trg and pos.peak_bid < tp_trg),
                     "dead_trade_near": bool(
                         prof_key in cfg.PROFILES
                         and cfg.PROFILES[prof_key].dead_trade_max_bars > 0
-                        and int(d.get("bars_held", 0))
-                        >= cfg.PROFILES[prof_key].dead_trade_max_bars - 1
-                        and float(d.get("mfe_r", 0.0))
-                        < float(cfg.DEAD_TRADE_MAX_PEAK_R)
+                        and pos.bars_held >= cfg.PROFILES[prof_key].dead_trade_max_bars - 1
+                        and pos.mfe_r < float(cfg.DEAD_TRADE_MAX_PEAK_R)
                     ),
                     "cur_locked_net_inr": round(
-                        float(milestones["cur_locked_net_inr"])
-                        if milestones.get("cur_locked_net_inr")
-                        else 0.0,
+                        float(milestones["cur_locked_net_inr"]) if milestones.get("cur_locked_net_inr") else 0.0,
                         2,
                     ),
                     "unrealized_inr": unr_inr,
-                    "entry_charges_inr": round(
-                        float(d.get("entry_charges_inr", 0.0) or 0.0), 2
-                    ),
-                    "current_opt_sl": float(d.get("current_opt_sl", 0.0)),
-                    "sl_breach_ticks": int(d.get("sl_breach_ticks", 0)),
+                    "entry_charges_inr": round(float(pos.entry_charges_inr), 2),
+                    "current_opt_sl": pos.current_opt_sl,
+                    "sl_breach_ticks": pos.sl_breach_ticks,
                     "sl_confirm_ticks": int(
                         cfg.PROFIT_LOCK_CONFIRM_TICKS
                         if active_rung >= 1
@@ -576,21 +491,19 @@ def _load_open_positions_from_file(rdir: Path) -> List[Dict[str, Any]]:
                             else 3
                         )
                     ),
-                    "peak_bid": peak_bid,
+                    "peak_bid": pos.peak_bid,
                     "active_rung": active_rung,
-                    "exit_stage": str(d.get("exit_stage", "OPEN_RISK")),
-                    "mfe_r": round(float(d.get("mfe_r", 0.0)), 3),
-                    "mae_r": round(float(d.get("mae_r", 0.0)), 3),
-                    "bars_held": int(d.get("bars_held", 0)),
-                    "shadow_tags": list(d.get("shadow_tags", [])),
+                    "exit_stage": pos.exit_stage,
+                    "mfe_r": round(float(pos.mfe_r), 3),
+                    "mae_r": round(float(pos.mae_r), 3),
+                    "bars_held": pos.bars_held,
+                    "shadow_tags": list(pos.shadow_tags),
                     "milestones": milestones,
                 }
             )
         except Exception as exc:
             log.debug("Skipping malformed open position %s: %s", tid, exc)
-            continue
     return rows
-
 
 def _load_open_shadows_from_file(rdir: Path) -> List[Dict[str, Any]]:
     path = rdir / "open_shadows.json"
@@ -1179,17 +1092,6 @@ _EDITABLE_SCALARS = {
     "SHADOW_GHOST_LAB_ENABLED": bool,
 }
 
-_UNIFIED_EXIT_PROFILE_KEYS = {
-    "unified_stage1_trigger_r",
-    "unified_stage2_start_r",
-    "unified_trail_base_keep",
-    "unified_trail_slope",
-    "unified_trail_max_keep",
-    "unified_hard_target_r",
-    "unified_hard_target_cap_inr_per_lot",
-    "unified_hard_target_min_r",
-}
-
 _CLASSIC_EXIT_PROFILE_KEYS = set(CLASSIC_EXIT_PROFILE_KEYS)
 
 _EDITABLE_PROFILE_KEYS = {
@@ -1208,40 +1110,22 @@ _EDITABLE_PROFILE_KEYS = {
     "rung2_arm_r": float,
     "rung2_floor_r": float,
     "rung3_target_r": float,
-    "unified_stage1_trigger_r": float,
-    "unified_stage2_start_r": float,
-    "unified_trail_base_keep": float,
-    "unified_trail_slope": float,
-    "unified_trail_max_keep": float,
-    "unified_hard_target_r": float,
-    "unified_hard_target_cap_inr_per_lot": float,
-    "unified_hard_target_min_r": float,
     "opt_stop_confirm_ticks": int,
 }
 
 
-def _active_profile_keys(p: cfg.AssetProfile) -> List[str]:
-    skip = (
-        _CLASSIC_EXIT_PROFILE_KEYS
-        if bool(getattr(p, "use_unified_exit", False))
-        else _UNIFIED_EXIT_PROFILE_KEYS
-    )
-    return [f for f in _EDITABLE_PROFILE_KEYS if f not in skip]
+def _active_profile_keys(_p: cfg.AssetProfile) -> List[str]:
+    return list(_EDITABLE_PROFILE_KEYS)
 
 
 def _read_params_payload(rdir: Optional[Path] = None) -> Dict[str, Any]:
     exp_state = (
         load_experiments(rdir) if rdir is not None else {"active": {}, "history": []}
     )
-    use_unified_by_prof = {
-        pk: bool(getattr(p, "use_unified_exit", False))
-        for pk, p in cfg.PROFILES.items()
-    }
     return {
         "strategy_version": cfg.STRATEGY_VERSION,
         "checkpoint": cfg.STRATEGY_CHECKPOINT,
         "code_freeze_until": getattr(cfg, "CODE_FREEZE_UNTIL", ""),
-        "use_unified_exit_by_profile": use_unified_by_prof,
         "scalars": {k: getattr(cfg, k) for k in _EDITABLE_SCALARS},
         "profiles": {
             pk: {f: getattr(p, f) for f in _active_profile_keys(p)}
@@ -1253,7 +1137,6 @@ def _read_params_payload(rdir: Optional[Path] = None) -> Dict[str, Any]:
             for pk in ("CRUDEOIL", "NATGASMINI", "NSE_STOCK")
         },
         "experiments": exp_state,
-        "symbol_hard_target_pts": dict(cfg.SYMBOL_HARD_TARGET_PTS),
     }
 
 
@@ -1334,23 +1217,6 @@ def _patch_filter_by_profile_block(src: str, raw_map: Dict[str, Any]) -> str:
     return src[: m_fap.start(2)] + new_fap_body + src[m_fap.end(2) :]
 
 
-def _patch_hard_target_block(src: str, targets: Dict[str, Any]) -> str:
-    m_sht = re.search(
-        r"(SYMBOL_HARD_TARGET_PTS\s*(?::[^=]+)?=\s*\{)(.*?)(\n\})", src, re.DOTALL
-    )
-    if not m_sht:
-        return src
-    sht_body = m_sht.group(2)
-    for sym, pts in targets.items():
-        pts_raw = float(pts)
-        if not math.isfinite(pts_raw) or pts_raw < 0:
-            raise ValueError(f"Invalid hard target for {sym}: {pts}")
-        pts_f = round(pts_raw, 2)
-        pattern = re.compile(rf'("{re.escape(sym)}"\s*:\s*)([0-9]+(?:\.[0-9]+)?)')
-        sht_body, _ = pattern.subn(rf"\g<1>{pts_f}", sht_body, count=1)
-    return src[: m_sht.start(2)] + sht_body + src[m_sht.end(2) :]
-
-
 def _patch_single_profile_block(pc_body: str, pk: str, fields: Dict[str, Any]) -> str:
     m_blk = re.search(
         rf'("{re.escape(pk)}"\s*:\s*\{{)(.*?)(\n\s*\}},)', pc_body, re.DOTALL
@@ -1384,15 +1250,13 @@ def _patch_profile_configs_block(src: str, profiles: Dict[str, Any]) -> str:
 
 def _render_updated_params_source(orig_src: str, updates: Dict[str, Any]) -> str:
     """Safely updates scalar assignments, FILTER_ACTION, FILTER_ACTION_BY_PROFILE,
-    SYMBOL_HARD_TARGET_PTS, and PROFILE_SPECS fields.
+    and PROFILE_CONFIGS fields.
     """
     src = _patch_scalar_params(orig_src, updates.get("scalars") or {})
     if updates.get("filter_action"):
         src = _patch_filter_action_block(src, updates["filter_action"])
     if isinstance(updates.get("filter_action_by_profile"), dict):
         src = _patch_filter_by_profile_block(src, updates["filter_action_by_profile"])
-    if updates.get("symbol_hard_target_pts"):
-        src = _patch_hard_target_block(src, updates["symbol_hard_target_pts"])
     if updates.get("profiles"):
         src = _patch_profile_configs_block(src, updates["profiles"])
     ast.parse(src)
@@ -1423,7 +1287,7 @@ def _validate_params_source(src: str) -> None:
     to disk.
     """
     tree = ast.parse(src)
-    req_dicts = ("PROFILE_CONFIGS", "FILTER_ACTION", "SYMBOL_HARD_TARGET_PTS")
+    req_dicts = ("PROFILE_CONFIGS", "FILTER_ACTION")
     found_dicts: set[str] = set()
     for node in tree.body:
         target_name, value_node = _extract_top_level_assignment(node)
@@ -1556,7 +1420,6 @@ def _get_quant_brief_status(rdir: Path) -> Dict[str, Any]:
 
 
 _SETUP_HUMAN_PY = {
-    "OFI_EARLY_IGNITION": "Order-Flow Ignition",
     "OFI_IGNITION": "Order-Flow Ignition",
     "DONCHIAN_5M": "5m Breakout",
     "DONCHIAN_15M": "15m Breakout",
@@ -1818,22 +1681,17 @@ def _build_ops_health_summary(
     restarted_clean = bool(
         boot_ts is not None and last_err_epoch is not None and boot_ts > last_err_epoch
     )
-    # 2) Known AttributeError (core.clock.is_eia_flatten_time) is now present on
-    # core.clock
-    known_clock_fixed = "is_eia_flatten_time" in top_msg and hasattr(
-        clock, "is_eia_flatten_time"
-    )
-    # 3) The Quant Brief markdown explicitly marks the ops issue as FIXED / Patched /
+    # 2) The Quant Brief markdown explicitly marks the ops issue as FIXED / Patched /
     # Resolved
     md_marks_fixed = bool(
         re.search(r"\b(FIXED|PATCHED|RESOLVED)\b", md_text, flags=re.IGNORECASE)
         and re.search(
-            r"(watchdog|is_eia_flatten_time|daemon_alerts|ops|system health)",
+            r"(watchdog|daemon_alerts|ops|system health)",
             md_text,
             flags=re.IGNORECASE,
         )
     )
-    is_fixed = restarted_clean or known_clock_fixed or md_marks_fixed
+    is_fixed = restarted_clean or md_marks_fixed
 
     first_hhmm = str(day_errors[0].get("ts") or "")[11:16]
     last_hhmm = last_err_ts_str[11:16]
@@ -1974,15 +1832,17 @@ def _compute_brief_exit_friction_and_capture(
     gs_giveback = 0.0
     for t in gs_rows:
         mfe_r = float(t.get("mfe_r", 0.0) or 0.0)
+        net_r = float(t.get("net_r", 0.0) or 0.0)
+        net_pnl = float(t.get("net_pnl_inr", 0.0) or 0.0)
         one_r = (
             float(t.get("initial_opt_risk_pts", 0.0) or 0.0)
             * int(t.get("lots", 0) or 0)
             * int(t.get("lot_size", 0) or 0)
         )
         if mfe_r > 0 and one_r > 0:
-            gs_giveback += max(
-                0.0, mfe_r * one_r - float(t.get("gross_pnl_inr", 0.0) or 0.0)
-            )
+            gs_giveback += compute_trade_giveback(mfe_r, net_r, net_pnl, one_r)[
+                "giveback_net_inr"
+            ]
     st_rows = [
         t
         for t in session_trades
@@ -2663,25 +2523,13 @@ def _build_profiles_summary() -> List[Dict[str, Any]]:
                 "adx_min": p.adx_min,
                 "sl_atr_mult": p.sl_atr_mult,
                 "min_opt_risk_pct": p.min_opt_risk_pct,
-                "exit_mode": "UNIFIED" if p.use_unified_exit else "CLASSIC_3RUNG",
-                "stage1_r": p.unified_stage1_trigger_r
-                if p.use_unified_exit
-                else p.rung1_arm_r,
-                "stage2_r": p.unified_stage2_start_r
-                if p.use_unified_exit
-                else p.rung2_arm_r,
-                "trail_base_keep": p.unified_trail_base_keep
-                if p.use_unified_exit
-                else 0.0,
-                "trail_max_keep": p.unified_trail_max_keep
-                if p.use_unified_exit
-                else 0.0,
-                "hard_target_r": p.unified_hard_target_r
-                if p.use_unified_exit
-                else p.rung3_target_r,
-                "hard_target_cap_inr_per_lot": p.unified_hard_target_cap_inr_per_lot
-                if p.use_unified_exit
-                else 0.0,
+                "exit_mode": "CLASSIC_3RUNG",
+                "stage1_r": p.rung1_arm_r,
+                "stage2_r": p.rung2_arm_r,
+                "trail_base_keep": 0.0,
+                "trail_max_keep": 0.0,
+                "hard_target_r": p.rung3_target_r,
+                "hard_target_cap_inr_per_lot": 0.0,
                 "open_sl_confirm_ticks": p.opt_stop_confirm_ticks,
                 "profit_lock_confirm_ticks": cfg.PROFIT_LOCK_CONFIRM_TICKS,
             }
@@ -2872,7 +2720,6 @@ def _build_full_state_for_ctx(
         st.setdefault("token_expiry_iso", clock.next_token_expiry_ist().isoformat())
         st.setdefault("token_expiry_sec", int(clock.seconds_until_token_expiry()))
         st["profiles_summary"] = _build_profiles_summary()
-        st["symbol_hard_target_pts"] = dict(cfg.SYMBOL_HARD_TARGET_PTS)
         st["recent_alerts"] = _read_cached_alerts(ctx)
         sync_key = _compute_advisor_sync_key(ctx.rdir)
         st["advisor_sync_key"] = sync_key
@@ -2924,6 +2771,7 @@ def _build_full_state_for_ctx(
             "live_mutation_locked": bool(freeze_active or open_cnt > 0),
             "lock_reasons": lock_reasons,
         }
+        st["filter_display"] = dict(FILTER_DISPLAY)
         st["instrument_cards"] = _build_instrument_cards(
             st.get("radar") or [], st.get("open_positions") or []
         )
@@ -2937,7 +2785,7 @@ def _build_full_state_for_ctx(
 def _route_index(ctx: _DashboardCtx):
     boot_ts = ctx.boot_ts
     csrf_token = ctx.csrf_token
-    html = render_template("mcx_dashboard.html", boot_ts=boot_ts, csrf_token=csrf_token)
+    html = render_template("mcx_dashboard.html", boot_ts=boot_ts, csrf_token=csrf_token, strategy_version=cfg.STRATEGY_VERSION)
     return Response(
         html,
         mimetype="text/html",
@@ -3276,7 +3124,7 @@ def _route_api_advisor(ctx: _DashboardCtx):
             "saved_loss_inr": round(-sum(nets_g), 2),
         }
 
-    s_sess = summarize_shadow_sessions(ctx.rdir, lane_filter=lane_q)
+    s_sess: Dict[str, Any] = {}
     allowed_tids = (
         {str(t.get("trade_id")) for t in filtered_trades if t.get("trade_id")}
         if scope_q != "ALL"
@@ -3459,7 +3307,7 @@ def _route_api_params_apply(
         ), 428
 
     # Auto-backup before writing
-    cp_dir = PKG_DIR / "checkpoints" / "params_history"
+    cp_dir = cfg.CHECKPOINTS_DIR
     cp_dir.mkdir(parents=True, exist_ok=True)
     ts_tag = clock.now_ist().strftime("%Y%m%d_%H%M%S")
     backup_file = cp_dir / f"trading_params_{ts_tag}.py"
@@ -3495,7 +3343,7 @@ def _route_api_params_apply(
         "ts": clock.now_ist().isoformat(),
         "version": cfg.STRATEGY_VERSION,
         "note": note,
-        "backup_file": str(backup_file.relative_to(PKG_DIR)),
+        "backup_file": str(backup_file.relative_to(cp_dir.parent.parent)),
     }
     append_jsonl_locked(ctx.rdir / "checkpoints.jsonl", rec)
 
@@ -3563,8 +3411,9 @@ def _route_api_checkpoints_rollback(
     target = next((x for x in items if str(x.get("id")) == cp_id), None)
     if not target:
         return jsonify({"ok": False, "error": "Checkpoint not found"}), 404
-    allowed_dir = (PKG_DIR / "checkpoints" / "params_history").resolve()
-    bpath = (PKG_DIR / str(target.get("backup_file", ""))).resolve()
+    allowed_dir = cfg.CHECKPOINTS_DIR.resolve()
+    cp_root = cfg.CHECKPOINTS_DIR.parent.parent
+    bpath = (cp_root / str(target.get("backup_file", "")).strip()).resolve()
     if not bpath.is_relative_to(allowed_dir):
         return jsonify({"ok": False, "error": "Invalid backup path"}), 400
     if not bpath.is_file():
@@ -3653,117 +3502,57 @@ def _route_api_quant_brief_dismiss(
     return jsonify({"ok": True, "dismissed_version_key": version_key})
 
 
-def _register_core_routes(app: Flask, ctx: _DashboardCtx) -> None:
-    @app.get("/")
-    def index() -> Any:
-        return _route_index(ctx)
-
-    @app.get("/health")
-    def health() -> Any:
-        return _route_health(ctx)
-
-    @app.get("/api/state")
-    def api_state() -> Any:
-        return _route_api_state(ctx)
-
-    @app.get("/api/stream")
-    def api_stream() -> Any:
-        return _route_api_stream(ctx)
-
-    @app.get("/api/orders")
-    def api_orders() -> Any:
-        return _route_api_orders(ctx)
-
-    @app.get("/api/logs")
-    def api_logs() -> Any:
-        return _route_api_logs(ctx)
-
-    @app.get("/api/quant-brief")
-    def api_quant_brief() -> Any:
-        return _route_api_quant_brief(ctx)
-
-
-def _register_analytics_routes(app: Flask, ctx: _DashboardCtx) -> None:
-    @app.get("/api/trades")
-    def api_trades() -> Any:
-        return _route_api_trades(ctx)
-
-    @app.get("/api/trade/<trade_id>")
-    def api_trade_detail(trade_id: str) -> Any:
-        return _route_api_trade_detail(ctx, trade_id)
-
-    @app.get("/api/trades.csv")
-    def api_trades_csv() -> Any:
-        return _route_api_trades_csv(ctx)
-
-    @app.get("/api/portfolio")
-    def api_portfolio() -> Any:
-        return _route_api_portfolio(ctx)
-
-    @app.get("/api/advisor")
-    def api_advisor() -> Any:
-        return _route_api_advisor(ctx)
-
-    @app.get("/api/gates")
-    def api_gates() -> Any:
-        return _route_api_gates(ctx)
-
-    @app.get("/api/checkpoints")
-    def api_checkpoints() -> Any:
-        return _route_api_checkpoints(ctx)
-
-    @app.get("/api/params")
-    def api_params_get() -> Any:
-        return _route_api_params_get(ctx)
-
-
-def _register_control_routes(app: Flask, ctx: _DashboardCtx) -> None:
-    @app.post("/api/restart")
-    def api_restart() -> Any:
-        return _route_api_restart(ctx, _check_csrf(ctx.csrf_token, "restart"))
-
-    @app.post("/api/lane/pause")
-    def api_lane_pause() -> Any:
-        return _route_api_lane_pause(ctx, _check_csrf(ctx.csrf_token, "pause"))
-
-    @app.post("/api/position/flatten")
-    def api_position_flatten() -> Any:
-        return _route_api_position_flatten(ctx, _check_csrf(ctx.csrf_token, "flatten"))
-
-    @app.post("/api/positions/flatten_all")
-    def api_positions_flatten_all() -> Any:
-        return _route_api_positions_flatten_all(
-            ctx, _check_csrf(ctx.csrf_token, "flatten")
+def _register_all_routes(app: Flask, ctx: _DashboardCtx) -> None:
+    """Declarative route registration table (#40)."""
+    get_routes = (
+        ("/", "index", _route_index),
+        ("/health", "health", _route_health),
+        ("/api/state", "api_state", _route_api_state),
+        ("/api/stream", "api_stream", _route_api_stream),
+        ("/api/orders", "api_orders", _route_api_orders),
+        ("/api/logs", "api_logs", _route_api_logs),
+        ("/api/quant-brief", "api_quant_brief", _route_api_quant_brief),
+        ("/api/trades", "api_trades", _route_api_trades),
+        ("/api/trades.csv", "api_trades_csv", _route_api_trades_csv),
+        ("/api/portfolio", "api_portfolio", _route_api_portfolio),
+        ("/api/advisor", "api_advisor", _route_api_advisor),
+        ("/api/gates", "api_gates", _route_api_gates),
+        ("/api/checkpoints", "api_checkpoints", _route_api_checkpoints),
+        ("/api/params", "api_params_get", _route_api_params_get),
+    )
+    for path, endpoint, handler in get_routes:
+        app.add_url_rule(
+            path,
+            endpoint=endpoint,
+            view_func=lambda _h=handler: _h(ctx),
+            methods=["GET"],
         )
 
+    app.add_url_rule(
+        "/api/trade/<trade_id>",
+        endpoint="api_trade_detail",
+        view_func=lambda trade_id: _route_api_trade_detail(ctx, trade_id),
+        methods=["GET"],
+    )
 
-def _register_mutation_routes(app: Flask, ctx: _DashboardCtx) -> None:
-    @app.post("/api/params/preview")
-    def api_params_preview() -> Any:
-        return _route_api_params_preview(ctx, _check_csrf(ctx.csrf_token, "params"))
-
-    @app.post("/api/params/apply")
-    def api_params_apply() -> Any:
-        return _route_api_params_apply(ctx, _check_csrf(ctx.csrf_token, "params"))
-
-    @app.post("/api/experiments/graduate")
-    def api_experiments_graduate() -> Any:
-        return _route_api_experiments_graduate(
-            ctx, _check_csrf(ctx.csrf_token, "params")
+    post_routes = (
+        ("/api/restart", "api_restart", _route_api_restart, "restart"),
+        ("/api/lane/pause", "api_lane_pause", _route_api_lane_pause, "pause"),
+        ("/api/position/flatten", "api_position_flatten", _route_api_position_flatten, "flatten"),
+        ("/api/positions/flatten_all", "api_positions_flatten_all", _route_api_positions_flatten_all, "flatten"),
+        ("/api/params/preview", "api_params_preview", _route_api_params_preview, "params"),
+        ("/api/params/apply", "api_params_apply", _route_api_params_apply, "params"),
+        ("/api/experiments/graduate", "api_experiments_graduate", _route_api_experiments_graduate, "params"),
+        ("/api/checkpoints/rollback", "api_checkpoints_rollback", _route_api_checkpoints_rollback, "params"),
+        ("/api/quant-brief/dismiss", "api_quant_brief_dismiss", _route_api_quant_brief_dismiss, "quant_brief"),
+    )
+    for path, endpoint, handler, csrf_scope in post_routes:
+        app.add_url_rule(
+            path,
+            endpoint=endpoint,
+            view_func=lambda _h=handler, _s=csrf_scope: _h(ctx, _check_csrf(ctx.csrf_token, _s)),
+            methods=["POST"],
         )
-
-    @app.post("/api/checkpoints/rollback")
-    def api_checkpoints_rollback() -> Any:
-        return _route_api_checkpoints_rollback(
-            ctx, _check_csrf(ctx.csrf_token, "params")
-        )
-
-    @app.post("/api/quant-brief/dismiss")
-    def api_quant_brief_dismiss() -> Any:
-        return _route_api_quant_brief_dismiss(
-            ctx, _check_csrf(ctx.csrf_token, "quant_brief")
-        )
-
 
 def create_app(
     state_provider: Callable[[], Dict[str, Any]],
@@ -3805,10 +3594,7 @@ def create_app(
         flatten_all_handler=flatten_all_handler,
         config_lock=state_lock or cfg.PARAMS_LOCK,
     )
-    _register_core_routes(app, ctx)
-    _register_analytics_routes(app, ctx)
-    _register_control_routes(app, ctx)
-    _register_mutation_routes(app, ctx)
+    _register_all_routes(app, ctx)
     setattr(app, "notify_live_update", ctx.notify_update)
     setattr(app, "dashboard_ctx", ctx)
     return app

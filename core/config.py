@@ -53,10 +53,48 @@ def _resolve_env_file() -> Path:
     return TITANIUM_CORE_DIR / ".env"
 
 
+def _read_env_key(path: Path, key: str) -> str:
+    try:
+        for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == key:
+                return v.strip().strip('"').strip("'")
+    except OSError:
+        return ""
+    return ""
+
+
+def _resolve_data_dir() -> Path:
+    explicit = os.getenv("TITANIUM_DATA_DIR", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    local_val = _read_env_key(PKG_DIR / ".env", "TITANIUM_DATA_DIR")
+    if local_val:
+        return Path(local_val).expanduser()
+    return PKG_DIR
+
+
 ENV_FILE_PATH = _resolve_env_file()
-CACHE_DIR = PKG_DIR / "cache"
-REPORTS_DIR = PKG_DIR / "reports"
-LOCK_FILE = Path(os.getenv("TITANIUM_LOCK_FILE", str(PKG_DIR / ".daemon.lock")))
+DATA_DIR = _resolve_data_dir()
+CACHE_DIR = DATA_DIR / "cache"
+REPORTS_DIR = DATA_DIR / "reports"
+CHECKPOINTS_DIR = DATA_DIR / "checkpoints" / "params_history"
+LOCK_FILE = Path(os.getenv("TITANIUM_LOCK_FILE", str(DATA_DIR / ".daemon.lock")))
+
+HTTP_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 "
+    "Safari/537.36"
+)
+
+LANE_TO_PROFILE: Dict[str, str] = {
+    "MCX_CRUDE": "CRUDEOIL",
+    "MCX_NATGAS": "NATGASMINI",
+    "NSE_STOCKS": "NSE_STOCK",
+}
 
 
 @dataclass(frozen=True)
@@ -74,10 +112,6 @@ class AssetProfile:
     adx_min: float
     adx_lunch_min: float
     breakout_lookback: int
-    require_daily_trend: bool
-    require_nifty_15m_ema: bool
-    require_opt_vwap_confirm: bool
-    min_opt_vol_ratio: float
     max_trades_per_symbol_day: int
     min_body_ratio: float
     min_vol_ratio: float
@@ -99,8 +133,6 @@ class AssetProfile:
     rung3_target_r: float
     stagnation_tighten_bars: int
     paper_only: bool
-    stall_max_bars: int
-    stall_min_mfe_r: float
     capital_rs: float
     min_trade_risk_rs: float
     max_trade_risk_rs: float
@@ -115,17 +147,6 @@ class AssetProfile:
     day_lock_start_rs: float = 6_000.0
     day_lock_keep_pct: float = 0.65
     daily_profit_halt_rs: float = 15_000.0
-    use_unified_exit: bool = True
-    unified_stage1_trigger_r: float = 0.65
-    unified_stage1_cap_inr_per_lot: float = 1_500.0
-    unified_stage2_start_r: float = 0.95
-    unified_stage2_cap_inr_per_lot: float = 2_500.0
-    unified_trail_base_keep: float = 0.42
-    unified_trail_slope: float = 0.12
-    unified_trail_max_keep: float = 0.82
-    unified_hard_target_r: float = 0.0
-    unified_hard_target_cap_inr_per_lot: float = 0.0
-    unified_hard_target_min_r: float = 1.50
     dead_trade_max_bars: int = 4
     min_opt_risk_pct: float = 0.08
     allowed_setups: Tuple[str, ...] = ()
@@ -140,8 +161,11 @@ def _build_profiles(params_mod: Any = tp) -> Dict[str, AssetProfile]:
 
 PARAMS_LOCK = threading.RLock()
 PROFILES: Dict[str, AssetProfile] = _build_profiles(tp)
-_RAW_MODE = os.getenv("EXPANSION_EXECUTION_MODE", "PAPER").strip().upper()
-EXECUTION_MODE = "PAPER" if tp.PAPER_ONLY_LOCK else _RAW_MODE
+EXECUTION_MODE = (
+    "PAPER"
+    if tp.PAPER_ONLY_LOCK
+    else os.getenv("EXPANSION_EXECUTION_MODE", "PAPER").strip().upper()
+)
 
 
 def __getattr__(name: str) -> Any:
@@ -259,31 +283,24 @@ def _validate_account_limits(pm: Any) -> None:
         raise ConfigValidationError(
             f"ACCOUNT_MAX_DAILY_LOSS_PCT must be in (0, 1], got {acct_loss_pct}"
         )
-    for sym, pts in pm.SYMBOL_HARD_TARGET_PTS.items():
-        if float(pts) <= 0.0:
-            raise ConfigValidationError(f"Invalid SYMBOL_HARD_TARGET_PTS[{sym}]={pts}")
-    _validate_entry_and_pullback_limits(pm)
+    _validate_entry_limits(pm)
 
 
-def _validate_entry_and_pullback_limits(pm: Any) -> None:
-    if float(getattr(pm, "MIN_PRE_ENTRY_DRIFT_5M_ATR", 0.0)) < 0.0:
+def _validate_entry_limits(pm: Any) -> None:
+    if float(pm.MIN_PRE_ENTRY_DRIFT_5M_ATR) < 0.0:
         raise ConfigValidationError("MIN_PRE_ENTRY_DRIFT_5M_ATR must be >= 0")
-    if float(getattr(pm, "MAX_PRE_ENTRY_IV_SPIKE_5M_PCT", 0.0)) < 0.0:
+    if float(pm.MAX_PRE_ENTRY_IV_SPIKE_5M_PCT) < 0.0:
         raise ConfigValidationError("MAX_PRE_ENTRY_IV_SPIKE_5M_PCT must be >= 0")
-    if float(getattr(pm, "MAX_ENTRY_VWAP_DIST_ATR", 2.50)) <= 0.0:
+    if float(pm.MAX_ENTRY_VWAP_DIST_ATR) <= 0.0:
         raise ConfigValidationError("MAX_ENTRY_VWAP_DIST_ATR must be > 0")
-    if not (0.5 < float(getattr(pm, "MAX_ENTRY_DAY_RANGE_POS", 0.85)) <= 1.0):
+    if not (0.5 < float(pm.MAX_ENTRY_DAY_RANGE_POS) <= 1.0):
         raise ConfigValidationError("MAX_ENTRY_DAY_RANGE_POS must be in (0.5, 1.0]")
-    if float(getattr(pm, "MAX_ENTRY_OPT_DRIFT_5M_R", 0.50)) <= 0.0:
+    if float(pm.MAX_ENTRY_OPT_DRIFT_5M_R) <= 0.0:
         raise ConfigValidationError("MAX_ENTRY_OPT_DRIFT_5M_R must be > 0")
-    if float(getattr(pm, "ARMED_INTRABAR_MAX_VWAP_ATR", 1.80)) <= 0.0:
+    if float(pm.ARMED_INTRABAR_MAX_VWAP_ATR) <= 0.0:
         raise ConfigValidationError("ARMED_INTRABAR_MAX_VWAP_ATR must be > 0")
-    if float(getattr(pm, "ARMED_INTRABAR_MIN_BREAK_ATR", 0.08)) < 0.0:
+    if float(pm.ARMED_INTRABAR_MIN_BREAK_ATR) < 0.0:
         raise ConfigValidationError("ARMED_INTRABAR_MIN_BREAK_ATR must be >= 0")
-    if not (0.0 <= float(getattr(pm, "PULLBACK_LIMIT_DEPTH_R", 0.25)) < 1.0):
-        raise ConfigValidationError("PULLBACK_LIMIT_DEPTH_R must be in [0, 1)")
-    if int(getattr(pm, "PULLBACK_LIMIT_TIMEOUT_SEC", 180)) <= 0:
-        raise ConfigValidationError("PULLBACK_LIMIT_TIMEOUT_SEC must be > 0")
 
 
 def _validate_profile_core(name: str, p: AssetProfile) -> None:
@@ -324,24 +341,13 @@ def _validate_profile_exits(name: str, p: AssetProfile) -> None:
         raise ConfigValidationError(f"{name}: invalid 3-rung ordering")
     if not (p.rung1_floor_r < p.rung2_floor_r < p.rung2_arm_r):
         raise ConfigValidationError(f"{name}: invalid rung floor ordering")
-    if not (0.0 < p.unified_stage1_trigger_r < p.unified_stage2_start_r):
-        raise ConfigValidationError(f"{name}: invalid unified stage trigger ordering")
-    if not (0.0 < p.unified_trail_base_keep <= p.unified_trail_max_keep < 1.0):
-        raise ConfigValidationError(f"{name}: invalid unified trail keep bounds")
-    if p.unified_hard_target_r < 0.0 or (
-        p.unified_hard_target_r > 0.0
-        and p.unified_hard_target_r <= p.unified_stage2_start_r
-    ):
-        raise ConfigValidationError(
-            f"{name}: unified_hard_target_r must be 0 or > unified_stage2_start_r"
-        )
-    if p.unified_hard_target_cap_inr_per_lot < 0.0 or p.unified_hard_target_min_r < 0.0:
-        raise ConfigValidationError(f"{name}: invalid unified hard target cap/min_r")
 
 
 def _validate_profile_bounds(name: str, p: AssetProfile) -> None:
     if p.day_lock_start_rs < 0.0 or not (0.0 <= p.day_lock_keep_pct < 1.0):
         raise ConfigValidationError(f"{name}: invalid day lock parameters")
+    if p.daily_profit_halt_rs < 0.0:
+        raise ConfigValidationError(f"{name}: daily_profit_halt_rs must be >= 0")
     if p.stagnation_tighten_bars < 0 or p.stagnation_tighten_bars > 10:
         raise ConfigValidationError(f"{name}: stagnation_tighten_bars must be 0..10")
     if not (0.0 < p.min_opt_risk_pct < p.max_opt_risk_pct <= 1.0):
@@ -367,11 +373,8 @@ def validate_config(
 ) -> None:
     """Fail-fast startup and workbench validation for all configuration invariants."""
     pm = tp if params_mod is None else params_mod
-    mode = (
-        ("PAPER" if pm.PAPER_ONLY_LOCK else _RAW_MODE)
-        if execution_mode is None
-        else execution_mode
-    )
+    live_raw_mode = os.getenv("EXPANSION_EXECUTION_MODE", "PAPER").strip().upper()
+    mode = live_raw_mode if execution_mode is None else execution_mode
     port = pm.DASHBOARD_PORT if dashboard_port is None else dashboard_port
     profs = (
         (_build_profiles(pm) if params_mod is not None else PROFILES)

@@ -417,6 +417,13 @@ class StrategyEngine:
             return m.Side.PE
         return None
 
+    @staticmethod
+    def _effective_adx_min(profile: cfg.AssetProfile, now: datetime) -> float:
+        hm = clock.hhmm(now)
+        if profile.adx_lunch_min > 0 and 1130 <= hm < 1330:
+            return max(profile.adx_min, profile.adx_lunch_min)
+        return profile.adx_min
+
     def _eval_single_setup(
         self,
         setup_name: str,
@@ -426,15 +433,16 @@ class StrategyEngine:
         snap: IndicatorSnapshot,
         dh: float,
         dl: float,
+        adx_min: float,
     ) -> Optional[m.Side]:
         if setup_name.startswith("PDHL_"):
             return self._detect_pdhl(bar, ref_prev, snap)
         if setup_name.startswith("DONCHIAN_"):
-            if snap.adx14 < profile.adx_min:
+            if snap.adx14 < adx_min:
                 return None
             return self._detect_donchian(bar, snap, dh, dl)
         if setup_name == "EMA_PULLBACK":
-            if snap.adx14 < profile.adx_min:
+            if snap.adx14 < adx_min:
                 return None
             return self._detect_ema_pullback(bar, ref_prev, snap)
         if setup_name == "VWAP_RECLAIM_REV":
@@ -452,7 +460,9 @@ class StrategyEngine:
         snap: IndicatorSnapshot,
         dh: float,
         dl: float,
+        adx_min: Optional[float] = None,
     ) -> Tuple[Optional[m.Side], str, bool, Optional[Tuple[str, str]]]:
+        adx_min = float(profile.adx_min if adx_min is None else adx_min)
         """Market-first setup routing: evaluates ONLY enabled, non-symbol-blocked
         setups in deterministic priority order so a disabled setup can never suppress
         an eligible setup on the same candle.
@@ -476,12 +486,12 @@ class StrategyEngine:
         for setup_name in ordered_setups:
             if (allowed and setup_name not in allowed) or setup_name in blocked_for_sym:
                 continue
-            if setup_name == donchian_name and snap.adx14 < profile.adx_min:
+            if setup_name == donchian_name and snap.adx14 < adx_min:
                 if (dh > 0 and bar.close > dh) or (dl > 0 and bar.close < dl):
                     low_adx_breakout = True
                 continue
             side = self._eval_single_setup(
-                setup_name, profile, bar, ref_prev, snap, dh, dl
+                setup_name, profile, bar, ref_prev, snap, dh, dl, adx_min
             )
             if side is not None:
                 return side, setup_name, False, None
@@ -496,92 +506,12 @@ class StrategyEngine:
             if not (is_disabled or is_sym_blocked):
                 continue
             side = self._eval_single_setup(
-                setup_name, profile, bar, ref_prev, snap, dh, dl
+                setup_name, profile, bar, ref_prev, snap, dh, dl, adx_min
             )
             if side is not None:
                 reason = "SETUP_DISABLED" if is_disabled else "SYMBOL_SETUP_BLOCKED"
                 return None, "", False, (reason, setup_name)
         return None, "", False, None
-
-    def _check_nifty_and_htf(
-        self,
-        profile_key: str,
-        profile: cfg.AssetProfile,
-        lane: m.Lane,
-        symbol: str,
-        underlying_key: str,
-        side: m.Side,
-        setup_reason: str,
-        bar: m.Bar,
-        snap: IndicatorSnapshot,
-        now: datetime,
-        shadow_tags: Optional[List[str]] = None,
-    ) -> Optional[m.DecisionEvent]:
-        if profile.require_nifty_15m_ema:
-            return self._check_nifty_ema_gate(lane, symbol, side, bar, now)
-        if profile.exchange == "NSE_FO" and setup_reason not in (
-            "VWAP_RECLAIM_REV",
-            "FAILED_BO_REV",
-        ):
-            rs_err = self._check_nse_relative_strength(
-                profile_key,
-                lane,
-                symbol,
-                underlying_key,
-                side,
-                bar,
-                snap,
-                now,
-                shadow_tags=shadow_tags,
-            )
-            if rs_err is not None:
-                return rs_err
-        if profile.require_daily_trend:
-            return self._check_daily_trend_gate(
-                lane, symbol, underlying_key, side, bar, snap, now
-            )
-        return None
-
-    def _check_nifty_ema_gate(
-        self, lane: m.Lane, symbol: str, side: m.Side, bar: m.Bar, now: datetime
-    ) -> Optional[m.DecisionEvent]:
-        nif = self.md.snapshot(cfg.NIFTY_SPOT_KEY, 15)
-        if nif.bars_count < 21:
-            return self._emit(
-                m.DecisionEvent(
-                    now,
-                    lane,
-                    symbol,
-                    bar.ts,
-                    m.DecisionStatus.REJECTED_ELIGIBILITY,
-                    "NIFTY_UNREADY",
-                )
-            )
-        if side == m.Side.CE and not (nif.ema_fast > nif.ema_slow):
-            return self._emit(
-                m.DecisionEvent(
-                    now,
-                    lane,
-                    symbol,
-                    bar.ts,
-                    m.DecisionStatus.NO_SIGNAL,
-                    "REGIME_MISMATCH",
-                    detail=f"side=CE nifty_ema={nif.ema_fast:.1f}<={nif.ema_slow:.1f}",
-                )
-            )
-        if side == m.Side.PE and not (nif.ema_fast < nif.ema_slow):
-            return self._emit(
-                m.DecisionEvent(
-                    now,
-                    lane,
-                    symbol,
-                    bar.ts,
-                    m.DecisionStatus.NO_SIGNAL,
-                    "REGIME_MISMATCH",
-                    detail=f"side=PE nifty_ema={nif.ema_fast:.1f}>={nif.ema_slow:.1f}",
-                )
-            )
-        return None
 
     def _check_nse_relative_strength(
         self,
@@ -636,65 +566,6 @@ class StrategyEngine:
             )
         )
 
-    def _check_daily_trend_gate(
-        self,
-        lane: m.Lane,
-        symbol: str,
-        underlying_key: str,
-        side: m.Side,
-        bar: m.Bar,
-        snap: IndicatorSnapshot,
-        now: datetime,
-    ) -> Optional[m.DecisionEvent]:
-        s60 = self.md.snapshot(underlying_key, 60)
-        if s60.bars_count < 21 or snap.daily_ema20 <= 0:
-            return self._emit(
-                m.DecisionEvent(
-                    now,
-                    lane,
-                    symbol,
-                    bar.ts,
-                    m.DecisionStatus.NO_SIGNAL,
-                    "HTF_UNREADY",
-                    detail=f"bars60={s60.bars_count} dema20={snap.daily_ema20:.2f}",
-                )
-            )
-        if side == m.Side.CE and not (
-            s60.ema_fast > s60.ema_slow and snap.daily_close > snap.daily_ema20
-        ):
-            return self._emit(
-                m.DecisionEvent(
-                    now,
-                    lane,
-                    symbol,
-                    bar.ts,
-                    m.DecisionStatus.NO_SIGNAL,
-                    "REGIME_MISMATCH",
-                    detail=(
-                        f"side=CE htf60={s60.ema_fast:.1f}/{s60.ema_slow:.1f} "
-                        f"d={snap.daily_close:.1f}/{snap.daily_ema20:.1f}"
-                    ),
-                )
-            )
-        if side == m.Side.PE and not (
-            s60.ema_fast < s60.ema_slow and snap.daily_close < snap.daily_ema20
-        ):
-            return self._emit(
-                m.DecisionEvent(
-                    now,
-                    lane,
-                    symbol,
-                    bar.ts,
-                    m.DecisionStatus.NO_SIGNAL,
-                    "REGIME_MISMATCH",
-                    detail=(
-                        f"side=PE htf60={s60.ema_fast:.1f}/{s60.ema_slow:.1f} "
-                        f"d={snap.daily_close:.1f}/{snap.daily_ema20:.1f}"
-                    ),
-                )
-            )
-        return None
-
     def _check_post_setup_gates(
         self,
         profile_key: str,
@@ -709,21 +580,23 @@ class StrategyEngine:
         now: datetime,
         shadow_tags: Optional[List[str]] = None,
     ) -> Optional[m.DecisionEvent]:
-        regime_ev = self._check_nifty_and_htf(
-            profile_key,
-            profile,
-            lane,
-            symbol,
-            underlying_key,
-            side,
-            setup_reason,
-            bar,
-            snap,
-            now,
-            shadow_tags=shadow_tags,
-        )
-        if regime_ev is not None:
-            return regime_ev
+        if profile.exchange == "NSE_FO" and setup_reason not in (
+            "VWAP_RECLAIM_REV",
+            "FAILED_BO_REV",
+        ):
+            rs_ev = self._check_nse_relative_strength(
+                profile_key,
+                lane,
+                symbol,
+                underlying_key,
+                side,
+                bar,
+                snap,
+                now,
+                shadow_tags=shadow_tags,
+            )
+            if rs_ev is not None:
+                return rs_ev
         if bar.body_ratio < profile.min_body_ratio:
             return self._emit(
                 m.DecisionEvent(
@@ -803,6 +676,7 @@ class StrategyEngine:
                 None,
             )
 
+        eff_adx_min = self._effective_adx_min(profile, now)
         dh, dl = self.md.donchian_levels(
             underlying_key,
             profile.signal_timeframe_min,
@@ -810,7 +684,9 @@ class StrategyEngine:
             include_latest=False,
         )
         side, setup_reason, low_adx_breakout, disabled_match = (
-            self._detect_eligible_setup(profile, symbol, bar, ref_prev, snap, dh, dl)
+            self._detect_eligible_setup(
+                profile, symbol, bar, ref_prev, snap, dh, dl, eff_adx_min
+            )
         )
         if side is None:
             if low_adx_breakout:
@@ -823,7 +699,7 @@ class StrategyEngine:
                             bar.ts,
                             m.DecisionStatus.NO_SIGNAL,
                             "LOW_ADX",
-                            detail=f"adx={snap.adx14:.1f}<{profile.adx_min:.1f}",
+                            detail=f"adx={snap.adx14:.1f}<{eff_adx_min:.1f}",
                         )
                     ),
                     None,
@@ -868,40 +744,11 @@ class StrategyEngine:
         if post_ev is not None:
             return post_ev, None, None
 
-        signed_drift_pts = (
-            (bar.close - ref_prev.close)
-            if side == m.Side.CE
-            else (ref_prev.close - bar.close)
+        drift_ev, u_drift_5m_atr = self._check_pre_entry_drift(
+            profile_key, lane, symbol, side, bar, ref_prev, snap, shadow_tags, now
         )
-        u_drift_5m_atr = (
-            round(signed_drift_pts / snap.atr14, 4) if snap.atr14 > 0 else 0.0
-        )
-        min_drift_atr = float(getattr(cfg, "MIN_PRE_ENTRY_DRIFT_5M_ATR", 0.35))
-        if self._apply_filter(
-            "LOW_PRE_ENTRY_DRIFT",
-            profile_key,
-            u_drift_5m_atr < min_drift_atr,
-            shadow_tags,
-        ):
-            self._maybe_spawn_ghost(
-                "LOW_PRE_ENTRY_DRIFT", profile_key, symbol, side, bar, snap, now
-            )
-            return (
-                self._emit(
-                    m.DecisionEvent(
-                        now,
-                        lane,
-                        symbol,
-                        bar.ts,
-                        m.DecisionStatus.REJECTED_ELIGIBILITY,
-                        "LOW_PRE_ENTRY_DRIFT",
-                        detail=f"u_drift_5m_atr={u_drift_5m_atr:.2f}<{min_drift_atr:.2f}",
-                        shadow_tags=tuple(shadow_tags),
-                    )
-                ),
-                None,
-                None,
-            )
+        if drift_ev is not None:
+            return drift_ev, None, None
 
         tf_bucket = max(1, profile.signal_timeframe_min)
         norm_ts = bar.ts.replace(
@@ -1236,6 +1083,53 @@ class StrategyEngine:
             cand, q, profile, profile_key, bar, cand_tags
         )
 
+    def _check_pre_entry_drift(
+        self,
+        profile_key: str,
+        lane: m.Lane,
+        symbol: str,
+        side: m.Side,
+        bar: m.Bar,
+        ref_prev: m.Bar,
+        snap: IndicatorSnapshot,
+        shadow_tags: List[str],
+        now: datetime,
+    ) -> Tuple[Optional[m.DecisionEvent], float]:
+        signed_drift_pts = (
+            (bar.close - ref_prev.close)
+            if side == m.Side.CE
+            else (ref_prev.close - bar.close)
+        )
+        u_drift_5m_atr = (
+            round(signed_drift_pts / snap.atr14, 4) if snap.atr14 > 0 else 0.0
+        )
+        min_drift_atr = float(cfg.MIN_PRE_ENTRY_DRIFT_5M_ATR)
+        if self._apply_filter(
+            "LOW_PRE_ENTRY_DRIFT",
+            profile_key,
+            u_drift_5m_atr < min_drift_atr,
+            shadow_tags,
+        ):
+            self._maybe_spawn_ghost(
+                "LOW_PRE_ENTRY_DRIFT", profile_key, symbol, side, bar, snap, now
+            )
+            return (
+                self._emit(
+                    m.DecisionEvent(
+                        now,
+                        lane,
+                        symbol,
+                        bar.ts,
+                        m.DecisionStatus.REJECTED_ELIGIBILITY,
+                        "LOW_PRE_ENTRY_DRIFT",
+                        detail=f"u_drift_5m_atr={u_drift_5m_atr:.2f}<{min_drift_atr:.2f}",
+                        shadow_tags=tuple(shadow_tags),
+                    )
+                ),
+                u_drift_5m_atr,
+            )
+        return None, u_drift_5m_atr
+
     def _check_candidate_flow_and_demand(
         self,
         cand: m.Contract,
@@ -1245,6 +1139,7 @@ class StrategyEngine:
         bar: m.Bar,
         cand_tags: List[str],
     ) -> Tuple[Optional[str], bool]:
+        del cand, bar
         flow = analyze_orderbook(q, evap_ratio=profile.evaporating_bid_ratio)
         if flow.has_depth and self._apply_filter(
             "EVAPORATING_BID", profile_key, flow.is_evaporating_bid, cand_tags
@@ -1258,12 +1153,6 @@ class StrategyEngine:
             )
         ):
             return "OPT_BELOW_ATP", True
-        if profile.require_opt_vwap_confirm:
-            ok_opt, opt_rsn = self.md.option_demand_check(
-                cand.instrument_key, profile.min_opt_vol_ratio, bar_ts=bar.ts
-            )
-            if not ok_opt:
-                return opt_rsn, False
         return None, False
 
     def _select_candidate_contract(
@@ -1444,9 +1333,9 @@ class StrategyEngine:
         )
         entry_telemetry["u_drift_5m_atr"] = u_drift_5m_atr
 
-        max_vwap_atr = float(getattr(cfg, "MAX_ENTRY_VWAP_DIST_ATR", 2.50))
-        max_range_pos = float(getattr(cfg, "MAX_ENTRY_DAY_RANGE_POS", 0.85))
-        max_opt_drift_r = float(getattr(cfg, "MAX_ENTRY_OPT_DRIFT_5M_R", 0.50))
+        max_vwap_atr = float(cfg.MAX_ENTRY_VWAP_DIST_ATR)
+        max_range_pos = float(cfg.MAX_ENTRY_DAY_RANGE_POS)
+        max_opt_drift_r = float(cfg.MAX_ENTRY_OPT_DRIFT_5M_R)
         u_vwap_dist = entry_telemetry.get("u_vwap_dist_atr")
         u_range_pos = entry_telemetry.get("u_day_range_pos")
         opt_drift_r = entry_telemetry.get("opt_drift_5m_r")
@@ -1507,7 +1396,7 @@ class StrategyEngine:
         iv_pre5m_chg_pct = self._compute_iv_pre5m_chg_pct(entry_telemetry)
         entry_telemetry["iv_pre5m_chg_pct"] = iv_pre5m_chg_pct
 
-        max_iv_spike_pct = float(getattr(cfg, "MAX_PRE_ENTRY_IV_SPIKE_5M_PCT", 1.5))
+        max_iv_spike_pct = float(cfg.MAX_PRE_ENTRY_IV_SPIKE_5M_PCT)
         opt_micro_skew = entry_telemetry.get("opt_micro_skew")
         iv_blowoff_triggered = (
             iv_pre5m_chg_pct is not None
@@ -1524,6 +1413,10 @@ class StrategyEngine:
             True,
             chosen_shadow_tags,
         ):
+            if not self._should_emit_reject(
+                sig_id, "IV_SPIKE_PRE5M", dedupe_rejects
+            ):
+                return None, None, None
             self._maybe_spawn_ghost(
                 "IV_SPIKE_PRE5M",
                 profile_key,
@@ -1736,8 +1629,9 @@ class StrategyEngine:
         blocked_for_sym = set(
             getattr(cfg, "SYMBOL_BLOCKED_SETUPS", {}).get(symbol, ())
         )
-        max_vwap_atr = float(getattr(cfg, "ARMED_INTRABAR_MAX_VWAP_ATR", 1.80))
-        min_break_atr = float(getattr(cfg, "ARMED_INTRABAR_MIN_BREAK_ATR", 0.08))
+        eff_adx_min = self._effective_adx_min(profile, now)
+        max_vwap_atr = float(cfg.ARMED_INTRABAR_MAX_VWAP_ATR)
+        min_break_atr = float(cfg.ARMED_INTRABAR_MIN_BREAK_ATR)
         break_buf = min_break_atr * snap.atr14
 
         armed_side: Optional[m.Side] = None
@@ -1771,7 +1665,7 @@ class StrategyEngine:
             armed_side is None
             and (not allowed or "EMA_PULLBACK" in allowed)
             and "EMA_PULLBACK" not in blocked_for_sym
-            and snap.adx14 >= profile.adx_min
+            and snap.adx14 >= eff_adx_min
         ):
             if (
                 snap.ema_fast > snap.ema_slow
@@ -1797,7 +1691,7 @@ class StrategyEngine:
             armed_side is None
             and (not allowed or donchian_name in allowed)
             and donchian_name not in blocked_for_sym
-            and snap.adx14 >= profile.adx_min
+            and snap.adx14 >= eff_adx_min
         ):
             dh, dl = self.md.donchian_levels(
                 underlying_key, tf, profile.breakout_lookback, include_latest=True
@@ -1965,7 +1859,8 @@ class StrategyEngine:
         )
         if sig is not None or (
             ev is not None
-            and ev.reason_code in ("EXHAUSTION_EXTENDED", "DTE_CUTOFF", "NO_CONTRACT")
+            and ev.reason_code
+            in ("EXHAUSTION_EXTENDED", "IV_SPIKE_PRE5M", "DTE_CUTOFF", "NO_CONTRACT")
         ):
             self._armed_setups.pop(underlying_key, None)
         return ev, sig, verdict

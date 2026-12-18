@@ -113,46 +113,9 @@ SYMBOL_BLOCKED_SETUPS: Dict[str, Tuple[str, ...]] = {
     "BHARTIARTL": ("VWAP_RECLAIM_REV",),
 }
 
-# Per-stock precise hard profit-booking targets (option premium points above entry).
-SYMBOL_HARD_TARGET_PTS: Dict[str, float] = {
-    # Lot 500 -> Rs 1,750/lot (Rs 3,500 on 2L)
-    "RELIANCE":    3.50,
-    # Lot 650 -> Rs 1,463/lot (Rs 2,925 on 2L)
-    "HDFCBANK":    2.25,
-    # Lot 700 -> Rs 2,240/lot (Rs 4,480 on 2L)
-    "ICICIBANK":   3.20,
-    # Lot 400 -> Rs 1,900/lot (Rs 3,800 on 2L)
-    "INFY":        4.75,
-    # Lot 475 -> Rs 2,256/lot (Rs 4,513 on 2L)
-    "BHARTIARTL":  4.75,
-    # Lot 175 -> Rs 2,013/lot (Rs 4,025 on 2L)
-    "LT":         11.50,
-    # Lot 750 -> Rs 2,250/lot (Rs 4,500 on 2L)
-    "BAJFINANCE":  3.00,
-    # Lot 200 -> Rs 2,200/lot (Rs 4,400 on 2L)
-    "M&M":        11.00,
-    # Lot 350 -> Rs 2,240/lot (Rs 4,480 on 2L)
-    "SUNPHARMA":   6.40,
-}
-
 # =============================================================================
-# 4. UNIFIED 2-STAGE CONVEXITY EXIT & CATASTROPHIC STOP DEFAULTS
+# 4. CATASTROPHIC STOP & DEAD-TRADE DEFAULTS
 # =============================================================================
-UNIFIED_EXIT_ENABLED_BY_PROFILE: Dict[str, bool] = {
-    # Classic 3-Rung R-lock (0.70R->0.25R, 1.25R->0.85R, 1.85R target)
-    "CRUDEOIL": False,
-    # Classic 3-Rung R-lock (0.70R->0.25R, 1.25R->0.85R, 1.85R target)
-    "NATGASMINI": False,
-    # Classic 3-Rung R-lock (0.60R->0.25R, 1.10R->0.75R, 1.65R target)
-    "NSE_STOCK": False,
-}
-
-WIDE_RUNNER_BE_R = 1.00
-WIDE_RUNNER_BE_LOCK_R = 0.15
-WIDE_RUNNER_TRAIL_ARM_R = 1.40
-WIDE_RUNNER_TRAIL_DIST_R = 0.75
-WIDE_RUNNER_TRAIL_TIGHT_AT_R = 2.50
-WIDE_RUNNER_TRAIL_TIGHT_DIST_R = 0.50
 
 DEAD_TRADE_MAX_PEAK_R = 0.30
 DEAD_TRADE_LOSS_R = 0.35
@@ -189,8 +152,7 @@ MIN_OPT_RISK_PCT = 0.08
 INTRADAY_R_STEPDOWN_THRESH = -1.5
 # Consecutive-loss telemetry threshold
 INTRADAY_CONSEC_LOSS_STEPDOWN = 2
-# Keep fixed 2-lot sizing (no 2L -> 1L stepdown cut)
-INTRADAY_STEPDOWN_LOT_MULT = 1.00
+
 ROLLING_LOSS_WINDOW = 4
 ROLLING_LOSS_MAX_R = 2.5
 ROLLING_LOSS_MIN_TRADES = 2
@@ -203,36 +165,18 @@ MIN_WIN_RESET_INR = 0.0
 # Rolling 13-bar Kaufman ER (telemetry only)
 IGNITION_ER_WINDOW = 13
 
-# Orderbook Flow Guard (SPOOFED_BOOK merged into per-profile EVAPORATING_BID threshold)
-# Default top-3 bid/ask ratio floor
+# Orderbook Flow Guard (per-profile EVAPORATING_BID threshold)
 BOOK_EVAPORATING_BID_RATIO = 0.40
-SPOOF_TBQ_TSQ_MIN = 1.25
-SPOOF_TOP3_FLOW_MAX = 0.35
 BLOCK_WALL_CONCENTRATION_PCT = 0.65
 BLOCK_WALL_VS_TOP3_BID_MULT = 3.5
 
-# Filter Governance: LIVE = enforce & log ghost; SHADOW = log tag without blocking; OFF
-# = skip
-# Purged after 0->100 & 100->0 ablation: VWAP_EXTENDED, LUNCH_CHOP, LOW_EFFICIENCY,
-# ADX_EXHAUSTION, OVEREXTENDED, SPOOFED_BOOK
-# v4.2 OOS-Validated Entry Upgrades (Momentum Floor + IV Spike Shadow + Pullback Limit)
-# Minimum signed 5m underlying drift (in ATR14 multiples) required in trade direction
+# Filter Governance: LIVE = enforce & log ghost; SHADOW = log tag without blocking; OFF = skip
 MIN_PRE_ENTRY_DRIFT_5M_ATR = 0.35
-# Pre-entry 5m option IV spike threshold (%) for IV_SPIKE_PRE5M filter
-# (SHADOW -> promote if confirmed)
 MAX_PRE_ENTRY_IV_SPIKE_5M_PCT = 1.5
-# Paper Pullback Limit Entry: wait for -0.25R option pullback with
-# strict-through fill & 3m timeout
-# Disabled after ON/OFF audit: -0.25R pullback missed 41.2% of winners vs 9.5% of losers
-PULLBACK_LIMIT_ENABLED = False
-PULLBACK_LIMIT_DEPTH_R = 0.25
-PULLBACK_LIMIT_TIMEOUT_SEC = 180
-PULLBACK_LIMIT_STRICT_THROUGH = True
 # v4.3 Live Paper Upgrades: Exhaustion Cap (LIVE on NSE @ 3.5 ATR, SHADOW on MCX) & Two-Stage Intrabar (<= 3.5 ATR)
 MAX_ENTRY_VWAP_DIST_ATR = 3.50
 MAX_ENTRY_DAY_RANGE_POS = 0.85
 MAX_ENTRY_OPT_DRIFT_5M_R = 0.50
-PULLBACK_LIMIT_MIN_U_DRIFT_1M_ATR = -0.15
 ARMED_INTRABAR_ENABLED = True
 ARMED_INTRABAR_MAX_VWAP_ATR = 3.50
 ARMED_INTRABAR_MIN_BREAK_ATR = 0.08
@@ -298,10 +242,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "adx_min": 12.0,
         "adx_lunch_min": 12.0,
         "breakout_lookback": 6,
-        "require_daily_trend": False,
-        "require_nifty_15m_ema": False,
-        "require_opt_vwap_confirm": False,
-        "min_opt_vol_ratio": 0.0,
         "max_trades_per_symbol_day": 12,
         "min_body_ratio": 0.30,
         "min_vol_ratio": 0.70,
@@ -324,18 +264,14 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "rung3_target_r": 1.85,
         "stagnation_tighten_bars": 3,
         "paper_only": True,
-        # Disabled (0): Pillar C proved EXIT_STALL_TIME destroyed -Rs 10,995
-        "stall_max_bars": 0,
-        "stall_min_mfe_r": 0.35,
         "capital_rs": 110_000.0,
         "min_trade_risk_rs": 100.0,
         "max_trade_risk_rs": 4_000.0,
         # Real per-lane cap (prevents cross-lane bleed)
         "max_daily_loss_rs": 6_000.0,
-        # Disabled for paper data collection (was 4_500.0 / 0.65)
-        "day_lock_start_rs": 0.0,
-        "day_lock_keep_pct": 0.0,
-        "daily_profit_halt_rs": 0.0,
+        "day_lock_start_rs": 4_500.0,
+        "day_lock_keep_pct": 0.65,
+        "daily_profit_halt_rs": 9_000.0,
         "max_lots_cap": 2,
         "max_concurrent": 1,
         "max_daily_trades": 20,
@@ -343,17 +279,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "consec_loss_cooldown_min": 15,
         "post_loss_cooldown_bars": 2,
         "post_win_cooldown_bars": 1,
-        "use_unified_exit": UNIFIED_EXIT_ENABLED_BY_PROFILE["CRUDEOIL"],
-        "unified_stage1_trigger_r": 0.75,
-        "unified_stage1_cap_inr_per_lot": 1_200.0,
-        "unified_stage2_start_r": 1.15,
-        "unified_stage2_cap_inr_per_lot": 2_000.0,
-        "unified_trail_base_keep": 0.60,
-        "unified_trail_slope": 0.22,
-        "unified_trail_max_keep": 0.85,
-        "unified_hard_target_r": 2.25,
-        "unified_hard_target_cap_inr_per_lot": 3_500.0,
-        "unified_hard_target_min_r": 1.75,
         "dead_trade_max_bars": 8,
     },
     "NATGASMINI": {
@@ -373,10 +298,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "adx_min": 12.0,
         "adx_lunch_min": 12.0,
         "breakout_lookback": 6,
-        "require_daily_trend": False,
-        "require_nifty_15m_ema": False,
-        "require_opt_vwap_confirm": False,
-        "min_opt_vol_ratio": 0.0,
         "max_trades_per_symbol_day": 12,
         "min_body_ratio": 0.30,
         "min_vol_ratio": 0.70,
@@ -399,18 +320,14 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "rung3_target_r": 1.85,
         "stagnation_tighten_bars": 3,
         "paper_only": True,
-        # Disabled (0): Pillar C proved EXIT_STALL_TIME destroyed -Rs 10,995
-        "stall_max_bars": 0,
-        "stall_min_mfe_r": 0.35,
         "capital_rs": 50_000.0,
         # Kills 20% brokerage fee drag on tiny-premium strikes
         "min_trade_risk_rs": 650.0,
         "max_trade_risk_rs": 2_500.0,
         "max_daily_loss_rs": 4_000.0,                      # Real per-lane cap
-        # Disabled for paper data collection (was 3_000.0 / 0.65)
-        "day_lock_start_rs": 0.0,
-        "day_lock_keep_pct": 0.0,
-        "daily_profit_halt_rs": 0.0,
+        "day_lock_start_rs": 3_000.0,
+        "day_lock_keep_pct": 0.65,
+        "daily_profit_halt_rs": 6_000.0,
         "max_lots_cap": 2,
         "max_concurrent": 1,
         "max_daily_trades": 20,
@@ -418,17 +335,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "consec_loss_cooldown_min": 15,
         "post_loss_cooldown_bars": 2,
         "post_win_cooldown_bars": 1,
-        "use_unified_exit": UNIFIED_EXIT_ENABLED_BY_PROFILE["NATGASMINI"],
-        "unified_stage1_trigger_r": 0.75,
-        "unified_stage1_cap_inr_per_lot": 800.0,
-        "unified_stage2_start_r": 1.15,
-        "unified_stage2_cap_inr_per_lot": 1_400.0,
-        "unified_trail_base_keep": 0.60,
-        "unified_trail_slope": 0.22,
-        "unified_trail_max_keep": 0.85,
-        "unified_hard_target_r": 2.00,
-        "unified_hard_target_cap_inr_per_lot": 2_000.0,
-        "unified_hard_target_min_r": 1.65,
         "dead_trade_max_bars": 4,
     },
     "NSE_STOCK": {
@@ -454,10 +360,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "adx_min": 12.0,
         "adx_lunch_min": 14.0,
         "breakout_lookback": 6,
-        "require_daily_trend": False,
-        "require_nifty_15m_ema": False,
-        "require_opt_vwap_confirm": False,
-        "min_opt_vol_ratio": 0.0,
         # Raised to 3/symbol/day after Pillar B ghost showed +Rs 5,067 missed winners
         "max_trades_per_symbol_day": 3,
         "min_body_ratio": 0.30,
@@ -482,18 +384,14 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "rung3_target_r": 1.65,
         "stagnation_tighten_bars": 3,
         "paper_only": True,
-        # Disabled (0): Pillar C proved EXIT_STALL_TIME destroyed -Rs 10,995
-        "stall_max_bars": 0,
-        "stall_min_mfe_r": 0.35,
         "capital_rs": 120_000.0,
         "min_trade_risk_rs": 100.0,
         "max_trade_risk_rs": 2_800.0,
         # Real per-lane cap (NSE cannot shut down evening MCX)
         "max_daily_loss_rs": 7_500.0,
-        # Disabled for paper data collection (was 5_000.0 / 0.65)
-        "day_lock_start_rs": 0.0,
-        "day_lock_keep_pct": 0.0,
-        "daily_profit_halt_rs": 0.0,
+        "day_lock_start_rs": 5_000.0,
+        "day_lock_keep_pct": 0.65,
+        "daily_profit_halt_rs": 10_000.0,
         "max_lots_cap": 2,
         "max_concurrent": 3,
         "max_daily_trades": 24,
@@ -502,17 +400,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "post_loss_cooldown_bars": 2,
         # 10m breather after a win to avoid immediate next-strike exhaustion chases
         "post_win_cooldown_bars": 2,
-        "use_unified_exit": UNIFIED_EXIT_ENABLED_BY_PROFILE["NSE_STOCK"],
-        "unified_stage1_trigger_r": 0.75,
-        "unified_stage1_cap_inr_per_lot": 1_500.0,
-        "unified_stage2_start_r": 1.10,
-        "unified_stage2_cap_inr_per_lot": 2_500.0,
-        "unified_trail_base_keep": 0.52,
-        "unified_trail_slope": 0.20,
-        "unified_trail_max_keep": 0.82,
-        "unified_hard_target_r": 1.80,
-        "unified_hard_target_cap_inr_per_lot": 2_250.0,
-        "unified_hard_target_min_r": 1.50,
         "dead_trade_max_bars": 6,
     },
 }

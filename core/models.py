@@ -345,6 +345,7 @@ class ClosedTrade:
     tick_trail: Tuple[Tuple[str, float, float], ...] = ()
     tick_size: Optional[float] = None
     entry_telemetry: Dict[str, Any] = field(default_factory=dict)
+    underlying_sl: float = 0.0
 
     @classmethod
     def from_record(cls, rec: Dict[str, Any]) -> "ClosedTrade":
@@ -354,6 +355,10 @@ class ClosedTrade:
             if lane == Lane.MCX_CRUDE
             else ("NATGASMINI" if lane == Lane.MCX_NATGAS else "NSE_STOCK")
         )
+        raw_tick = rec.get("tick_size")
+        tick_size = float(raw_tick) if raw_tick is not None else None
+        raw_tel = rec.get("entry_telemetry")
+        entry_telemetry = dict(raw_tel) if isinstance(raw_tel, dict) else {}
         return cls(
             trade_id=str(rec["trade_id"]),
             lane=lane,
@@ -379,5 +384,9 @@ class ClosedTrade:
             bars_held=int(rec.get("bars_held", 0)),
             active_rung_reached=int(rec.get("active_rung_reached", 0)),
             exit_stage=str(rec.get("exit_stage", "OPEN_RISK")),
+            setup_reason=str(rec.get("setup_reason", "")),
             shadow_tags=tuple(rec.get("shadow_tags", ())),
+            tick_size=tick_size,
+            entry_telemetry=entry_telemetry,
+            underlying_sl=float(rec.get("underlying_sl", 0.0)),
         )

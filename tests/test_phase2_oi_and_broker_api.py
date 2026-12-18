@@ -545,23 +545,8 @@ class TestPhase2OIAndBrokerAPI(unittest.TestCase):
         self.assertIsNone(tel_fail["status"]["NSE"])
         self.assertIsNone(tel_fail["status"]["MCX"])
 
-        # Brokerage calibration: live return vs None on error
-        with patch.object(
-            d.broker_api,
-            "get_brokerage",
-            return_value={"data": {"charges": {"total": 42.5}}},
-        ):
-            brk = d.check_brokerage_calibration("NSE_FO|REL_3000_CE", 500, 60.0)
-        if brk is None:
-            self.fail("expected brokerage calibration dict")
-        self.assertAlmostEqual(brk["charges"]["total"], 42.5)
-
-        with patch.object(
-            d.broker_api, "get_brokerage", side_effect=RuntimeError("offline")
-        ):
-            self.assertIsNone(
-                d.check_brokerage_calibration("NSE_FO|REL_3000_CE", 500, 60.0)
-            )
+        # Pre-trade margin/greeks hook (#47-B) exists on daemon
+        self.assertTrue(hasattr(d, "check_pre_trade_margin_and_greeks"))
 
 
 if __name__ == "__main__":

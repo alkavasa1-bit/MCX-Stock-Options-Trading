@@ -15,7 +15,7 @@
       <div class="brand-group">
         <span class="brand-dot" id="brandDot"></span>
         <span class="brand-title">Options Paper Desk</span>
-        <span class="pill pill-blue" id="versionBadge">v4.1</span>
+        <span class="pill pill-blue" id="versionBadge" data-strategy-version="{{ strategy_version }}">{{ strategy_version }}</span>
         <span class="pill pill-muted" id="sessionPhasePill">Standby</span>
       </div>
 
@@ -461,7 +461,7 @@
           <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 12px">
             <p class="card-desc" style="margin:0">Every lane is graded against 5 promotion gates once it reaches 50 trades: 50+ trades, Profit Factor &ge; 1.35, Win% &ge; 42%, Expectancy &ge; +0.15R, Fee Drag &le; 15%. Verdicts appear only after 50 trades. Click any lane row to filter Edge Explorer below.</p>
             <div class="seg-group" id="gonogoVersionFilter">
-              <button class="seg-btn active" data-gver="CURRENT">v4.1 Only</button>
+              <button class="seg-btn active" data-gver="CURRENT">{{ strategy_version }} Only</button>
               <button class="seg-btn" data-gver="ALL">All Versions</button>
             </div>
           </div>
@@ -513,7 +513,7 @@
                 <button class="seg-btn active" data-escope="ALL">All</button>
                 <button class="seg-btn" data-escope="7D">7D</button>
                 <button class="seg-btn" data-escope="30D">30D</button>
-                <button class="seg-btn" data-escope="V4">v4.1</button>
+                <button class="seg-btn" data-escope="V4">{{ strategy_version }}</button>
               </div>
             </div>
           </div>
@@ -1047,6 +1047,7 @@
   <!-- Subtle Toast Notification -->
   <div class="toast hidden" id="toastBox"></div>
 
+  <script src="/static/mcx_helpers.js?v={{ boot_ts }}"></script>
   <script src="/static/mcx_dashboard.js?v={{ boot_ts }}"></script>
 </body>
 </html>

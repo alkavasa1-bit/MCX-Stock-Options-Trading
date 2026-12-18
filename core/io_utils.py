@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -11,8 +12,11 @@ from typing import Any, Dict, Optional, Sequence
 import urllib.parse
 import urllib.request
 
+from core import config as cfg
+
+logger = logging.getLogger("expansion.io_utils")
 _LOCK_REGISTRY_GUARD = threading.Lock()
-_PATH_LOCKS: Dict[str, threading.Lock] = {}
+_PATH_LOCKS: Dict[str, threading.RLock] = {}
 
 
 def _assert_https_url(url: str) -> str:
@@ -63,18 +67,15 @@ def spawn_detached_process(
     )
 
 
-def get_path_lock(path: Path) -> threading.Lock:
-    """Returns a process-wide per-path threading.Lock keyed by resolved file path."""
+def get_path_lock(path: Path) -> threading.RLock:
+    """Returns a process-wide per-path re-entrant lock keyed by resolved file path."""
     key = str(path.resolve())
     with _LOCK_REGISTRY_GUARD:
         lock = _PATH_LOCKS.get(key)
         if lock is None:
-            lock = threading.Lock()
+            lock = threading.RLock()
             _PATH_LOCKS[key] = lock
         return lock
-
-
-_get_path_lock = get_path_lock
 
 
 def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> Path:
@@ -96,8 +97,8 @@ def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> P
             try:
                 if tmp_path.exists():
                     tmp_path.unlink()
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.warning("Failed to remove temp file %s: %s", tmp_path, exc)
             raise
     return target
 
@@ -123,8 +124,8 @@ def atomic_write_bytes(path: Path, data: bytes) -> Path:
             try:
                 if tmp_path.exists():
                     tmp_path.unlink()
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.warning("Failed to remove temp file %s: %s", tmp_path, exc)
             raise
     return target
 
@@ -144,7 +145,7 @@ def append_jsonl_locked(path: Path, record: Any, *, fsync: bool = False) -> Path
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(record, default=str) + "\n"
-    lock = _get_path_lock(target)
+    lock = get_path_lock(target)
     with lock:
         with target.open("a", encoding="utf-8") as fh:
             fh.write(line)
@@ -171,9 +172,6 @@ def build_state_snapshot_tail(
         "lane_status": lane_status,
         "filter_action": dict(cfg_mod.FILTER_ACTION),
         "filter_action_by_profile": dict(cfg_mod.FILTER_ACTION_BY_PROFILE),
-        "unified_exit_by_profile": {
-            k: p.use_unified_exit for k, p in cfg_mod.PROFILES.items()
-        },
     }
 
 
@@ -244,8 +242,4 @@ def run_dashboard_server(app: Any, host: str, port: int) -> None:
         threaded=True,
     )
 
-BROWSER_USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 "
-    "Safari/537.36"
-)
+BROWSER_USER_AGENT = cfg.HTTP_USER_AGENT

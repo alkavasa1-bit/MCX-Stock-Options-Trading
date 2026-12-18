@@ -9,14 +9,17 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 import json
 import logging
-import os
 from pathlib import Path
-import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core import clock
 from core import config as cfg
-from core.io_utils import append_jsonl_locked, atomic_write_json, get_path_lock
+from core.io_utils import (
+    append_jsonl_locked,
+    atomic_write_json,
+    atomic_write_text,
+    get_path_lock,
+)
 from core import models as m
 from execution.execution_engine import compute_order_charges, round_to_tick
 from strategy import exits
@@ -62,32 +65,6 @@ class _PendingExitVariant:
     def _profile(self) -> cfg.AssetProfile:
         return cfg.PROFILES[self.profile_key]
 
-    def _unified_profile(self) -> cfg.AssetProfile:
-        profile = self._profile()
-        return replace(
-            profile,
-            unified_stage1_trigger_r=float(
-                self.vspec.get("s1_r", profile.unified_stage1_trigger_r)
-            ),
-            unified_stage1_cap_inr_per_lot=float(
-                self.vspec.get("s1_cap_inr", profile.unified_stage1_cap_inr_per_lot)
-            ),
-            unified_stage2_start_r=float(
-                self.vspec.get("s2_r", profile.unified_stage2_start_r)
-            ),
-            unified_stage2_cap_inr_per_lot=float(
-                self.vspec.get("s2_cap_inr", profile.unified_stage2_cap_inr_per_lot)
-            ),
-            unified_trail_base_keep=float(
-                self.vspec.get("base_keep", profile.unified_trail_base_keep)
-            ),
-            unified_trail_slope=float(
-                self.vspec.get("slope", profile.unified_trail_slope)
-            ),
-            unified_trail_max_keep=float(
-                self.vspec.get("max_keep", profile.unified_trail_max_keep)
-            ),
-        )
 
     def _check_stop(
         self,
@@ -206,97 +183,6 @@ class _PendingExitVariant:
             return (exit_px, ts_iso, exit_rsn)
         return None
 
-    def _step_wide_runner(
-        self, bid: float, ts_iso: str, underlying_ltp: float, profile: Any, tick: float
-    ) -> Optional[Tuple[float, str, str]]:
-        prev_b = self._update_confirmed_peak(bid)
-        self.floor_px, _ = exits.compute_wide_runner_floor(
-            self.entry_fill,
-            self.peak,
-            self.r_pts,
-            self.be_buf_pts,
-            tick,
-            be_r=float(self.vspec.get("be_r", cfg.WIDE_RUNNER_BE_R)),
-            be_lock_r=float(self.vspec.get("be_lock_r", cfg.WIDE_RUNNER_BE_LOCK_R)),
-            trail_arm_r=float(
-                self.vspec.get("trail_arm_r", cfg.WIDE_RUNNER_TRAIL_ARM_R)
-            ),
-            trail_dist_r=float(
-                self.vspec.get("trail_dist_r", cfg.WIDE_RUNNER_TRAIL_DIST_R)
-            ),
-            trail_tight_at_r=float(
-                self.vspec.get("trail_tight_at_r", cfg.WIDE_RUNNER_TRAIL_TIGHT_AT_R)
-            ),
-            trail_tight_dist_r=float(
-                self.vspec.get("trail_tight_dist_r", cfg.WIDE_RUNNER_TRAIL_TIGHT_DIST_R)
-            ),
-            prev_floor=self.floor_px,
-        )
-        eff_sl = max(self.cur_sl, self.floor_px)
-        if self._check_stop(
-            bid,
-            eff_sl,
-            self.floor_px > self.cur_sl,
-            prev_b,
-            underlying_ltp=underlying_ltp,
-        ):
-            exit_px = max(tick, round(bid - profile.exit_slip_ticks * tick, 4))
-            exit_rsn = (
-                "EXIT_WIDE_TRAIL" if self.floor_px > self.cur_sl else "EXIT_OPT_SL"
-            )
-            return (exit_px, ts_iso, exit_rsn)
-        return None
-
-    def _step_unified_2stage(
-        self, bid: float, ts_iso: str, underlying_ltp: float, tick: float
-    ) -> Optional[Tuple[float, str, str]]:
-        u_prof = self._unified_profile()
-        prev_b = self._update_confirmed_peak(bid)
-        _, self.floor_px, _ = exits.compute_unified_floor(
-            self.entry_fill,
-            self.peak,
-            self.r_pts,
-            self.be_buf_pts,
-            self.lot_size,
-            tick,
-            u_prof,
-            prev_floor=self.floor_px,
-        )
-        if self.tgt_px > 0 and self.peak >= self.tgt_px and bid >= self.tgt_px:
-            exit_px = max(tick, round(bid - u_prof.exit_slip_ticks * tick, 4))
-            return (exit_px, ts_iso, "EXIT_PROFIT_TARGET")
-        eff_sl = max(self.cur_sl, self.floor_px)
-        if self._check_stop(
-            bid,
-            eff_sl,
-            self.floor_px > self.cur_sl,
-            prev_b,
-            underlying_ltp=underlying_ltp,
-        ):
-            exit_px = max(tick, round(bid - u_prof.exit_slip_ticks * tick, 4))
-            exit_rsn = (
-                "EXIT_PROFIT_LOCK" if self.floor_px > self.cur_sl else "EXIT_OPT_SL"
-            )
-            return (exit_px, ts_iso, exit_rsn)
-        return None
-
-    def _step_no_trail_or_fixed(
-        self, bid: float, ts_iso: str, underlying_ltp: float, profile: Any, tick: float
-    ) -> Optional[Tuple[float, str, str]]:
-        prev_b = self.last_live
-        self.last_live = bid
-        if self._check_stop(
-            bid, self.cur_sl, False, prev_b, underlying_ltp=underlying_ltp
-        ):
-            exit_px = max(tick, round(bid - profile.exit_slip_ticks * tick, 4))
-            return (exit_px, ts_iso, "EXIT_OPT_SL")
-        if self.mode == "FIXED_TARGET" and self.tgt_px > 0 and bid >= self.tgt_px:
-            exit_px = max(
-                tick, round_to_tick(self.tgt_px - profile.exit_slip_ticks * tick, tick)
-            )
-            return (exit_px, ts_iso, "EXIT_FIXED_TARGET")
-        return None
-
     def step_tick(
         self, bid: float, ts_iso: str, underlying_ltp: float = 0.0
     ) -> Optional[Tuple[float, str, str]]:
@@ -309,14 +195,6 @@ class _PendingExitVariant:
         tick = self.tick_size
         if self.mode == "CLASSIC_3RUNG":
             return self._step_classic_3rung(bid, ts_iso, underlying_ltp, profile, tick)
-        if self.mode == "WIDE_RUNNER":
-            return self._step_wide_runner(bid, ts_iso, underlying_ltp, profile, tick)
-        if self.mode == "UNIFIED_2STAGE":
-            return self._step_unified_2stage(bid, ts_iso, underlying_ltp, tick)
-        if self.mode in ("NO_TRAIL_EOD", "FIXED_TARGET"):
-            return self._step_no_trail_or_fixed(
-                bid, ts_iso, underlying_ltp, profile, tick
-            )
         return None
 
     def build_result(
@@ -383,45 +261,6 @@ class ShadowEvaluator:
         cur_sl = round_to_tick(trade.entry_fill - r_pts, tick)
         mode = str(vspec.get("mode", "BASELINE"))
 
-        tgt_px = 0.0
-        if mode == "UNIFIED_2STAGE":
-            u_prof = replace(
-                profile,
-                unified_stage1_trigger_r=float(
-                    vspec.get("s1_r", profile.unified_stage1_trigger_r)
-                ),
-                unified_stage1_cap_inr_per_lot=float(
-                    vspec.get("s1_cap_inr", profile.unified_stage1_cap_inr_per_lot)
-                ),
-                unified_stage2_start_r=float(
-                    vspec.get("s2_r", profile.unified_stage2_start_r)
-                ),
-                unified_stage2_cap_inr_per_lot=float(
-                    vspec.get("s2_cap_inr", profile.unified_stage2_cap_inr_per_lot)
-                ),
-                unified_trail_base_keep=float(
-                    vspec.get("base_keep", profile.unified_trail_base_keep)
-                ),
-                unified_trail_slope=float(
-                    vspec.get("slope", profile.unified_trail_slope)
-                ),
-                unified_trail_max_keep=float(
-                    vspec.get("max_keep", profile.unified_trail_max_keep)
-                ),
-            )
-            tgt_px = exits.compute_unified_target_px(
-                trade.entry_fill,
-                r_pts,
-                trade.lot_size,
-                tick,
-                u_prof,
-                symbol=trade.symbol,
-            )
-        elif mode == "FIXED_TARGET":
-            tgt_px = round_to_tick(
-                trade.entry_fill + float(vspec["target_r"]) * r_pts, tick
-            )
-
         return _PendingExitVariant(
             trade_id=trade.trade_id,
             variant_id=variant_id,
@@ -444,9 +283,9 @@ class ShadowEvaluator:
             cur_sl=cur_sl,
             peak=trade.entry_fill,
             last_live=trade.entry_fill,
-            tgt_px=tgt_px,
+            tgt_px=0.0,
             side=trade.side.value,
-            underlying_sl=float(getattr(trade, "underlying_sl", 0.0) or 0.0),
+            underlying_sl=float(trade.underlying_sl or 0.0),
         )
 
     def _replay_variant_with_state(
@@ -509,13 +348,6 @@ class ShadowEvaluator:
             None,
         )
 
-    def _replay_variant(
-        self, trade: m.ClosedTrade, vspec: Dict[str, object]
-    ) -> Dict[str, object]:
-        res, _ = self._replay_variant_with_state(
-            trade, str(vspec.get("mode", "VARIANT")), vspec, track_open=False
-        )
-        return res
 
     def evaluate_closed_trade(
         self, trade: m.ClosedTrade, *, track_open: bool = False
@@ -652,22 +484,23 @@ class ShadowEvaluator:
                 continue
             q = md.latest_quote(pv.contract_key) if md is not None else None
             fresh = bool(q and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC))
-            if fresh and q is not None:
-                bid = (
-                    q.bid
-                    if q.bid > 0
-                    else (q.ltp if q.ltp > 0 else (pv.last_live or pv.entry_fill))
+            if not fresh:
+                log.debug(
+                    "ShadowEvaluator flatten_all using fallback mark for %s/%s (fresh=%s, force_mark=%s)",
+                    pv.trade_id,
+                    pv.variant_id,
+                    fresh,
+                    force_mark,
                 )
-            elif force_mark or before_day or q is None:
-                bid = (q.bid if (q and q.bid > 0) else 0.0) or (
-                    pv.last_live or pv.entry_fill
+            bid = (
+                q.bid
+                if (q is not None and q.bid > 0)
+                else (
+                    q.ltp
+                    if (q is not None and q.ltp > 0 and (fresh or not (force_mark or before_day)))
+                    else (pv.last_live or pv.entry_fill)
                 )
-            else:
-                bid = (
-                    q.bid
-                    if q.bid > 0
-                    else (q.ltp if q.ltp > 0 else (pv.last_live or pv.entry_fill))
-                )
+            )
 
             res = pv.finalize_at_mark(bid, now.isoformat(), reason)
             self.pending_variants.pop(key, None)
@@ -698,25 +531,6 @@ class ShadowEvaluator:
                 parsed.append(None)
         return parsed, last_idx
 
-    def _write_shadow_lines_atomic(self, lines: List[str]) -> None:
-        tmp = (
-            self._shadow_file.parent
-            / f".{self._shadow_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-        )
-        try:
-            with tmp.open("w", encoding="utf-8") as fh:
-                fh.write("\n".join(lines) + "\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, self._shadow_file)
-        except Exception:
-            try:
-                if tmp.exists():
-                    tmp.unlink()
-            except OSError:
-                pass
-            raise
-
     def _apply_shadow_updates(
         self, updates_by_trade: Dict[str, Dict[str, Dict[str, object]]]
     ) -> None:
@@ -746,7 +560,7 @@ class ShadowEvaluator:
                     lines[idx] = json.dumps(rec)
                     changed = True
                 if changed:
-                    self._write_shadow_lines_atomic(lines)
+                    atomic_write_text(self._shadow_file, "\n".join(lines) + "\n")
         except Exception as exc:
             log.warning(
                 "Failed to update shadow_trades.jsonl with post-exit variants: %s", exc

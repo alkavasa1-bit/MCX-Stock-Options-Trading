@@ -13,14 +13,12 @@ import json
 import logging
 import os
 from pathlib import Path
-import secrets
 import shlex
 import signal
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set
-import urllib.error
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import urllib.parse
 
 from core import clock
@@ -48,25 +46,21 @@ from execution.execution_engine import (
     ExecutionEngine,
     book_price,
     compute_order_charges,
-    round_to_tick,
 )
 from execution.position_manager import PositionManager
 from execution.risk_manager import RiskManager
 from feed.instrument_resolver import InstrumentResolver
 from feed.market_data import IndicatorSnapshot, MarketDataStore
+from feed.runner import fetch_v3_candles
 from feed.upstox_broker_api import UpstoxBrokerAPI
-from feed.v3_feed import UpstoxV3FeedClient, read_access_token_readonly
+from feed.v3_feed import UpstoxV3FeedClient
 from shadow.shadow_evaluator import ShadowEvaluator
 from shadow.shadow_lab import (
     ShadowStrategyLab,
     summarize_shadow_ghosts,
-    summarize_shadow_sessions,
-    summarize_shadow_strategies,
 )
 from strategy import exits
 from strategy.strategy_engine import StrategyEngine
-
-_SYS_RNG = secrets.SystemRandom()
 
 # Re-export shared clock helpers for backward compatibility
 IST = clock.IST
@@ -234,104 +228,14 @@ def is_any_market_open(now: Optional[datetime] = None) -> bool:
 def _fetch_v3_candles(
     instrument_key: str, unit: str, interval: str, days_back: int = 5
 ) -> List[m.Bar]:
-    """Read-only Upstox V3 historical + intraday candle seeder with HTTP 429 exponential
-    backoff.
-    """
-    token = read_access_token_readonly()
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/json",
-        "User-Agent": (
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        ),
-    }
-    ek = urllib.parse.quote(instrument_key, safe="")
-    to_dt = clock.today_ist()
-    from_dt = to_dt - timedelta(days=days_back)
-    raw_map: Dict[str, List[Any]] = {}
-
-    urls = [
-        f"https://api.upstox.com/v3/historical-candle/{ek}/{unit}/{interval}/{to_dt.isoformat()}/{from_dt.isoformat()}",
-        f"https://api.upstox.com/v3/historical-candle/intraday/{ek}/{unit}/{interval}",
-    ]
-    for url in urls:
-        for attempt in range(3):
-            try:
-                req = https_request(url, headers=headers)
-                with https_urlopen(req, timeout=15) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                data_obj = (
-                    data.get("data")
-                    if isinstance(data, dict) and isinstance(data.get("data"), dict)
-                    else {}
-                )
-                candles_raw = data_obj.get("candles")
-                candles: List[Any] = (
-                    candles_raw if isinstance(candles_raw, list) else []
-                )
-                for c in candles:
-                    raw_map[str(c[0])] = c
-                break
-            except urllib.error.HTTPError as exc:
-                if exc.code == 429 and attempt < 2:
-                    delay = (1.5 * (2**attempt)) + _SYS_RNG.uniform(0.1, 0.6)
-                    log.warning(
-                        "HTTP 429 rate-limit on candle seed (%s %s); backing off %.1fs",
-                        instrument_key,
-                        interval,
-                        delay,
-                    )
-                    time.sleep(delay)
-                    continue
-                if exc.code in (401, 403):
-                    log.error(
-                        "Upstox token expired/unauthorized "
-                        "(HTTP %d) during candle seed",
-                        exc.code,
-                    )
-                    send_desktop_alert(
-                        "Upstox Token Expired",
-                        f"Candle seed rejected with HTTP {exc.code}. Refresh "
-                        "UPSTOX_ACCESS_TOKEN in .env.",
-                        level="CRITICAL",
-                    )
-                    break
-                log.warning(
-                    "Candle seed HTTP %d (%s %s): %s",
-                    exc.code,
-                    instrument_key,
-                    interval,
-                    exc,
-                )
-                break
-            except Exception as exc:
-                log.warning(
-                    "Candle seed warning (%s %s): %s", instrument_key, interval, exc
-                )
-                break
-
-    tf_min = int(interval) if unit == "minutes" else 1440
-    bars: List[m.Bar] = []
-    for k in sorted(raw_map.keys()):
-        c = raw_map[k]
-        raw_ts = datetime.fromisoformat(str(c[0]))
-        ts = clock.to_ist(raw_ts)
-        bars.append(
-            m.Bar(
-                instrument_key=instrument_key,
-                timeframe_min=tf_min,
-                ts=ts,
-                open=float(c[1]),
-                high=float(c[2]),
-                low=float(c[3]),
-                close=float(c[4]),
-                volume=float(c[5]),
-                oi=float(c[6]) if len(c) > 6 else 0.0,
-            )
-        )
-    return bars
-
+    """Delegates Upstox V3 candle seeding to feed.runner.fetch_v3_candles."""
+    return fetch_v3_candles(
+        instrument_key,
+        unit,
+        interval,
+        days_back=days_back,
+        on_alert=lambda title, msg, lvl: send_desktop_alert(title, msg, level=lvl),
+    )
 
 class ExpansionDaemon:
     """Coordinates V3 feed, 30s circuit breaker, 9-gate strategy, exits, 3-pillar Shadow
@@ -361,8 +265,6 @@ class ExpansionDaemon:
         self._symbol_to_ukey: Dict[str, str] = {}
         self._symbol_to_futkey: Dict[str, str] = {}
         self._subscribed_keys: Set[str] = set()
-        # signal_id -> working pullback limit order
-        self._pending_pullbacks: Dict[str, Dict[str, Any]] = {}
         self.broker_api = UpstoxBrokerAPI()
         self._broker_market_telemetry: Dict[str, Any] = {
             "date": None,
@@ -412,8 +314,6 @@ class ExpansionDaemon:
         keys: Set[str] = set()
         for p in list(self.positions.open_positions.values()):
             keys.add(p.contract.instrument_key)
-        for pb in list(self._pending_pullbacks.values()):
-            keys.add(pb["signal"].contract.instrument_key)
         for sp in list(self.shadow_lab.open_shadows.values()):
             keys.add(sp.contract.instrument_key)
         keys.update(self.shadow.active_contract_keys())
@@ -576,10 +476,6 @@ class ExpansionDaemon:
             "execution_mode": cfg.EXECUTION_MODE,
             "paper_only_lock": cfg.PAPER_ONLY_LOCK,
             "performance": get_performance_summary(trades=closed),
-            "shadow_strategies": summarize_shadow_strategies(
-                cfg.REPORTS_DIR, exit_day=day
-            ),
-            "shadow_sessions": summarize_shadow_sessions(cfg.REPORTS_DIR, exit_day=day),
             "shadow_ghosts": summarize_shadow_ghosts(cfg.REPORTS_DIR, exit_day=day),
         }
         atomic_write_json(out_path, payload, indent=2)
@@ -626,31 +522,91 @@ class ExpansionDaemon:
         }
         return dict(self._broker_market_telemetry)
 
-    def check_brokerage_calibration(
+    def check_pre_trade_margin_and_greeks(
         self,
-        instrument_key: str,
-        quantity: int,
-        price: float,
-        *,
-        product: str = "I",
-        transaction_type: str = "BUY",
-    ) -> Optional[Dict[str, Any]]:
-        """Queries official Upstox /v2/charges/brokerage for calibration (returns None
-        on
-        failure, zero fabrication).
+        sig: m.Signal,
+        prof: cfg.AssetProfile,
+        lots: int,
+        now: Optional[datetime] = None,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Pre-trade Upstox margin, funds, and option-greek telemetry check (#47-B).
+        Active in non-paper mode or when EXPANSION_LIVE_BROKER_CHECKS=1; safely
+        returns (True, telemetry) with paper/offline fallback so paper execution
+        never stalls when offline.
         """
+        live_checks = (not cfg.PAPER_ONLY_LOCK) or (
+            os.getenv("EXPANSION_LIVE_BROKER_CHECKS", "0").strip() == "1"
+        )
+        telemetry: Dict[str, Any] = {"broker_checks_enabled": live_checks}
+        if not live_checks:
+            return True, telemetry
+
+        dt = now or clock.now_ist()
+        qty = max(1, int(lots) * max(1, int(sig.contract.lot_size)))
+        segment = "COM" if sig.lane in (m.Lane.MCX_CRUDE, m.Lane.MCX_NATGAS) else "SEC"
+        avail_margin: Optional[float] = None
+        req_margin: Optional[float] = None
+
         try:
-            resp = self.broker_api.get_brokerage(
-                instrument_key, quantity, product, transaction_type, price
-            )
-            return resp.get("data", resp) if isinstance(resp, dict) else None
+            funds = self.broker_api.get_funds_and_margin(segment=segment, now=dt)
+            telemetry["funds_ok"] = bool(funds.get("ok"))
+            if funds.get("ok") and isinstance(funds.get("data"), dict):
+                seg_data = (
+                    funds["data"].get("commodity")
+                    if segment == "COM"
+                    else funds["data"].get("equity")
+                )
+                if isinstance(seg_data, dict):
+                    avail_margin = float(seg_data.get("available_margin") or 0.0)
+                    telemetry["available_margin_inr"] = avail_margin
         except Exception as exc:
-            log.warning(
-                "Upstox brokerage calibration query failed (%s): %s",
-                instrument_key,
-                exc,
+            log.warning("Pre-trade funds check failed (%s): %s", sig.symbol, exc)
+
+        try:
+            mresp = self.broker_api.post_margin(
+                [
+                    {
+                        "instrument_key": sig.contract.instrument_key,
+                        "quantity": qty,
+                        "transaction_type": "BUY",
+                        "product": "I",
+                    }
+                ]
             )
-            return None
+            mdata = mresp.get("data", mresp) if isinstance(mresp, dict) else {}
+            if isinstance(mdata, dict):
+                req_margin = float(
+                    mdata.get("required_margin") or mdata.get("final_margin") or 0.0
+                )
+                telemetry["required_margin_inr"] = req_margin
+        except Exception as exc:
+            log.warning("Pre-trade margin check failed (%s): %s", sig.symbol, exc)
+
+        try:
+            gresp = self.broker_api.get_option_greek([sig.contract.instrument_key])
+            gdata = gresp.get("data", gresp) if isinstance(gresp, dict) else {}
+            if isinstance(gdata, dict) and gdata:
+                first_val = next(iter(gdata.values()))
+                if isinstance(first_val, dict):
+                    telemetry["broker_iv"] = first_val.get("iv")
+                    telemetry["broker_delta"] = first_val.get("delta")
+        except Exception as exc:
+            log.warning("Pre-trade option-greek check failed (%s): %s", sig.symbol, exc)
+
+        if (
+            avail_margin is not None
+            and req_margin is not None
+            and req_margin > 0.0
+            and avail_margin < req_margin
+        ):
+            log.warning(
+                "Pre-trade margin shortfall for %s: available=%.2f < required=%.2f",
+                sig.contract.trading_symbol,
+                avail_margin,
+                req_margin,
+            )
+            return False, telemetry
+        return True, telemetry
 
     def build_dashboard_state(self) -> Dict[str, Any]:
         with self._state_lock:
@@ -1221,12 +1177,9 @@ class ExpansionDaemon:
                 new_symbol_to_futkey[sym_name] = fkey
                 sub_keys.append(fkey)
                 mtf = prof.signal_timeframe_min
-                need_60m = prof.require_daily_trend
-                mcx_entries.append((sym_name, prof_key, fkey, prof, need_60m))
+                mcx_entries.append((sym_name, prof_key, fkey, prof))
                 fetch_specs.append((fkey, "minutes", "1", 1))
                 fetch_specs.append((fkey, "minutes", str(mtf), 5 if mtf == 5 else 7))
-                if need_60m:
-                    fetch_specs.append((fkey, "minutes", "60", 14))
                 fetch_specs.append((fkey, "days", "1", 45))
 
         return (
@@ -1300,12 +1253,12 @@ class ExpansionDaemon:
 
     def _seed_mcx_series(
         self,
-        mcx_entries: List[tuple[str, str, str, cfg.AssetProfile, bool]],
+        mcx_entries: List[tuple[str, str, str, cfg.AssetProfile]],
         candle_cache: Dict[tuple[str, str, str, int], List[m.Bar]],
         today: date,
         now_ist: datetime,
     ) -> None:
-        for _sym_name, _prof_key, fkey, prof, need_60m in mcx_entries:
+        for _sym_name, _prof_key, fkey, prof in mcx_entries:
             mtf = prof.signal_timeframe_min
             self.md.ensure_series(fkey, 1, prof.ema_fast, prof.ema_slow)
             self.md.seed_bars(
@@ -1323,16 +1276,6 @@ class ExpansionDaemon:
             self.md.seed_bars(
                 fkey, mtf, mbars, prof.ema_fast, prof.ema_slow, now=now_ist
             )
-            if need_60m:
-                self.md.ensure_series(fkey, 60, prof.ema_fast, prof.ema_slow)
-                self.md.seed_bars(
-                    fkey,
-                    60,
-                    candle_cache.get((fkey, "minutes", "60", 14), []),
-                    prof.ema_fast,
-                    prof.ema_slow,
-                    now=now_ist,
-                )
             daily_bars = [
                 b
                 for b in candle_cache.get((fkey, "days", "1", 45), [])
@@ -1368,14 +1311,6 @@ class ExpansionDaemon:
                 ):
                     sub_keys.append(oc.instrument_key)
                     self.md.ensure_series(oc.instrument_key, 5)
-                    if prof.require_opt_vwap_confirm:
-                        self.md.ensure_series(oc.instrument_key, 15)
-                        self.md.seed_bars(
-                            oc.instrument_key,
-                            15,
-                            _fetch_v3_candles(oc.instrument_key, "minutes", "15", 2),
-                            now=now_ist,
-                        )
         for pos in self.positions.open_positions.values():
             sub_keys.append(pos.contract.instrument_key)
             self.md.ensure_series(pos.contract.instrument_key, 5)
@@ -1754,8 +1689,6 @@ class ExpansionDaemon:
                 if oc is not None and oc.instrument_key not in self._subscribed_keys:
                     self._subscribed_keys.add(oc.instrument_key)
                     self.md.ensure_series(oc.instrument_key, 5)
-                    if prof.require_opt_vwap_confirm:
-                        self.md.ensure_series(oc.instrument_key, 15)
                     sub_to_add.append(oc.instrument_key)
 
     def _execute_immediate_paper_entry(
@@ -1771,6 +1704,11 @@ class ExpansionDaemon:
         q = self.md.latest_quote(sig.contract.instrument_key)
         if q is None:
             return False
+        ok_margin, broker_telemetry = self.check_pre_trade_margin_and_greeks(
+            sig, prof, lots, now=now
+        )
+        if not ok_margin:
+            return False
         fill = self.execution.submit_paper_order(
             lane=sig.lane,
             profile=prof,
@@ -1783,9 +1721,9 @@ class ExpansionDaemon:
         )
         if not fill.filled_lots:
             return False
-        self.positions.open_position(
-            sig, fill, extra_telemetry={"fill_mode": fill_mode}
-        )
+        extra_tel: Dict[str, Any] = {"fill_mode": fill_mode}
+        extra_tel.update(broker_telemetry)
+        self.positions.open_position(sig, fill, extra_telemetry=extra_tel)
         self.md.ensure_series(sig.contract.instrument_key, 5)
         if sig.contract.instrument_key not in self._subscribed_keys:
             self._subscribed_keys.add(sig.contract.instrument_key)
@@ -1793,8 +1731,8 @@ class ExpansionDaemon:
         if self._dashboard_notify is not None:
             try:
                 self._dashboard_notify()
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("Dashboard notify failed after entry: %s", exc)
         log.info(
             "OPENED PAPER %s %s %s @ %.2f (%s)",
             fill_mode,
@@ -1854,231 +1792,9 @@ class ExpansionDaemon:
                 fill_mode="IMMEDIATE_INTRABAR",
             )
             return
-        if (
-            getattr(cfg, "PULLBACK_LIMIT_ENABLED", False)
-            and float(getattr(cfg, "PULLBACK_LIMIT_DEPTH_R", 0.0)) > 0.0
-        ):
-            self._enqueue_pullback_limit(sig, prof, verdict.lots, now, sub_to_add)
-            return
         self._execute_immediate_paper_entry(
             sig, prof, verdict.lots, now, sub_to_add, fill_mode="IMMEDIATE"
         )
-
-    def _enqueue_pullback_limit(
-        self,
-        sig: m.Signal,
-        prof: cfg.AssetProfile,
-        lots: int,
-        now: datetime,
-        sub_to_add: List[str],
-    ) -> None:
-        """Enqueues a resting -0.25R pullback limit order in PAPER mode with
-        strict-through
-        fill and timeout.
-        """
-        if any(
-            pb["signal"].symbol == sig.symbol for pb in self._pending_pullbacks.values()
-        ):
-            return
-        depth_r = float(getattr(cfg, "PULLBACK_LIMIT_DEPTH_R", 0.25))
-        timeout_sec = int(getattr(cfg, "PULLBACK_LIMIT_TIMEOUT_SEC", 180))
-        raw_limit = sig.signal_ask - depth_r * sig.opt_risk_pts
-        limit_px = round_to_tick(
-            max(sig.contract.tick_size, raw_limit), sig.contract.tick_size
-        )
-        self._pending_pullbacks[sig.signal_id] = {
-            "signal": sig,
-            "profile": prof,
-            "lots": lots,
-            "limit_px": limit_px,
-            "created_ts": now,
-            "expires_ts": now + timedelta(seconds=timeout_sec),
-        }
-        self.md.ensure_series(sig.contract.instrument_key, 5)
-        if sig.contract.instrument_key not in self._subscribed_keys:
-            self._subscribed_keys.add(sig.contract.instrument_key)
-            sub_to_add.append(sig.contract.instrument_key)
-        log.info(
-            "QUEUED PULLBACK LIMIT %s %s limit=%.2f (ask=%.2f, -%.2fR, ttl=%ds)",
-            sig.symbol,
-            sig.contract.trading_symbol,
-            limit_px,
-            sig.signal_ask,
-            depth_r,
-            timeout_sec,
-        )
-
-    def _expire_pending_pullbacks(
-        self, now: datetime, *, force_cancel_reason: str = ""
-    ) -> int:
-        """Cancels timed-out (or EOD-flushed) working pullback limit orders and logs
-        PULLBACK_TIMEOUT.
-        """
-        expired = 0
-        for sid, pb in list(self._pending_pullbacks.items()):
-            if force_cancel_reason or now >= pb["expires_ts"]:
-                self._pending_pullbacks.pop(sid, None)
-                sig: m.Signal = pb["signal"]
-                rsn = force_cancel_reason or "PULLBACK_TIMEOUT"
-                self.strategy._emit(
-                    m.DecisionEvent(
-                        now,
-                        sig.lane,
-                        sig.symbol,
-                        sig.bar_ts,
-                        m.DecisionStatus.INVALIDATED_PRE_EXEC,
-                        rsn,
-                        detail=(
-                            f"{sig.contract.trading_symbol} limit={pb['limit_px']:.2f} "
-                            f"ask={sig.signal_ask:.2f}"
-                        ),
-                        signal_id=sig.signal_id,
-                        shadow_tags=sig.shadow_tags,
-                    )
-                )
-                log.info(
-                    "CANCELLED PULLBACK LIMIT %s %s (%s limit=%.2f)",
-                    sig.symbol,
-                    sig.contract.trading_symbol,
-                    rsn,
-                    pb["limit_px"],
-                )
-                expired += 1
-        return expired
-
-    def _manage_pending_pullbacks_on_tick(self, quote: m.Quote, now: datetime) -> None:
-        """Checks working pullback limit orders against live ticks using strict-through
-        fill rules.
-        """
-        if not self._pending_pullbacks:
-            return
-        self._expire_pending_pullbacks(now)
-        strict_through = bool(getattr(cfg, "PULLBACK_LIMIT_STRICT_THROUGH", True))
-        for sid, pb in list(self._pending_pullbacks.items()):
-            sig: m.Signal = pb["signal"]
-            if quote.instrument_key != sig.contract.instrument_key:
-                continue
-            tick = sig.contract.tick_size
-            limit_px = float(pb["limit_px"])
-            eps = 1e-6
-            if strict_through:
-                ask_hit = quote.ask > 0 and quote.ask <= (limit_px - tick + eps)
-                ltp_hit = quote.ltp > 0 and quote.ltp <= (limit_px - tick + eps)
-            else:
-                ask_hit = quote.ask > 0 and quote.ask <= (limit_px + eps)
-                ltp_hit = quote.ltp > 0 and quote.ltp <= (limit_px + eps)
-            if not (ask_hit or ltp_hit):
-                continue
-            self._pending_pullbacks.pop(sid, None)
-            if self.feed_paused:
-                continue
-            u_key = self._symbol_to_ukey.get(sig.symbol, "")
-            min_u_drift = float(getattr(cfg, "PULLBACK_LIMIT_MIN_U_DRIFT_1M_ATR", -0.15))
-            if u_key and sig.atr_value > 0:
-                u_q = self.md.latest_quote(u_key)
-                u_prev = self.md.price_ago(u_key, 60.0, now=now)
-                if (
-                    u_q is not None
-                    and u_q.ltp > 0
-                    and u_prev is not None
-                    and u_prev > 0
-                ):
-                    signed_u = (
-                        (u_q.ltp - u_prev)
-                        if sig.side == m.Side.CE
-                        else (u_prev - u_q.ltp)
-                    )
-                    u_drift_1m_atr = signed_u / sig.atr_value
-                    if u_drift_1m_atr < min_u_drift:
-                        self.strategy._emit(
-                            m.DecisionEvent(
-                                now,
-                                sig.lane,
-                                sig.symbol,
-                                sig.bar_ts,
-                                m.DecisionStatus.INVALIDATED_PRE_EXEC,
-                                "PULLBACK_REVERSAL_CANCEL",
-                                detail=(
-                                    f"u_drift_1m_atr={u_drift_1m_atr:.2f}<{min_u_drift:.2f} "
-                                    f"limit={limit_px:.2f}"
-                                ),
-                                signal_id=sig.signal_id,
-                                shadow_tags=sig.shadow_tags,
-                            )
-                        )
-                        log.info(
-                            "CANCELLED PULLBACK REVERSAL %s %s (u_drift_1m_atr=%.2f<%.2f)",
-                            sig.symbol,
-                            sig.contract.trading_symbol,
-                            u_drift_1m_atr,
-                            min_u_drift,
-                        )
-                        continue
-            prof: cfg.AssetProfile = pb["profile"]
-            buy_chg = compute_order_charges(
-                prof.exchange, "BUY", sig.contract.lot_size, limit_px
-            )["total"]
-            sell_chg = compute_order_charges(
-                prof.exchange, "SELL", sig.contract.lot_size, limit_px
-            )["total"]
-            verdict = self.risk.evaluate(
-                sig, prof, self.positions.open_positions, buy_chg + sell_chg, now
-            )
-            if not verdict.approved:
-                self.strategy._emit(
-                    m.DecisionEvent(
-                        now,
-                        sig.lane,
-                        sig.symbol,
-                        sig.bar_ts,
-                        m.DecisionStatus.REJECTED_RISK,
-                        f"PULLBACK_{verdict.reason_code}",
-                        signal_id=sig.signal_id,
-                        shadow_tags=sig.shadow_tags,
-                    )
-                )
-                continue
-            fill = self.execution.submit_paper_limit_fill(
-                lane=sig.lane,
-                profile=prof,
-                symbol=sig.symbol,
-                contract=sig.contract,
-                order_side=m.OrderSide.BUY,
-                lots=verdict.lots,
-                limit_price=limit_px,
-                now=now,
-            )
-            if fill.filled_lots:
-                wait_sec = round(
-                    max(0.0, (now - pb["created_ts"]).total_seconds()), 1
-                )
-                savings_pts = round(sig.signal_ask - fill.fill_price, 2)
-                savings_r = round(
-                    savings_pts / max(0.05, sig.opt_risk_pts), 3
-                )
-                self.positions.open_position(
-                    sig,
-                    fill,
-                    extra_telemetry={
-                        "fill_mode": "PULLBACK_LIMIT",
-                        "pullback_wait_sec": wait_sec,
-                        "pullback_savings_pts": savings_pts,
-                        "pullback_savings_r": savings_r,
-                    },
-                )
-                self.md.ensure_series(sig.contract.instrument_key, 5)
-                if self._dashboard_notify is not None:
-                    try:
-                        self._dashboard_notify()
-                    except Exception:
-                        pass
-                log.info(
-                    "OPENED PAPER PULLBACK %s %s @ %.2f (signal_ask=%.2f)",
-                    sig.symbol,
-                    sig.contract.trading_symbol,
-                    fill.fill_price,
-                    sig.signal_ask,
-                )
 
     async def _tick_router(self) -> None:
         while not self._stop_event.is_set():
@@ -2092,7 +1808,6 @@ class ExpansionDaemon:
                     closed_bars = self.md.on_tick(quote)
                     if not quote.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
                         continue
-                    self._manage_pending_pullbacks_on_tick(quote, now)
                     self._manage_open_positions_on_tick(quote, now)
                     self._manage_shadow_positions_on_tick(quote, now)
                     self._presubscribe_drifting_strikes(quote, now, sub_to_add)
@@ -2201,8 +1916,6 @@ class ExpansionDaemon:
             self._bootstrapping = False
 
     def _run_watchdog_clock_exits(self, now: datetime, today_iso: str, hm: int) -> None:
-        if self._pending_pullbacks:
-            self._expire_pending_pullbacks(now)
         if self.positions.open_positions or self.shadow_lab.open_shadows:
             self._evaluate_5m_clock_guards(now)
         for tid, pos in list(self.positions.open_positions.items()):
@@ -2246,10 +1959,6 @@ class ExpansionDaemon:
             self._run_eod_auto_shutdown(now, today_iso)
 
     def _run_eod_auto_shutdown(self, now: datetime, today_iso: str) -> None:
-        if self._pending_pullbacks:
-            self._expire_pending_pullbacks(
-                now, force_cancel_reason="PULLBACK_EOD_CANCEL"
-            )
         for tid in list(self.positions.open_positions.keys()):
             self._execute_exit(tid, "EXIT_EOD", now, force_mark=True)
         self.shadow_lab.flatten_all("EXIT_EOD", self.md, now, force_mark=True)
@@ -2308,7 +2017,6 @@ class ExpansionDaemon:
                     self._run_watchdog_clock_exits(now, today_iso, hm)
                     has_active_work = bool(
                         self.positions.open_positions
-                        or self._pending_pullbacks
                         or self.shadow_lab.open_shadows
                     )
                 market_active = (
@@ -2452,7 +2160,7 @@ def main() -> None:
     def _handle_sig(signum, _frame):
         try:
             sig_name = signal.Signals(signum).name
-        except Exception:
+        except ValueError:
             sig_name = str(signum)
         log.warning(
             "Received signal %s (%s) — initiating daemon shutdown", sig_name, signum
@@ -2487,6 +2195,7 @@ def main() -> None:
                 daemon_script = shlex.quote(str(cfg.PKG_DIR / "daemon.py"))
                 pkg_dir = shlex.quote(str(cfg.PKG_DIR))
                 env_file = shlex.quote(str(cfg.ENV_FILE_PATH))
+                data_dir = shlex.quote(str(cfg.DATA_DIR))
                 log_dir = Path.home() / "Library" / "Logs" / "mcx-desk"
                 os.makedirs(log_dir, mode=0o700, exist_ok=True)
                 log_file = shlex.quote(str(log_dir / "mcx_daemon.log"))
@@ -2494,7 +2203,8 @@ def main() -> None:
                     f"for _ in $(seq 1 40); do kill -0 {old_pid} 2>/dev/null || break; "
                     "sleep 0.2; done; "
                     f"sleep 0.5; cd {pkg_dir} && EXPANSION_EXECUTION_MODE=PAPER "
-                    f"TITANIUM_ENV_FILE={env_file} PYTHONDONTWRITEBYTECODE=1 "
+                    f"TITANIUM_ENV_FILE={env_file} TITANIUM_DATA_DIR={data_dir} "
+                    f"PYTHONDONTWRITEBYTECODE=1 "
                     f"exec {py_exec} {daemon_script} >> {log_file} 2>&1"
                 )
                 spawn_detached_process(

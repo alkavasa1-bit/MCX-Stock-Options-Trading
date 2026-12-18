@@ -384,7 +384,7 @@ class InstrumentResolver:
         records: Optional[List[Dict[str, object]]] = None
         if not today_file.is_file():
             try:
-                req = https_request(BOD_JSON_URL, headers={"User-Agent": "Mozilla/5.0"})
+                req = https_request(BOD_JSON_URL, headers={"User-Agent": cfg.HTTP_USER_AGENT})
                 with https_urlopen(req, timeout=30) as resp:
                     raw_gz = resp.read()
                 parsed = json.loads(gzip.decompress(raw_gz).decode("utf-8"))
@@ -419,7 +419,7 @@ class InstrumentResolver:
         ban_file = self.cache_dir / f"nse_fo_ban_{today.isoformat()}.txt"
         if not ban_file.is_file():
             try:
-                req = https_request(NSE_BAN_URL, headers={"User-Agent": "Mozilla/5.0"})
+                req = https_request(NSE_BAN_URL, headers={"User-Agent": cfg.HTTP_USER_AGENT})
                 with https_urlopen(req, timeout=15) as resp:
                     text = resp.read().decode("utf-8", errors="ignore")
                 atomic_write_text(ban_file, text, encoding="utf-8")

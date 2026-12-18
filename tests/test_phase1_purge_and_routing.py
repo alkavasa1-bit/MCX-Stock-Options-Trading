@@ -62,7 +62,7 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
         self.assertEqual(len(cfg.STOCK_UNIVERSE), 9)
         for purged in ("SBIN", "HAL", "HINDALCO", "TCS"):
             self.assertNotIn(purged, cfg.STOCK_UNIVERSE)
-            self.assertNotIn(purged, cfg.SYMBOL_HARD_TARGET_PTS)
+            self.assertFalse(hasattr(cfg, "SYMBOL_HARD_TARGET_PTS"))
 
         self.assertFalse(hasattr(cfg, "SHADOW_STRATEGY_LAB_ENABLED"))
         self.assertFalse(hasattr(cfg, "SHADOW_STRATEGIES"))
@@ -700,117 +700,6 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
             self.assertEqual(ev_blow.reason_code, "IV_SPIKE_PRE5M")
             self.assertIsNone(sig_blow)
 
-    def test_v42_pullback_limit_strict_through_and_timeout(self) -> None:
-        import daemon as daemon_mod
-        from execution.execution_engine import round_to_tick
-
-        with tempfile.TemporaryDirectory() as td:
-            rdir = Path(td)
-            orig_reports = cfg.REPORTS_DIR
-            try:
-                cfg.REPORTS_DIR = rdir
-                d = daemon_mod.ExpansionDaemon(check_env_exists=False)
-                prof = cfg.PROFILES["NSE_STOCK"]
-                c = m.Contract(
-                    "RELIANCE",
-                    "NSE_FO",
-                    "NSE_FO|REL_PB",
-                    "RELIANCE26DEC1410CE",
-                    m.Side.CE,
-                    1410.0,
-                    date(2026, 12, 29),
-                    500,
-                    0.05,
-                )
-                t0 = datetime(2026, 12, 15, 10, 30, tzinfo=clock.IST)
-                sig = m.Signal(
-                    "NSE_STOCKS:RELIANCE:CE:2026-12-15T10:30:00+05:30",
-                    m.Lane.NSE_STOCKS,
-                    "NSE_STOCK",
-                    "RELIANCE",
-                    m.Side.CE,
-                    t0,
-                    1412.0,
-                    6.0,
-                    "PDHL_5M",
-                    c,
-                    40.00,
-                    0.52,
-                    4.00,
-                    1403.0,
-                )
-                sub: list[str] = []
-                d._enqueue_pullback_limit(sig, prof, 1, t0, sub)
-                self.assertAlmostEqual(
-                    d._pending_pullbacks[sig.signal_id]["limit_px"],
-                    round_to_tick(40.00 - 0.25 * 4.00, 0.05),
-                    places=2,
-                )
-                # Touch-only (ask == limit_px, ltp == limit_px) must NOT fill
-                # under strict-through
-                d._manage_pending_pullbacks_on_tick(
-                    m.Quote(
-                        c.instrument_key,
-                        t0 + timedelta(seconds=30),
-                        39.00,
-                        38.95,
-                        39.00,
-                    ),
-                    t0 + timedelta(seconds=30),
-                )
-                self.assertEqual(len(d.positions.open_positions), 0)
-                # Strict-through (ltp == 38.95 <= 39.00 - 0.05) MUST fill at exact 39.00
-                d._manage_pending_pullbacks_on_tick(
-                    m.Quote(
-                        c.instrument_key,
-                        t0 + timedelta(seconds=60),
-                        38.95,
-                        38.90,
-                        39.00,
-                    ),
-                    t0 + timedelta(seconds=60),
-                )
-                self.assertEqual(len(d.positions.open_positions), 1)
-                pos = next(iter(d.positions.open_positions.values()))
-                self.assertAlmostEqual(pos.entry_fill, 39.00, places=2)
-
-                # Second order times out after 180s
-                c2 = m.Contract(
-                    "INFY",
-                    "NSE_FO",
-                    "NSE_FO|INFY_PB",
-                    "INFY26DEC1500CE",
-                    m.Side.CE,
-                    1500.0,
-                    date(2026, 12, 29),
-                    400,
-                    0.05,
-                )
-                sig2 = m.Signal(
-                    "NSE_STOCKS:INFY:CE:2026-12-15T10:35:00+05:30",
-                    m.Lane.NSE_STOCKS,
-                    "NSE_STOCK",
-                    "INFY",
-                    m.Side.CE,
-                    t0 + timedelta(minutes=5),
-                    1505.0,
-                    6.0,
-                    "PDHL_5M",
-                    c2,
-                    35.00,
-                    0.52,
-                    4.00,
-                    1496.0,
-                )
-                d._enqueue_pullback_limit(sig2, prof, 1, t0 + timedelta(minutes=5), sub)
-                self.assertEqual(
-                    d._expire_pending_pullbacks(t0 + timedelta(minutes=5, seconds=181)),
-                    1,
-                )
-                self.assertNotIn(sig2.signal_id, d._pending_pullbacks)
-            finally:
-                cfg.REPORTS_DIR = orig_reports
-
     def test_v43_exhaustion_cap_ghost_and_armed_intrabar_trigger(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rdir = Path(td)
@@ -999,58 +888,6 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
             self.assertTrue(v_ib.approved)
             self.assertEqual(sig_ib.setup_reason, "INTRABAR_EMA_PB")
             self.assertNotIn("NSE_EQ|ICICI_IB", strat_ib._armed_setups)
-
-    def test_v43_pullback_limit_reversal_cancel(self) -> None:
-        import daemon as daemon_mod
-
-        with tempfile.TemporaryDirectory() as td:
-            rdir = Path(td)
-            orig_reports = cfg.REPORTS_DIR
-            try:
-                cfg.REPORTS_DIR = rdir
-                d = daemon_mod.ExpansionDaemon(check_env_exists=False)
-                prof = cfg.PROFILES["NSE_STOCK"]
-                c = m.Contract(
-                    "ICICIBANK",
-                    "NSE_FO",
-                    "NSE_FO|ICICI_PB_REV",
-                    "ICICIBANK26DEC1400CE",
-                    m.Side.CE,
-                    1400.0,
-                    date(2026, 12, 29),
-                    700,
-                    0.05,
-                )
-                d._symbol_to_ukey["ICICIBANK"] = "NSE_EQ|ICICI_U"
-                t0 = datetime(2026, 12, 15, 10, 30, tzinfo=clock.IST)
-                d.md.on_tick(m.Quote("NSE_EQ|ICICI_U", t0 - timedelta(seconds=60), 1404.0, 1403.9, 1404.1))
-                d.md.on_tick(m.Quote("NSE_EQ|ICICI_U", t0 + timedelta(seconds=10), 1400.0, 1399.9, 1400.1))
-                sig = m.Signal(
-                    "NSE_STOCKS:ICICIBANK:CE:2026-12-15T10:30:00+05:30",
-                    m.Lane.NSE_STOCKS,
-                    "NSE_STOCK",
-                    "ICICIBANK",
-                    m.Side.CE,
-                    t0,
-                    1404.0,
-                    6.0,
-                    "EMA_PULLBACK",
-                    c,
-                    40.00,
-                    0.52,
-                    4.00,
-                    1395.0,
-                )
-                d._enqueue_pullback_limit(sig, prof, 1, t0, [])
-                d._manage_pending_pullbacks_on_tick(
-                    m.Quote(c.instrument_key, t0 + timedelta(seconds=10), 38.90, 38.85, 38.95),
-                    t0 + timedelta(seconds=10),
-                )
-                self.assertEqual(len(d.positions.open_positions), 0)
-                self.assertNotIn(sig.signal_id, d._pending_pullbacks)
-            finally:
-                cfg.REPORTS_DIR = orig_reports
-
 
 if __name__ == "__main__":
     unittest.main()

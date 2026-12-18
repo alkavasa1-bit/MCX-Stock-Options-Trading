@@ -30,14 +30,12 @@ class OrderbookFlow:
     top3_flow_ratio: float = 1.0
     total_flow_ratio: float = 1.0
     is_evaporating_bid: bool = False
-    is_spoofed_book: bool = False
-    spoof_reason: str = ""
 
 
 def analyze_orderbook(
     quote: m.Quote, evap_ratio: Optional[float] = None
 ) -> OrderbookFlow:
-    """Zero-lag orderbook spoof, ask-block-wall, and evaporating-bid detector."""
+    """Zero-lag orderbook evaporating-bid and top-of-book flow detector."""
     if not quote.bid_depth or not quote.ask_depth:
         return OrderbookFlow(has_depth=False)
 
@@ -57,20 +55,6 @@ def analyze_orderbook(
     )
     evap = eff_evap_ratio > 0.0 and top3_a > 0 and top3_ratio < eff_evap_ratio
 
-    spoofed = False
-    spoof_reason = ""
-    if total_ratio >= cfg.SPOOF_TBQ_TSQ_MIN and top3_ratio <= cfg.SPOOF_TOP3_FLOW_MAX:
-        spoofed = True
-        spoof_reason = "DEEP_BID_SPOOF"
-    elif top5_a > 0 and top3_b > 0:
-        max_top3_ask = max((lvl.qty for lvl in quote.ask_depth[:3]), default=0)
-        if (
-            (max_top3_ask / float(top5_a)) >= cfg.BLOCK_WALL_CONCENTRATION_PCT
-            and max_top3_ask >= cfg.BLOCK_WALL_VS_TOP3_BID_MULT * top3_b
-        ):
-            spoofed = True
-            spoof_reason = "ASK_BLOCK_WALL"
-
     return OrderbookFlow(
         has_depth=True,
         top3_bid_qty=top3_b,
@@ -80,8 +64,6 @@ def analyze_orderbook(
         top3_flow_ratio=round(top3_ratio, 3),
         total_flow_ratio=round(total_ratio, 3),
         is_evaporating_bid=evap,
-        is_spoofed_book=spoofed,
-        spoof_reason=spoof_reason,
     )
 
 
@@ -727,24 +709,6 @@ class MarketDataStore:
                     closed_bars.append(c)
         return closed_bars
 
-    def rolling_5m_bar(self, instrument_key: str) -> Optional[m.Bar]:
-        s1 = self._series.get((instrument_key, 1))
-        if s1 is None or len(s1.bars) < 5:
-            return None
-        win = list(s1.bars)[-5:]
-        if win[-1].ts - win[0].ts != timedelta(minutes=4):
-            return None
-        return m.Bar(
-            instrument_key=instrument_key,
-            timeframe_min=5,
-            ts=win[-1].ts,
-            open=win[0].open,
-            high=max(b.high for b in win),
-            low=min(b.low for b in win),
-            close=win[-1].close,
-            volume=sum(b.volume for b in win),
-            oi=win[-1].oi,
-        )
 
     def microstructure(self, instrument_key: str) -> MicrostructureSnapshot:
         tr = self._micro.get(instrument_key)
@@ -843,86 +807,6 @@ class MarketDataStore:
             bars_count=len(s.bars),
         )
 
-    def option_close_location(
-        self,
-        opt_key: str,
-        tf_min: int = 15,
-        bar_ts: Optional[datetime] = None,
-    ) -> Optional[float]:
-        s = self._series.get((opt_key, tf_min)) or self._series.get((opt_key, 5))
-        if s is None:
-            return None
-        bucket = _floor_bar_ts(bar_ts, s.tf_min) if bar_ts is not None else None
-        cur_ts = s.cur_ts
-        if (
-            bucket is not None
-            and cur_ts is not None
-            and cur_ts == bucket
-            and (not s.bars or cur_ts > s.bars[-1].ts)
-        ):
-            rng = s.cur_h - s.cur_l
-            return (s.cur_c - s.cur_l) / rng if rng > 0 else 0.5
-        if not s.bars or (bucket is not None and s.bars[-1].ts != bucket):
-            return None
-        return s.bars[-1].close_location
-
-    @staticmethod
-    def _check_forming_option_demand(
-        s: _BarSeries, cur_ts: datetime, min_opt_vol_ratio: float
-    ) -> Tuple[bool, str]:
-        o, h, low_px, c, v = (
-            s.cur_o,
-            s.cur_h,
-            s.cur_l,
-            s.cur_c,
-            max(0.0, float(s.cur_v)),
-        )
-        if c <= o:
-            return False, "OPT_BAR_RED"
-        tp = (h + low_px + c) / 3.0
-        if s.sess_date == cur_ts.date():
-            tot_pv = s.sess_pv + tp * v
-            tot_vol = s.sess_vol + v
-            tot_cnt = s.sess_bar_count + 1
-        else:
-            tot_pv, tot_vol, tot_cnt = tp * v, v, 1
-        vwap = (tot_pv / tot_vol) if tot_vol > 0 else c
-        if c <= vwap:
-            return False, "OPT_BELOW_VWAP"
-        avg_v = (tot_vol / tot_cnt) if tot_cnt > 0 else 0.0
-        if avg_v <= 0 or (v / avg_v) < min_opt_vol_ratio:
-            return False, "OPT_VOL_WEAK"
-        return True, "OK"
-
-    def option_demand_check(
-        self,
-        opt_key: str,
-        min_opt_vol_ratio: float,
-        bar_ts: Optional[datetime] = None,
-    ) -> Tuple[bool, str]:
-        s = self._series.get((opt_key, 15))
-        if s is None:
-            return False, "OPT_BARS_MISSING"
-        bucket = _floor_bar_ts(bar_ts, s.tf_min) if bar_ts is not None else None
-        cur_ts = s.cur_ts
-        if (
-            bucket is not None
-            and cur_ts is not None
-            and cur_ts == bucket
-            and (not s.bars or cur_ts > s.bars[-1].ts)
-        ):
-            return self._check_forming_option_demand(s, cur_ts, min_opt_vol_ratio)
-        if not s.bars or (bucket is not None and s.bars[-1].ts != bucket):
-            return False, "OPT_BARS_MISSING"
-        bar = s.bars[-1]
-        if bar.close <= bar.open:
-            return False, "OPT_BAR_RED"
-        if bar.close <= s.vwap:
-            return False, "OPT_BELOW_VWAP"
-        avg_v = s.session_avg_bar_vol
-        if avg_v <= 0 or (bar.volume / avg_v) < min_opt_vol_ratio:
-            return False, "OPT_VOL_WEAK"
-        return True, "OK"
 
     def donchian_levels(
         self,

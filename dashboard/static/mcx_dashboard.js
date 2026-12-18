@@ -3,23 +3,7 @@
   "use strict";
 
   const $ = (id) => document.getElementById(id);
-  const esc = (s) =>
-    String(s ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
-
-  const fmtInr = (v, signed = false) => {
-    const n = Number(v || 0);
-    const abs = Math.abs(n).toLocaleString("en-IN", { maximumFractionDigits: 0 });
-    if (n < 0) return `-₹${abs}`;
-    return signed && n > 0 ? `+₹${abs}` : `₹${abs}`;
-  };
-  const fmtNum = (v, d = 2) => (v == null || Number.isNaN(Number(v)) ? "—" : Number(v).toFixed(d));
-  const fmtTime = (iso) => (iso && iso.length >= 19 ? iso.slice(11, 19) : iso || "—");
-  const pnlCls = (v) => (Number(v) > 0 ? "pos" : Number(v) < 0 ? "neg" : "muted");
+  const { esc, fmtInr, fmtNum, fmtTime, pnlCls } = window.MCXHelpers;
 
   const LANE_LABELS = {
     MCX_CRUDE: "MCX Crude Oil",
@@ -33,7 +17,6 @@
   };
 
   const SETUP_LABELS = {
-    OFI_EARLY_IGNITION: "Order-Flow Ignition",
     OFI_IGNITION: "Order-Flow Ignition",
     DONCHIAN_5M: "5m Breakout",
     DONCHIAN_15M: "15m Breakout",
@@ -57,12 +40,9 @@
     EXIT_RUNG15_FLOOR: "Rung 1.5 Floor",
     EXIT_RUNG2_FLOOR: "Rung 2 Floor",
     EXIT_RUNG3_TARGET: "Rung 3 Target",
-    EXIT_WIDE_TRAIL: "Wide Runner Trail",
-    EXIT_FIXED_TARGET: "Fixed 2.0R Target",
     EXIT_OPT_SL: "Option Stop",
     EXIT_UNDERLYING_SL: "Underlying Stop",
     EXIT_DEAD_TRADE: "Dead Trade Exit",
-    EXIT_STALL_TIME: "Stall Time Exit",
     EXIT_IV_CRUSH_STALL: "IV Crush Exit",
     EXIT_EIA_FLATTEN: "EIA Flatten",
     EXIT_EOD: "End of Day",
@@ -77,6 +57,9 @@
   const GATE_LABELS = {
     EVAPORATING_BID: "Thin Bid Book",
     OPT_BELOW_ATP: "Below Avg Price",
+    LOW_PRE_ENTRY_DRIFT: "Low 5m Drift",
+    EXHAUSTION_EXTENDED: "Extended / Exhausted",
+    IV_SPIKE_PRE5M: "Pre-Entry IV Spike",
   };
 
   const GATE_DESCRIPTIONS = {
@@ -104,7 +87,7 @@
 
   const humanSetup = (s) => SETUP_LABELS[s] || String(s || "—").replaceAll("_", " ");
   const humanExit = (s) => EXIT_LABELS[s] || String(s || "—").replace(/^EXIT_/, "").replaceAll("_", " ");
-  const humanGate = (s) => GATE_LABELS[s] || String(s || "—").replaceAll("_", " ");
+  const humanGate = (s) => (state && state.filter_display && state.filter_display[s]) || GATE_LABELS[s] || String(s || "—").replaceAll("_", " ");
 
   let state = null;
   let es = null;
@@ -376,7 +359,7 @@
   function applyTradePreset(patch) {
     resetTradeFilters(false);
     Object.assign(tradeFilters, patch);
-    if (tradeFilters.qview === "V4") tradeFilters.version = (state && state.strategy_version) || "v4.1";
+    if (tradeFilters.qview === "V4") tradeFilters.version = (state && state.strategy_version) || ($("versionBadge")?.dataset?.strategyVersion || "");
     syncTradeFilterUI();
     switchTab("trades");
     renderFilteredTrades();
@@ -554,7 +537,7 @@
     const hadState = Boolean(state);
     const wasFrozen = hadState ? isFreezeActive() : null;
     state = st;
-    $("versionBadge").textContent = st.strategy_version || "v4.1";
+    $("versionBadge").textContent = st.strategy_version || ($("versionBadge").dataset.strategyVersion || "");
     $("clockText").textContent = `${fmtTime(st.server_ts)} IST`;
 
     // Live Observation Freeze sync & automatic unlock on IST day rollover
@@ -1326,7 +1309,7 @@
       } else {
         renderOrders();
       }
-    } catch (_) {}
+    } catch (err) { console.warn('Dashboard non-fatal error:', err); }
   }
 
   document.querySelectorAll("#orderLaneFilter .seg-btn").forEach((btn) => {
@@ -1492,7 +1475,7 @@
     GIVEBACK_05: "Giveback ≥0.5R",
     GREEN_TO_RED: "Green → Red",
     GREEN_SHIELD: "Profit Floor",
-    V4: "v4.1 Clean",
+    V4: "Current Clean",
   };
 
   function filterTradesList(trades, opts = {}) {
@@ -2495,7 +2478,7 @@
 
   async function loadPerformance() {
     try {
-      const curVer = (state && state.strategy_version) || "v4.1";
+      const curVer = (state && state.strategy_version) || ($("versionBadge")?.dataset?.strategyVersion || "");
       const portQs = gonogoVersionScope === "CURRENT" ? `?version=${encodeURIComponent(curVer)}` : "";
       const [data, trades] = await Promise.all([apiJson(`/api/portfolio${portQs}`), apiJson("/api/trades?limit=0")]);
       if (Array.isArray(trades)) allTradesCache = trades;
@@ -3235,7 +3218,7 @@
       set.add(String(alertId));
       const arr = Array.from(set).slice(-80);
       localStorage.setItem(DISMISSED_ALERT_KEY, JSON.stringify(arr));
-    } catch (_) {}
+    } catch (err) { console.warn('Dashboard non-fatal error:', err); }
   }
 
   function renderFilterAlertBanner(alerts) {
@@ -3315,15 +3298,6 @@
     }
   }
 
-  function rememberDismissedBriefKey(versionKey) {
-    if (!versionKey) return;
-    try {
-      const set = getDismissedBriefKeys();
-      set.add(String(versionKey));
-      localStorage.setItem(DISMISSED_BRIEF_KEY, JSON.stringify(Array.from(set).slice(-80)));
-    } catch (_) {}
-  }
-
   const QB_HUMAN_TOKENS = {
     DONCHIAN_5M: "5m Breakout",
     DONCHIAN_15M: "15m Breakout",
@@ -3343,7 +3317,6 @@
     EXIT_RUNG2_FLOOR: "Rung 2 Floor",
     EXIT_RUNG1_FLOOR: "Rung 1 Floor",
     EXIT_RUNG15_FLOOR: "Rung 1.5 Floor",
-    EXIT_STALL_TIME: "Stall Time Exit",
     EXIT_DEAD_TRADE: "Dead Trade Exit",
     EXIT_OPT_SL: "Option Stop",
     EXIT_UNDERLYING_SL: "Underlying Stop",
@@ -4871,20 +4844,7 @@
         .join("");
 
       const wbTargetsBlock = $("wb-targets");
-      const nseUsesUnified = Boolean(p.use_unified_exit_by_profile && p.use_unified_exit_by_profile.NSE_STOCK);
-      if (wbTargetsBlock) wbTargetsBlock.classList.toggle("hidden", !nseUsesUnified);
-      $("wbTargetsGrid").innerHTML = Object.entries(p.symbol_hard_target_pts || {})
-        .map(
-          ([sym, pts]) => `
-        <div class="field-row" data-target-row="${esc(sym)}">
-          <label>${esc(sym)}<span class="wb-dirty-dot hidden"></span></label>
-          <div class="wb-input-wrap">
-            <input class="input" type="number" step="0.5" data-wb-target="${esc(sym)}" data-orig-val="${esc(pts)}" value="${esc(pts)}" />
-            <button type="button" class="wb-undo-btn hidden" title="Revert field">↺</button>
-          </div>
-        </div>`
-        )
-        .join("");
+      if (wbTargetsBlock) wbTargetsBlock.classList.add("hidden");
 
       bindWorkbenchDirtyTracking();
 
@@ -4922,16 +4882,11 @@
       profiles[pk] = profiles[pk] || {};
       profiles[pk][el.dataset.wbField] = Number(el.value);
     });
-    const symbol_hard_target_pts = {};
-    document.querySelectorAll("[data-wb-target]").forEach((el) => {
-      symbol_hard_target_pts[el.dataset.wbTarget] = Number(el.value);
-    });
     return {
       scalars,
       filter_action,
       filter_action_by_profile,
       profiles,
-      symbol_hard_target_pts,
       note: ($("wbCheckpointNote").value || "").trim() || buildAutoCheckpointNote() || "Updated via Settings",
     };
   }
@@ -5062,7 +5017,7 @@
           }
         });
       });
-    } catch (_) {}
+    } catch (err) { console.warn('Dashboard non-fatal error:', err); }
   }
 
   async function loadOpsLogs() {
@@ -5090,7 +5045,7 @@
       }
       const lines = data.log_tail || [];
       $("opsLogBox").textContent = lines.length ? lines.join("\n") : "No daemon log entries found in ~/Library/Logs/mcx-desk/mcx_daemon.log.";
-    } catch (_) {}
+    } catch (err) { console.warn('Dashboard non-fatal error:', err); }
   }
 
   // =========================================================================
@@ -5238,7 +5193,7 @@
         if (st && st.market_closed) {
           syncTransportMode(st);
         }
-      } catch (_) {}
+      } catch (err) { console.warn('Dashboard non-fatal error:', err); }
     };
     es.onerror = () => {};
     sseWatchdogTimer = setInterval(() => {

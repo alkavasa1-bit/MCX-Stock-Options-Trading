@@ -21,21 +21,20 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime
 import json
+import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core import clock
-from dashboard.analytics import build_filter_advisor_card
+from dashboard.analytics import FILTER_DISPLAY, build_filter_advisor_card
 from core import config as cfg
 from core.io_utils import atomic_write_json
 
+log = logging.getLogger(__name__)
+
 PROFILES_ORDER: Tuple[str, ...] = ("CRUDEOIL", "NATGASMINI", "NSE_STOCK")
 
-LANE_TO_PROFILE: Dict[str, str] = {
-    "MCX_CRUDE": "CRUDEOIL",
-    "MCX_NATGAS": "NATGASMINI",
-    "NSE_STOCKS": "NSE_STOCK",
-}
+LANE_TO_PROFILE: Dict[str, str] = cfg.LANE_TO_PROFILE
 PROFILE_TO_LANE: Dict[str, str] = {v: k for k, v in LANE_TO_PROFILE.items()}
 
 PROFILE_DISPLAY: Dict[str, str] = {
@@ -43,11 +42,6 @@ PROFILE_DISPLAY: Dict[str, str] = {
     "NATGASMINI": "MCX NatGas Mini",
     "NSE_STOCK": "NSE Stock Options",
     "GLOBAL": "All Lanes",
-}
-
-FILTER_DISPLAY: Dict[str, str] = {
-    "EVAPORATING_BID": "Thin Bid Book",
-    "OPT_BELOW_ATP": "Below Avg Price",
 }
 
 # 6-Gate Promotion & Demotion Eligibility Thresholds
@@ -85,7 +79,8 @@ def load_experiments(rdir: Path) -> Dict[str, Any]:
         active = raw.get("active") if isinstance(raw.get("active"), dict) else {}
         history = raw.get("history") if isinstance(raw.get("history"), list) else []
         return {"active": active, "history": history}
-    except Exception:
+    except Exception as exc:
+        log.warning("Failed to load filter experiments from %s: %s", fp, exc)
         return {"active": {}, "history": []}
 
 
@@ -633,10 +628,10 @@ def _score_shadow_candidate(
         else 0.0
     )
     ign_s = _summarize_rows(
-        [t for t in tagged if str(t.get("setup_reason") or "") == "OFI_EARLY_IGNITION"]
+        [t for t in tagged if str(t.get("setup_reason") or "") == "OFI_IGNITION"]
     )
     bar_s = _summarize_rows(
-        [t for t in tagged if str(t.get("setup_reason") or "") != "OFI_EARLY_IGNITION"]
+        [t for t in tagged if str(t.get("setup_reason") or "") != "OFI_IGNITION"]
     )
     don_s = _summarize_rows(
         [t for t in tagged if str(t.get("setup_reason") or "").startswith("DONCHIAN")]

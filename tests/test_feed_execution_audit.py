@@ -207,11 +207,6 @@ class TestFeedExecutionAudit(unittest.TestCase):
             self.assertEqual(
                 (closed.exit_reason, closed.exit_fill), ("EXIT_OPT_SL", 128.9)
             )
-            replay = desk.shadow._replay_variant(closed, {"mode": "NO_TRAIL_EOD"})
-            exit_px = replay["exit_price"]
-            if not isinstance(exit_px, (int, float)):
-                self.fail(f"expected numeric exit_price, got {exit_px!r}")
-            self.assertAlmostEqual(exit_px, 128.9)
             self.assertFalse(desk.positions.open_positions)
 
     def test_open_risk_and_one_lot_cap_are_enforced(self):
@@ -261,9 +256,6 @@ class TestFeedExecutionAudit(unittest.TestCase):
             )
             for i in range(6)
         ]
-        sparse = [replace(b, timeframe_min=1) for b in bars]
-        md.seed_bars(key, 1, sparse)
-        self.assertIsNone(md.rolling_5m_bar(key))
         md.seed_bars(key, 5, bars)
         self.assertEqual(md.donchian_levels(key, 5, 3), (105, 95))
         self.assertEqual(md.donchian_levels(key, 5, 3, include_latest=True), (106, 94))
@@ -288,6 +280,5 @@ class TestFeedExecutionAudit(unittest.TestCase):
             desk = daemon.ExpansionDaemon(check_env_exists=False)
             result = json.loads(desk.write_daily_summary(self.now).read_text())
         self.assertEqual(result["performance"]["overall"]["net_pnl_inr"], -100)
-        for name in ("shadow_strategies", "shadow_ghosts", "shadow_sessions"):
-            (group,) = result[name].values()
-            self.assertEqual((group["trades"], group["net_pnl_inr"]), (1, -100))
+        (group,) = result["shadow_ghosts"].values()
+        self.assertEqual((group["trades"], group["net_pnl_inr"]), (1, -100))

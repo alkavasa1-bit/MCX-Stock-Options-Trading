@@ -20,6 +20,8 @@
         <string>PAPER</string>
         <key>TITANIUM_ENV_FILE</key>
         <string>/Users/raj/Desktop/Intraday Automated Trading/.env</string>
+        <key>TITANIUM_DATA_DIR</key>
+        <string>/Users/raj/titanium_data/mcx</string>
         <key>PYTHONDONTWRITEBYTECODE</key>
         <string>1</string>
         <key>PYTHONPATH</key>

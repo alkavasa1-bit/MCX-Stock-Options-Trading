@@ -297,7 +297,7 @@ class RiskManager:
             "market_closed": market_closed,
             "lock_reason": status_reason,
             "manual_paused": manual_paused,
-            "exit_mode": "UNIFIED" if profile.use_unified_exit else "CLASSIC_3RUNG",
+            "exit_mode": "CLASSIC_3RUNG",
         }
 
     @staticmethod
@@ -429,20 +429,11 @@ class RiskManager:
         base_risk_1lot: float,
         now: datetime,
     ) -> tuple[int, Optional[m.RiskVerdict]]:
-        lane_key = signal.lane.value
         freeze_lots = self._freeze_max_lots(signal.contract)
         if freeze_lots is not None:
             if freeze_lots < 1:
                 return 0, m.RiskVerdict(False, 0, "FREEZE_QTY_EXCEEDED")
             lots = min(lots, freeze_lots)
-
-        day_r = self._lane_day_r.get(lane_key, 0.0)
-        consec = self._lane_consec_losses.get(lane_key, 0)
-        if lots > 1 and (
-            day_r <= cfg.INTRADAY_R_STEPDOWN_THRESH
-            or consec >= cfg.INTRADAY_CONSEC_LOSS_STEPDOWN
-        ):
-            lots = max(1, int(lots * cfg.INTRADAY_STEPDOWN_LOT_MULT))
 
         lane_cap = self.effective_lane_capital(profile, now)
         lane_deployed = sum(

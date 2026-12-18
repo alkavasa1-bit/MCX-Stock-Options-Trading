@@ -13,6 +13,7 @@ import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from core import clock
 from core import config as cfg
 
 log = logging.getLogger(__name__)
@@ -440,19 +441,16 @@ _LANE_DISPLAY = {
     "NSE_STOCKS": "NSE Stock Options",
 }
 
-_LANE_TO_PROFILE = {
-    "MCX_CRUDE": "CRUDEOIL",
-    "MCX_NATGAS": "NATGASMINI",
-    "NSE_STOCKS": "NSE_STOCK",
-}
+_LANE_TO_PROFILE = cfg.LANE_TO_PROFILE
 
-_FILTER_DISPLAY = {
+FILTER_DISPLAY: Dict[str, str] = {
     "EVAPORATING_BID": "Thin Bid Book",
     "OPT_BELOW_ATP": "Below Avg Price",
     "LOW_PRE_ENTRY_DRIFT": "Low 5m Drift",
     "EXHAUSTION_EXTENDED": "Extended / Exhausted",
     "IV_SPIKE_PRE5M": "Pre-Entry IV Spike",
 }
+_FILTER_DISPLAY = FILTER_DISPLAY
 
 _VARIANT_LABELS = {
     "V0_BASELINE": "Current Active Exit",
@@ -460,130 +458,6 @@ _VARIANT_LABELS = {
     "V2_CRUDE_TIGHT_3RUNG": "Crude Compressed 3-Rung (0.70 / 1.05 / 1.65R)",
     "V3_RUNG15_LOCK": "Rung 1.5 Lock (0.85R → +0.45R)",
 }
-
-
-def _describe_unified_variant(
-    vid: str,
-    label: str,
-    spec: Dict[str, Any],
-    crude: Optional[cfg.AssetProfile],
-    ng: Optional[cfg.AssetProfile],
-    nse: Optional[cfg.AssetProfile],
-) -> Dict[str, Any]:
-    s1_r = float(spec.get("s1_r", 0.45))
-    s1_cap = float(spec.get("s1_cap_inr", 1200.0))
-    s2_r = float(spec.get("s2_r", 0.85))
-    s2_cap = float(spec.get("s2_cap_inr", 2000.0))
-    base_k = float(spec.get("base_keep", 0.50))
-    slope = float(spec.get("slope", 0.14))
-    max_k = float(spec.get("max_keep", 0.85))
-    cur_s1 = (
-        f"Crude {crude.unified_stage1_trigger_r:.2f}R · NatGas "
-        f"{ng.unified_stage1_trigger_r:.2f}R · NSE {nse.unified_stage1_trigger_r:.2f}R"
-        if (crude and ng and nse)
-        else "0.75R"
-    )
-    cur_s2 = (
-        f"Crude {crude.unified_stage2_start_r:.2f}R · NatGas "
-        f"{ng.unified_stage2_start_r:.2f}R · NSE {nse.unified_stage2_start_r:.2f}R"
-        if (crude and ng and nse)
-        else "1.10R–1.15R"
-    )
-    cur_keep = (
-        "Crude "
-        f"{round(crude.unified_trail_base_keep * 100)}%/"
-        f"{crude.unified_trail_slope:.2f}/{round(crude.unified_trail_max_keep * 100)}% "
-        "· "
-        "NSE "
-        f"{round(nse.unified_trail_base_keep * 100)}%/{nse.unified_trail_slope:.2f}/"
-        f"{round(nse.unified_trail_max_keep * 100)}%"
-        if (crude and nse)
-        else "50%–52% base"
-    )
-    return {
-        "id": vid,
-        "label": label,
-        "summary": (
-            f"Lock breakeven at {s1_r:.2f}R (cap ₹{s1_cap:,.0f}/lot), trail from "
-            f"{s2_r:.2f}R keeping {round(base_k * 100)}%–{round(max_k * 100)}%."
-        ),
-        "target_fields": ["unified_stage1_trigger_r", "unified_stage2_start_r"],
-        "changes": [
-            {
-                "param": "unified_stage1_trigger_r",
-                "field_key": "unified_stage1_trigger_r",
-                "current": cur_s1,
-                "proposed": f"{s1_r:.2f}R",
-                "proposed_value": round(s1_r, 2),
-            },
-            {
-                "param": "unified_stage1_cap_inr_per_lot",
-                "current": "₹800–₹1,500",
-                "proposed": f"₹{s1_cap:,.0f}",
-            },
-            {
-                "param": "unified_stage2_start_r",
-                "field_key": "unified_stage2_start_r",
-                "current": cur_s2,
-                "proposed": f"{s2_r:.2f}R",
-                "proposed_value": round(s2_r, 2),
-            },
-            {
-                "param": "unified_stage2_cap_inr_per_lot",
-                "current": "₹1,400–₹2,500",
-                "proposed": f"₹{s2_cap:,.0f}",
-            },
-            {
-                "param": "unified_trail_base / slope / max",
-                "current": cur_keep,
-                "proposed": (
-                    f"{round(base_k * 100)}% / {slope:.2f} / "
-                    f"{round(max_k * 100)}%"
-                ),
-            },
-        ],
-    }
-
-
-def _describe_fixed_target_variant(
-    vid: str,
-    label: str,
-    spec: Dict[str, Any],
-    crude: Optional[cfg.AssetProfile],
-    ng: Optional[cfg.AssetProfile],
-    nse: Optional[cfg.AssetProfile],
-) -> Dict[str, Any]:
-    tgt_r = float(spec.get("target_r", 2.0))
-
-    def _fmt_tgt(p: Optional[cfg.AssetProfile]) -> str:
-        if not p:
-            return "—"
-        hr = float(getattr(p, "unified_hard_target_r", 0.0) or 0.0)
-        return f"{hr:.2f}R" if hr > 0 else "uncapped"
-
-    cur_tgt = (
-        f"Crude {_fmt_tgt(crude)} · NatGas {_fmt_tgt(ng)} · NSE {_fmt_tgt(nse)}"
-        if (crude or ng or nse)
-        else "Trail"
-    )
-    return {
-        "id": vid,
-        "label": label,
-        "summary": (
-            f"Hold until hard +{tgt_r:.1f}R target or initial stop; no intermediate "
-            "trailing."
-        ),
-        "target_fields": ["unified_hard_target_r"],
-        "changes": [
-            {
-                "param": "unified_hard_target_r",
-                "field_key": "unified_hard_target_r",
-                "current": cur_tgt,
-                "proposed": f"{tgt_r:.2f}R fixed target",
-                "proposed_value": round(tgt_r, 2),
-            },
-        ],
-    }
 
 
 CLASSIC_EXIT_PROFILE_KEYS = (
@@ -675,13 +549,7 @@ def _describe_classic_3rung_variant(
             "hard target)."
         ),
         "target_fields": ["rung1_arm_r", "rung2_arm_r", "rung3_target_r"],
-        "changes": [
-            {
-                "param": "UNIFIED_EXIT_ENABLED_BY_PROFILE",
-                "current": "True (2-Stage Trail)",
-                "proposed": "False (Classic 3-Rung)",
-            },
-        ],
+        "changes": [],
     }
 
 
@@ -693,37 +561,19 @@ def describe_exit_variant(vid: str) -> Dict[str, Any]:
     spec = cfg.SHADOW_VARIANTS.get(vid) or {}
     mode = str(spec.get("mode", "")).upper()
     label = _VARIANT_LABELS.get(vid, vid.replace("_", " "))
-    crude = cfg.PROFILES.get("CRUDEOIL")
-    ng = cfg.PROFILES.get("NATGASMINI")
-    nse = cfg.PROFILES.get("NSE_STOCK")
-    any_unified = any(
-        bool(getattr(p, "use_unified_exit", False)) for p in cfg.PROFILES.values()
-    )
     if mode == "BASELINE" or vid == "V0_BASELINE":
-        if not any_unified:
-            return {
-                "id": vid,
-                "label": label,
-                "summary": (
-                    "Your active per-lane Classic 3-Rung profit ladder (Rung 1 "
-                    "breakeven, Rung 2 floor, Rung 3 hard target)."
-                ),
-                "target_fields": ["rung1_arm_r", "rung2_arm_r", "rung3_target_r"],
-                "changes": [],
-            }
         return {
             "id": vid,
             "label": label,
-            "summary": "Your active per-lane 2-stage profit lock and trailing floor.",
-            "target_fields": [],
+            "summary": (
+                "Your active per-lane Classic 3-Rung profit ladder (Rung 1 "
+                "breakeven, Rung 2 floor, Rung 3 hard target)."
+            ),
+            "target_fields": ["rung1_arm_r", "rung2_arm_r", "rung3_target_r"],
             "changes": [],
         }
-    if mode == "UNIFIED_2STAGE":
-        return _describe_unified_variant(vid, label, spec, crude, ng, nse)
-    if mode == "FIXED_TARGET":
-        return _describe_fixed_target_variant(vid, label, spec, crude, ng, nse)
     if mode == "CLASSIC_3RUNG":
-        return _describe_classic_3rung_variant(vid, label, spec, any_unified)
+        return _describe_classic_3rung_variant(vid, label, spec, False)
     return {
         "id": vid,
         "label": label,
@@ -793,9 +643,6 @@ def _find_best_exit_variant(
     best_vid = ""
     best_delta = 0.0
     best_cnt = 0
-    any_unified = any(
-        bool(getattr(p, "use_unified_exit", False)) for p in cfg.PROFILES.values()
-    )
     base_v = shadow_variants.get("V0_BASELINE")
     if base_v and int(base_v.get("count", 0)) >= 10:
         for vid, v in shadow_variants.items():
@@ -805,7 +652,6 @@ def _find_best_exit_variant(
             spec_mode = str(v_spec.get("mode", "")).upper()
             if (
                 spec_mode == "CLASSIC_3RUNG"
-                and not any_unified
                 and not v_spec.get("profile_overrides")
                 and not v_spec.get("rung15_arm_r")
             ):
@@ -834,12 +680,7 @@ def _build_underperforming_lane_card(
     best_exit_meta: Optional[Dict[str, Any]],
 ) -> Dict[str, Any]:
     lane_changes: List[Dict[str, Any]] = []
-    use_unified = bool(getattr(prof, "use_unified_exit", False)) if prof else False
-    lane_fields: List[str] = (
-        ["unified_stage1_trigger_r", "unified_stage2_start_r", "max_daily_loss_rs"]
-        if use_unified
-        else ["rung1_arm_r", "rung2_arm_r", "max_daily_loss_rs"]
-    )
+    lane_fields: List[str] = ["rung1_arm_r", "rung2_arm_r", "max_daily_loss_rs"]
     if best_exit_meta and best_exit_meta.get("changes"):
         lane_changes = list(best_exit_meta["changes"])
         lane_fields = list(best_exit_meta.get("target_fields") or lane_fields)
@@ -964,13 +805,8 @@ def _build_marginal_lane_card(
     net: float,
 ) -> Dict[str, Any]:
     marg_changes: List[Dict[str, Any]] = []
-    use_unified = bool(getattr(prof, "use_unified_exit", False)) if prof else False
-    marg_fields = (
-        ["unified_stage1_trigger_r", "unified_stage2_start_r"]
-        if use_unified
-        else ["rung1_arm_r", "rung2_arm_r"]
-    )
-    if prof and not use_unified:
+    marg_fields = ["rung1_arm_r", "rung2_arm_r"]
+    if prof:
         new_r1 = max(0.50, round(prof.rung1_arm_r - 0.10, 2))
         new_r2 = max(0.90, round(prof.rung2_arm_r - 0.10, 2))
         marg_changes = [
@@ -1473,7 +1309,8 @@ def _load_jsonl_safe(path: Path) -> List[Dict[str, Any]]:
             rec = json.loads(line)
             if isinstance(rec, dict):
                 out.append(rec)
-        except Exception:
+        except Exception as exc:
+            log.debug("Skipping malformed JSONL record in analytics: %s", exc)
             continue
     return out
 
@@ -1500,7 +1337,7 @@ def generate_daily_quant_brief(
     replays, filter ghosts, and daemon alerts.
     """
     rdir = Path(reports_dir or cfg.REPORTS_DIR)
-    dt = now or datetime.now()
+    dt = now or clock.now_ist()
     day = str(target_day or dt.date().isoformat())[:10]
     briefs_dir = rdir / "quant_briefs"
     briefs_dir.mkdir(parents=True, exist_ok=True)
@@ -1706,8 +1543,8 @@ def generate_daily_quant_brief(
                 if isinstance(et, dict) and et.get(key) is not None:
                     try:
                         vals.append(float(et[key]))
-                    except Exception:
-                        pass
+                    except (TypeError, ValueError) as exc:
+                        log.debug("Skipping non-numeric telemetry %s: %s", key, exc)
             return vals
 
         d1 = _collect_telem("opt_drift_1m_pct")
@@ -1830,7 +1667,7 @@ def ensure_latest_quant_brief(
     the newest newly generated brief path, or None if already up to date.
     """
     rdir = Path(reports_dir or cfg.REPORTS_DIR)
-    dt = now or datetime.now()
+    dt = now or clock.now_ist()
     today = str(today_iso or dt.date().isoformat())[:10]
     briefs_dir = rdir / "quant_briefs"
 

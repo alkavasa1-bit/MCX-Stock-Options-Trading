@@ -363,6 +363,7 @@ class TestAudit20261215Repro(unittest.TestCase):
 
             with (
                 patch.object(pdash, "PKG_DIR", fake_root),
+                patch.object(cfg, "CHECKPOINTS_DIR", cp_dir),
                 patch.object(cfg, "CODE_FREEZE_UNTIL", ""),
                 patch.object(cfg, "reload_params", lambda: None),
                 patch.object(cfg, "validate_config", lambda *_a, **_k: None),
@@ -962,19 +963,19 @@ class TestAudit20261215Repro(unittest.TestCase):
             )
 
     # -------------------------------------------------------------------------
-    # DEFECT-21: Unscoped regex for SYMBOL_HARD_TARGET_PTS corrupts earlier dicts
+    # DEFECT-21: Scoped regex for FILTER_ACTION does not corrupt earlier dicts
     # -------------------------------------------------------------------------
-    def test_defect_21_symbol_hard_target_pts_regex_is_scoped(self) -> None:
+    def test_defect_21_filter_action_regex_is_scoped(self) -> None:
         synthetic_src = (
-            "OTHER_SYMBOL_LIMITS = {\n"
-            '    "CRUDEOIL": 100.0,\n'
+            "OTHER_FILTERS = {\n"
+            '    "OPT_BELOW_ATP": "OFF",\n'
             "}\n"
-            "SYMBOL_HARD_TARGET_PTS = {\n"
-            '    "CRUDEOIL": 50.0,\n'
+            "FILTER_ACTION = {\n"
+            '    "OPT_BELOW_ATP": "SHADOW",\n'
             "}\n"
         )
         rendered = pdash._render_updated_params_source(
-            synthetic_src, {"symbol_hard_target_pts": {"CRUDEOIL": 75.0}}
+            synthetic_src, {"filter_action": {"OPT_BELOW_ATP": "LIVE"}}
         )
         ns: Dict[str, Any] = {}
         for stmt in ast.parse(rendered).body:
@@ -985,11 +986,11 @@ class TestAudit20261215Repro(unittest.TestCase):
             ):
                 ns[stmt.targets[0].id] = ast.literal_eval(stmt.value)
         self.assertTrue(
-            ns["OTHER_SYMBOL_LIMITS"]["CRUDEOIL"] == 100.0
-            and ns["SYMBOL_HARD_TARGET_PTS"]["CRUDEOIL"] == 75.0,
+            ns["OTHER_FILTERS"]["OPT_BELOW_ATP"] == "OFF"
+            and ns["FILTER_ACTION"]["OPT_BELOW_ATP"] == "LIVE",
             "DEFECT-21: Unscoped regex corrupted "
-            f"OTHER_SYMBOL_LIMITS={ns['OTHER_SYMBOL_LIMITS']} "
-            f"and left SYMBOL_HARD_TARGET_PTS={ns['SYMBOL_HARD_TARGET_PTS']}.",
+            f"OTHER_FILTERS={ns['OTHER_FILTERS']} "
+            f"and left FILTER_ACTION={ns['FILTER_ACTION']}.",
         )
 
     # -------------------------------------------------------------------------

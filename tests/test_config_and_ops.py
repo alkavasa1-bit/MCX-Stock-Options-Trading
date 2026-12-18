@@ -1,38 +1,36 @@
-"""Red-team regression tests, concurrency safety, and Google-grade SSOT & code hygiene
-invariants.
-"""
+"""Domain tests: configuration contracts, clock/models, ops hardening, static hygiene & NODE_MAP.md AST guard."""
 
 from __future__ import annotations
 
 import ast
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from dataclasses import replace
+from datetime import date, datetime, timedelta
 import json
+import os
 from pathlib import Path
 import plistlib
 import re
 import tempfile
-import threading
 import unittest
 from unittest.mock import patch
 
 from core import clock
 from core import config as cfg
 from core import models as m
-from core.io_utils import append_jsonl_locked, atomic_write_json, atomic_write_text
-from dashboard import paper_dashboard as pdash
-from feed.upstox_broker_api import (
-    FUNDS_MAINTENANCE_ERROR_CODE,
-    LiveDataUnavailableError,
-    UpstoxBrokerAPI,
-    is_funds_maintenance_window,
-    retry_live_zero_fallback,
+from core.io_utils import (
+    append_jsonl_locked,
+    atomic_write_json,
+    atomic_write_text,
 )
-from shadow.shadow_evaluator import ShadowEvaluator
-from shadow.shadow_lab import ShadowStrategyLab
+from dashboard import paper_dashboard as pdash
+from feed.instrument_resolver import InstrumentResolver
+import daemon as dmod
 
 ROOT = Path(__file__).resolve().parent.parent
+PKG_DIR = ROOT
 EXCLUDE_DIRS = {"_backups", "checkpoints", "__pycache__", ".git"}
+
 
 
 def _iter_active_py(*, include_tests: bool = True) -> list[Path]:
@@ -47,211 +45,6 @@ def _iter_active_py(*, include_tests: bool = True) -> list[Path]:
             continue
         out.append(p)
     return out
-
-
-def _extract_csrf_and_origin(client) -> tuple[str, str]:
-    resp = client.get("/")
-    html = resp.get_data(as_text=True)
-    match = re.search(r'name="mcx-csrf-token"\s+content="([^"]+)"', html)
-    if not match:
-        raise AssertionError("Could not locate CSRF token in rendered dashboard HTML")
-    origin = resp.request.host_url.rstrip("/")
-    return match.group(1), origin
-
-
-class TestRedTeamFixes(unittest.TestCase):
-    def test_shadow_evaluator_concurrent_write_and_update_locking(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            se = ShadowEvaluator(reports_dir=Path(tmp))
-            t0 = datetime(2026, 12, 15, 10, 0, 0, tzinfo=clock.IST)
-            errors: list[Exception] = []
-
-            def worker(idx: int) -> None:
-                try:
-                    tr = m.ClosedTrade(
-                        trade_id=f"T_{idx}",
-                        lane=m.Lane.NSE_STOCKS,
-                        profile_key="NSE_STOCK",
-                        symbol="RELIANCE",
-                        contract_key=f"NSE_FO|OPT_{idx}",
-                        trading_symbol=f"RELIANCE 2500 CE {idx}",
-                        side=m.Side.CE,
-                        lot_size=500,
-                        lots=1,
-                        entry_ts=t0,
-                        exit_ts=t0,
-                        entry_fill=100.0,
-                        exit_fill=102.0,
-                        initial_opt_risk_pts=10.0,
-                        exit_reason="EXIT_PROFIT_LOCK",
-                        gross_pnl_inr=1000.0,
-                        charges_inr=100.0,
-                        net_pnl_inr=900.0,
-                        net_r=0.18,
-                        mfe_r=0.50,
-                        mae_r=-0.10,
-                        bars_held=2,
-                        active_rung_reached=1,
-                        exit_stage="STAGE1_GREEN_SHIELD",
-                    )
-                    se.evaluate_closed_trade(tr, track_open=True)
-                    se.on_tick(tr.contract_key, 108.0, t0)
-                    se.persist_state()
-                except Exception as exc:
-                    errors.append(exc)
-
-            threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
-            for th in threads:
-                th.start()
-            for th in threads:
-                th.join()
-
-            self.assertEqual(errors, [])
-            lines = [
-                ln
-                for ln in (Path(tmp) / "shadow_trades.jsonl")
-                .read_text(encoding="utf-8")
-                .splitlines()
-                if ln.strip()
-            ]
-            self.assertEqual(len(lines), 8)
-            parsed_ids = {json.loads(ln)["trade_id"] for ln in lines}
-            self.assertEqual(len(parsed_ids), 8)
-            state = json.loads(
-                (Path(tmp) / "pending_exit_variants.json").read_text(encoding="utf-8")
-            )
-            self.assertIsInstance(state, (dict, list))
-
-    def test_render_updated_params_source_boolean_strings(self) -> None:
-        src = (ROOT / "trading_params.py").read_text(encoding="utf-8")
-        updated_false = pdash._render_updated_params_source(
-            src, {"scalars": {"SHADOW_GHOST_LAB_ENABLED": "false"}}
-        )
-        self.assertIn("SHADOW_GHOST_LAB_ENABLED = False", updated_false)
-        ast.parse(updated_false)
-
-        updated_zero = pdash._render_updated_params_source(
-            src, {"scalars": {"SHADOW_GHOST_LAB_ENABLED": "0"}}
-        )
-        self.assertIn("SHADOW_GHOST_LAB_ENABLED = False", updated_zero)
-        ast.parse(updated_zero)
-
-        updated_true = pdash._render_updated_params_source(
-            updated_false, {"scalars": {"SHADOW_GHOST_LAB_ENABLED": "true"}}
-        )
-        self.assertIn("SHADOW_GHOST_LAB_ENABLED = True", updated_true)
-        ast.parse(updated_true)
-
-    def test_launchagent_plist_and_installer_unified_log_path(self) -> None:
-        plist_path = ROOT / "ops" / "com.titanium.mcx.paper.plist"
-        with plist_path.open("rb") as fh:
-            pl = plistlib.load(fh)
-        self.assertTrue(
-            str(pl["StandardOutPath"]).endswith("Library/Logs/mcx-desk/mcx_daemon.log")
-        )
-        self.assertTrue(
-            str(pl["StandardErrorPath"]).endswith(
-                "Library/Logs/mcx-desk/mcx_daemon_err.log"
-            )
-        )
-
-        installer = (ROOT / "ops" / "install_launchagent.sh").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("Library/Logs/mcx-desk", installer)
-        self.assertIn("mcx_daemon.log", installer)
-
-    def test_api_logs_prefers_unified_mcx_desk_log_with_fallback(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            rdir = Path(tmp) / "reports"
-            rdir.mkdir()
-            app = pdash.create_app(lambda: {}, reports_dir=rdir)
-            client = app.test_client()
-
-            fake_home = Path(tmp) / "home"
-            unified = fake_home / "Library" / "Logs" / "mcx-desk" / "mcx_daemon.log"
-            legacy = fake_home / "Library" / "Logs" / "titanium_mcx_paper.log"
-            legacy.parent.mkdir(parents=True, exist_ok=True)
-            legacy.write_text("LEGACY_LINE\n", encoding="utf-8")
-
-            with patch.object(Path, "home", return_value=fake_home):
-                resp1 = client.get("/api/logs")
-                self.assertEqual(resp1.status_code, 200)
-                self.assertIn("LEGACY_LINE", resp1.get_json()["log_tail"])
-
-                unified.parent.mkdir(parents=True, exist_ok=True)
-                unified.write_text("UNIFIED_LINE\n", encoding="utf-8")
-                resp2 = client.get("/api/logs")
-                self.assertEqual(resp2.status_code, 200)
-                self.assertIn("UNIFIED_LINE", resp2.get_json()["log_tail"])
-
-    def test_rollback_validates_and_reverts_on_invalid_checkpoint(self) -> None:
-        orig_src = (ROOT / "trading_params.py").read_text(encoding="utf-8")
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_root = Path(tmp)
-            rdir = fake_root / "reports"
-            rdir.mkdir()
-            params_fp = fake_root / "trading_params.py"
-            params_fp.write_text(orig_src, encoding="utf-8")
-            cp_dir = fake_root / "checkpoints" / "params_history"
-            cp_dir.mkdir(parents=True)
-            bad_cp = cp_dir / "trading_params_bad.py"
-            bad_cp.write_text(orig_src + "\n# simulated bad\n", encoding="utf-8")
-            (rdir / "checkpoints.jsonl").write_text(
-                json.dumps(
-                    {
-                        "id": "cp_bad",
-                        "backup_file": (
-                            "checkpoints/params_history/trading_params_bad.py"
-                        ),
-                    }
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-
-            app = pdash.create_app(lambda: {}, reports_dir=rdir)
-            client = app.test_client()
-            token, origin = _extract_csrf_and_origin(client)
-
-            with (
-                patch.object(pdash, "PKG_DIR", fake_root),
-                patch.object(cfg, "CHECKPOINTS_DIR", cp_dir),
-                patch.object(cfg, "CODE_FREEZE_UNTIL", ""),
-                patch.object(cfg, "reload_params", return_value=None),
-                patch.object(
-                    cfg,
-                    "validate_config",
-                    side_effect=ValueError("Simulated bad config"),
-                ),
-            ):
-                resp = client.post(
-                    "/api/checkpoints/rollback",
-                    json={"id": "cp_bad"},
-                    headers={"X-Titanium-Token": token, "Origin": origin},
-                )
-                self.assertEqual(resp.status_code, 400)
-                self.assertIn("validation failed", resp.get_json()["error"].lower())
-                self.assertEqual(params_fp.read_text(encoding="utf-8"), orig_src)
-
-
-def _is_post_route_fn(node: ast.FunctionDef) -> bool:
-    for dec in node.decorator_list:
-        if not (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute)):
-            continue
-        if dec.func.attr == "post":
-            return True
-        if dec.func.attr == "route":
-            for kw in dec.keywords:
-                if kw.arg == "methods" and isinstance(kw.value, (ast.List, ast.Tuple)):
-                    vals = [
-                        elt.value
-                        for elt in kw.value.elts
-                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-                    ]
-                    if "POST" in vals:
-                        return True
-    return False
 
 
 def _check_dict_and_call_hygiene(rel: str, node: ast.AST) -> list[str]:
@@ -301,31 +94,140 @@ def _check_node_hygiene(rel: str, node: ast.AST, fmt_specs: set[int]) -> list[st
     return out
 
 
+class TestStage1Contracts(unittest.TestCase):
+    def test_default_config_is_valid(self) -> None:
+        cfg.validate_config(check_env_exists=False)
+        self.assertEqual(cfg.EXECUTION_MODE, "PAPER")
+        self.assertTrue(cfg.PAPER_ONLY_LOCK)
+        self.assertEqual(cfg.DASHBOARD_PORT, 8501)
+        self.assertTrue(cfg.PROFILES["CRUDEOIL"].paper_only)
+        self.assertTrue(cfg.PROFILES["NATGASMINI"].paper_only)
+        self.assertTrue(cfg.PROFILES["NSE_STOCK"].paper_only)
+        self.assertEqual(len(cfg.SHADOW_VARIANTS), 4)
+        self.assertFalse(hasattr(cfg, "SHADOW_STRATEGIES"))
+        self.assertFalse(hasattr(cfg, "SHADOW_STRATEGIES_BY_PROFILE"))
+        self.assertFalse(hasattr(cfg, "SHADOW_STRATEGY_LAB_ENABLED"))
+        self.assertEqual(len(cfg.STOCK_UNIVERSE), 9)
+        for purged in ("TMPV", "AXISBANK", "SBIN", "HAL", "HINDALCO", "TCS"):
+            self.assertNotIn(purged, cfg.STOCK_UNIVERSE)
+        for sym in ("BAJFINANCE", "M&M", "SUNPHARMA", "RELIANCE", "ICICIBANK"):
+            self.assertIn(sym, cfg.STOCK_UNIVERSE)
+
+    def test_dashboard_port_8500_collision_rejected(self) -> None:
+        with self.assertRaisesRegex(cfg.ConfigValidationError, "8500"):
+            cfg.validate_config(dashboard_port=8500)
+        with self.assertRaises(cfg.ConfigValidationError):
+            cfg.validate_config(dashboard_port=9000)
+
+    def test_invalid_execution_mode_rejected(self) -> None:
+        with self.assertRaisesRegex(cfg.ConfigValidationError, "EXECUTION_MODE"):
+            cfg.validate_config(execution_mode="SIMULATED")
+
+    def test_shadow_variant_cap_enforced(self) -> None:
+        too_many = dict(cfg.SHADOW_VARIANTS)
+        for i in range(3, 10):
+            too_many[f"V{i}_EXTRA"] = {
+                "mode": "FIXED_TARGET",
+                "target_r": 2.0 + 0.5 * i,
+            }
+        with self.assertRaisesRegex(cfg.ConfigValidationError, "1..8"):
+            cfg.validate_config(shadow_variants=too_many)
+
+    def test_non_monotonic_three_rung_rejected(self) -> None:
+        bad_r1 = replace(
+            cfg.PROFILES["NSE_STOCK"], rung1_floor_r=0.65, rung1_arm_r=0.60
+        )
+        with self.assertRaisesRegex(cfg.ConfigValidationError, "3-rung"):
+            cfg.validate_config(profiles={"NSE_STOCK": bad_r1})
+
+        bad_r3 = replace(
+            cfg.PROFILES["CRUDEOIL"], rung2_arm_r=1.90, rung3_target_r=1.85
+        )
+        with self.assertRaisesRegex(cfg.ConfigValidationError, "3-rung"):
+            cfg.validate_config(profiles={"CRUDEOIL": bad_r3})
+
+        bad_floor = replace(
+            cfg.PROFILES["NSE_STOCK"], rung1_floor_r=0.80, rung2_floor_r=0.75
+        )
+        with self.assertRaisesRegex(cfg.ConfigValidationError, "3-rung|floor"):
+            cfg.validate_config(profiles={"NSE_STOCK": bad_floor})
+
+    def test_invalid_risk_bounds_rejected(self) -> None:
+        bad_risk = replace(
+            cfg.PROFILES["NSE_STOCK"],
+            min_trade_risk_rs=3500.0,
+            max_trade_risk_rs=3200.0,
+        )
+        with self.assertRaisesRegex(cfg.ConfigValidationError, "risk bounds"):
+            cfg.validate_config(profiles={"NSE_STOCK": bad_risk})
+
+    def test_invalid_time_and_ema_bounds_rejected(self) -> None:
+        bad_time = replace(
+            cfg.PROFILES["CRUDEOIL"], entry_start_hhmm=2200, entry_end_hhmm=1700
+        )
+        with self.assertRaisesRegex(cfg.ConfigValidationError, "entry_start"):
+            cfg.validate_config(profiles={"CRUDEOIL": bad_time})
+
+        bad_ema = replace(cfg.PROFILES["NSE_STOCK"], ema_fast=21, ema_slow=9)
+        with self.assertRaisesRegex(cfg.ConfigValidationError, "ema_fast"):
+            cfg.validate_config(profiles={"NSE_STOCK": bad_ema})
+
+    def test_invalid_allowed_setups_rejected(self) -> None:
+        empty_setups = replace(cfg.PROFILES["NSE_STOCK"], allowed_setups=())
+        with self.assertRaisesRegex(cfg.ConfigValidationError, "allowed_setups"):
+            cfg.validate_config(profiles={"NSE_STOCK": empty_setups})
+
+        bad_setup = replace(cfg.PROFILES["NSE_STOCK"], allowed_setups=("UNKNOWN_SETUP",))
+        with self.assertRaisesRegex(cfg.ConfigValidationError, "UNKNOWN_SETUP"):
+            cfg.validate_config(profiles={"NSE_STOCK": bad_setup})
+
+    def test_models_quote_and_position_properties(self) -> None:
+        q = m.Quote(
+            instrument_key="NSE_FO|12345",
+            ts=datetime(2026, 11, 20, 10, 0),
+            ltp=30.0,
+            bid=29.90,
+            ask=30.10,
+            ask_depth=(m.DepthLevel(30.10, 1500, 3), m.DepthLevel(30.15, 2000, 4)),
+        )
+        self.assertAlmostEqual(q.mid, 30.0, places=6)
+        self.assertAlmostEqual(q.abs_spread, 0.20, places=6)
+        self.assertAlmostEqual(q.rel_spread, 0.20 / 30.0, places=6)
+        self.assertEqual(q.top5_ask_qty, 3500)
+
+        c = m.Contract(
+            symbol="RELIANCE",
+            exchange="NSE_FO",
+            instrument_key="NSE_FO|12345",
+            trading_symbol="RELIANCE26NOV1380CE",
+            side=m.Side.CE,
+            strike=1380.0,
+            expiry=date(2026, 11, 24),
+            lot_size=500,
+            tick_size=0.05,
+        )
+        pos = m.Position(
+            trade_id="T1",
+            lane=m.Lane.NSE_STOCKS,
+            profile_key="NSE_STOCK",
+            symbol="RELIANCE",
+            contract=c,
+            lots=1,
+            entry_ts=datetime(2026, 11, 20, 10, 0),
+            entry_fill=30.0,
+            initial_opt_sl=24.0,
+            current_opt_sl=24.0,
+            opt_risk_pts=6.0,
+            underlying_entry=1380.0,
+            underlying_sl=1369.0,
+            peak_bid=30.0,
+        )
+        self.assertEqual(pos.total_units, 500)
+        self.assertEqual(pos.position_1r_inr, 3000.0)
+        self.assertEqual(pos.tick_size, 0.05)
+
+
 class TestSSOTAndCodeHygiene(unittest.TestCase):
-    def test_all_post_routes_enforce_csrf(self) -> None:
-        from dashboard.paper_dashboard import create_app
-
-        app = create_app(
-            lambda: {},
-            restart_handler=lambda: None,
-            lane_pause_handler=lambda _l, _p: {"ok": True},
-            flatten_handler=lambda _t, _r: {"ok": True},
-            flatten_all_handler=lambda _r: {"ok": True},
-        )
-        post_rules = [
-            r.rule for r in app.url_map.iter_rules() if "POST" in (r.methods or set())
-        ]
-        self.assertGreaterEqual(len(post_rules), 8)
-        client = app.test_client()
-        missing_csrf = []
-        for rule in post_rules:
-            resp = client.post(rule, json={})
-            if resp.status_code != 403:
-                missing_csrf.append((rule, resp.status_code))
-        self.assertEqual(
-            missing_csrf, [], f"POST routes missing CSRF enforcement: {missing_csrf}"
-        )
-
     def test_frontend_routes_and_dom_ids_exist(self) -> None:
         from dashboard.paper_dashboard import create_app
 
@@ -678,85 +580,139 @@ class TestNeonHardening(unittest.TestCase):
         self.assertNotIn("<svg", html.lower())
         self.assertNotIn("<canvas", html.lower())
 
-    def test_upstox_broker_api_endpoints_423_guard_and_zero_fallback_retry(
-        self,
-    ) -> None:
-        dt_maint = datetime(2026, 12, 15, 3, 15, tzinfo=clock.IST)
-        dt_open = datetime(2026, 12, 15, 9, 30, tzinfo=clock.IST)
-        self.assertTrue(is_funds_maintenance_window(dt_maint))
-        self.assertFalse(is_funds_maintenance_window(dt_open))
 
-        seen_requests = []
-
-        def _fake_opener(req, _timeout):
-            seen_requests.append((req.get_method(), req.full_url))
-            return {"status": "success", "data": {"ok": True}}
-
-        sleeps = []
-        api = UpstoxBrokerAPI(
-            token_provider=lambda: "TEST_TOKEN",
-            retry_delay_sec=2.0,
-            max_retries=3,
-            http_opener=_fake_opener,
-            sleep_fn=lambda s: sleeps.append(s),
+class TestLaunchAgentConfig(unittest.TestCase):
+    def test_launchagent_plist_and_installer_unified_log_path(self) -> None:
+        plist_path = ROOT / "ops" / "com.titanium.mcx.paper.plist"
+        with plist_path.open("rb") as fh:
+            pl = plistlib.load(fh)
+        self.assertTrue(
+            str(pl["StandardOutPath"]).endswith("Library/Logs/mcx-desk/mcx_daemon.log")
         )
-
-        res_maint = api.get_funds_and_margin(now=dt_maint)
-        self.assertFalse(res_maint["ok"])
-        self.assertTrue(res_maint["maintenance_window"])
-        self.assertEqual(res_maint["http_status"], 423)
-        self.assertEqual(res_maint["error_code"], FUNDS_MAINTENANCE_ERROR_CODE)
-        self.assertEqual(len(seen_requests), 0)
-
-        res_open = api.get_funds_and_margin(segment="COM", now=dt_open)
-        self.assertTrue(res_open["ok"])
-        api.get_brokerage("MCX_FO|12345", 1, "I", "BUY", 100.0)
-        api.post_margin(
-            [
-                {
-                    "instrument_key": "MCX_FO|12345",
-                    "quantity": 1,
-                    "transaction_type": "BUY",
-                    "product": "I",
-                }
-            ]
-        )
-        api.get_market_timings("2026-12-15")
-        api.get_market_status("MCX")
-        api.get_option_greek(["MCX_FO|12345"])
-
-        urls = [u for _, u in seen_requests]
-        self.assertTrue(any("/v3/user/get-funds-and-margin" in u for u in urls))
-        self.assertTrue(any("/v2/charges/brokerage" in u for u in urls))
-        self.assertTrue(any("/v2/charges/margin" in u for u in urls))
-        self.assertTrue(any("/v2/market/timings/2026-12-15" in u for u in urls))
-        self.assertTrue(any("/v2/market/status/MCX" in u for u in urls))
-        self.assertTrue(any("/v3/market-quote/option-greek" in u for u in urls))
-
-        attempts = {"n": 0}
-        retry_sleeps = []
-
-        def _always_fail():
-            attempts["n"] += 1
-            raise ConnectionError("network glitch")
-
-        with self.assertRaises(LiveDataUnavailableError):
-            retry_live_zero_fallback(
-                _always_fail,
-                retry_delay_sec=2.0,
-                max_attempts=3,
-                sleep_fn=retry_sleeps.append,
+        self.assertTrue(
+            str(pl["StandardErrorPath"]).endswith(
+                "Library/Logs/mcx-desk/mcx_daemon_err.log"
             )
-        self.assertEqual(attempts["n"], 3)
-        self.assertEqual(retry_sleeps, [2.0, 2.0])
+        )
 
-    def test_shadow_cartridges_purged_and_discovery_isolated(self) -> None:
-        self.assertFalse((ROOT / "shadow" / "cartridges").exists())
+        installer = (ROOT / "ops" / "install_launchagent.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("Library/Logs/mcx-desk", installer)
+        self.assertIn("mcx_daemon.log", installer)
+
+
+class TestClockAndSyntaxGuards(unittest.TestCase):
+
+    def test_mcx_dst_aware_entry_windows(self) -> None:
+        from core.clock import effective_entry_window
+
+        crude = cfg.PROFILES["CRUDEOIL"]
+        ng = cfg.PROFILES["NATGASMINI"]
+        nse = cfg.PROFILES["NSE_STOCK"]
+
+        summer = datetime(2026, 7, 15, 17, 15, tzinfo=dmod.IST)
+        winter = datetime(2026, 12, 7, 17, 15, tzinfo=dmod.IST)
+        self.assertEqual(effective_entry_window(crude, summer), (930, 2200))
+        self.assertEqual(effective_entry_window(crude, winter), (930, 2230))
+        self.assertEqual(effective_entry_window(ng, summer), (1330, 2230))
+        self.assertEqual(effective_entry_window(ng, winter), (1330, 2300))
+        self.assertEqual(effective_entry_window(nse, summer), (945, 1445))
+        self.assertEqual(effective_entry_window(nse, winter), (945, 1445))
+
+    def test_auto_shutdown_and_trading_day_guards(self) -> None:
+        # Summer (July, US DST active -> MCX shutdown 23:40 IST)
+        summer_before = datetime(2026, 7, 15, 23, 35, tzinfo=dmod.IST)
+        summer_after = datetime(2026, 7, 15, 23, 41, tzinfo=dmod.IST)
+        self.assertEqual(dmod.mcx_shutdown_hhmm(summer_before), 2340)
+        self.assertFalse(dmod.should_auto_shutdown(summer_before))
+        self.assertTrue(dmod.should_auto_shutdown(summer_after))
+
+        # Winter (Dec, US standard time -> MCX shutdown 23:58 IST)
+        winter_before = datetime(2026, 12, 7, 23, 55, tzinfo=dmod.IST)
+        winter_after = datetime(2026, 12, 7, 23, 58, tzinfo=dmod.IST)
+        self.assertEqual(dmod.mcx_shutdown_hhmm(winter_before), 2358)
+        self.assertFalse(dmod.should_auto_shutdown(winter_before))
+        self.assertTrue(dmod.should_auto_shutdown(winter_after))
+
+        # Weekend & holiday guard
+        sat = datetime(2026, 12, 5, 9, 5, tzinfo=dmod.IST)
+        mon = datetime(2026, 12, 7, 9, 5, tzinfo=dmod.IST)
+        res = InstrumentResolver()
+        res._holidays.add(date(2026, 12, 7))
+        self.assertFalse(dmod.is_trading_day(sat, res))
+        self.assertFalse(dmod.is_trading_day(mon, res))
+        self.assertTrue(
+            dmod.is_trading_day(datetime(2026, 12, 8, 9, 5, tzinfo=dmod.IST), res)
+        )
+
+    def test_ast_zero_syntax_errors_across_all_modules(self) -> None:
+        py_files = sorted(
+            fp
+            for fp in PKG_DIR.rglob("*.py")
+            if not any(p in fp.parts for p in (".venv", "checkpoints", "__pycache__"))
+        )
+        self.assertGreaterEqual(len(py_files), 15)
+        for fp in py_files:
+            src = fp.read_text(encoding="utf-8")
+            ast.parse(src, filename=str(fp))
+
+
+class TestOpsUtilitiesAndProxy(unittest.TestCase):
+    # =========================================================================
+    # PHASE 1: RELIABILITY, FEED HARDENING, ESCAPING & LOCKFILE
+    # =========================================================================
+    def test_applescript_backslash_and_quote_escaping(self) -> None:
+        captured = []
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(dmod.sys, "platform", "darwin"),
+            patch.object(
+                dmod,
+                "spawn_detached_process",
+                side_effect=lambda cmd: captured.append(cmd),
+            ),
+        ):
+            dmod.send_desktop_alert(
+                r'Title "A"',
+                r'Path C:\test "quoted"',
+                reports_dir=Path(td),
+                notify_os=True,
+            )
+        self.assertEqual(len(captured), 1)
+        script = captured[0][2]
+        self.assertIn(r"C:\\test", script)
+        self.assertIn("'quoted'", script)
+
+    def test_singleton_lock_writes_pid_and_releases(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            lab = ShadowStrategyLab(reports_dir=Path(td))
-            self.assertFalse(hasattr(lab, "_cartridges"))
-            self.assertFalse(hasattr(lab, "evaluate_alternative_strategies"))
-            self.assertFalse(hasattr(lab, "evaluate_intrabar_ignition"))
+            lock_path = Path(td) / ".daemon.lock"
+            lk = dmod.SingletonLock(lock_path)
+            lk.acquire()
+            try:
+                self.assertTrue(lock_path.is_file())
+                tokens = lock_path.read_text(encoding="utf-8").strip().split()
+                self.assertTrue(tokens and tokens[0].isdigit())
+                lk2 = dmod.SingletonLock(lock_path)
+                with self.assertRaises(RuntimeError):
+                    lk2.acquire()
+            finally:
+                lk.release()
+
+    def test_core_config_dynamic_proxy_and_clock_helpers(self) -> None:
+        self.assertEqual(cfg.STRATEGY_VERSION, "v4.3")
+        self.assertTrue(cfg.DAEMON_STANDBY_24X7)
+        self.assertEqual(cfg.MCX_CRUDE_MORNING_CAP_RS, 60_000.0)
+        self.assertEqual(cfg.MCX_NATGAS_MORNING_CAP_RS, 20_000.0)
+        # Token expiry countdown at 02:30 IST should be exactly 3600s
+        t_before = datetime(2026, 12, 9, 2, 30, 0, tzinfo=clock.IST)
+        self.assertEqual(clock.seconds_until_token_expiry(t_before), 3600)
+        # At 03:35 IST next expiry is tomorrow 03:30 IST (23h 55m)
+        t_after = datetime(2026, 12, 9, 3, 35, 0, tzinfo=clock.IST)
+        self.assertEqual(
+            clock.seconds_until_token_expiry(t_after), (23 * 3600) + (55 * 60)
+        )
+
 
 
 if __name__ == "__main__":

@@ -5,7 +5,8 @@ invariants.
 from __future__ import annotations
 
 import ast
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import plistlib
@@ -18,8 +19,17 @@ from unittest.mock import patch
 from core import clock
 from core import config as cfg
 from core import models as m
+from core.io_utils import append_jsonl_locked, atomic_write_json, atomic_write_text
 from dashboard import paper_dashboard as pdash
+from feed.upstox_broker_api import (
+    FUNDS_MAINTENANCE_ERROR_CODE,
+    LiveDataUnavailableError,
+    UpstoxBrokerAPI,
+    is_funds_maintenance_window,
+    retry_live_zero_fallback,
+)
 from shadow.shadow_evaluator import ShadowEvaluator
+from shadow.shadow_lab import ShadowStrategyLab
 
 ROOT = Path(__file__).resolve().parent.parent
 EXCLUDE_DIRS = {"_backups", "checkpoints", "__pycache__", ".git"}
@@ -365,6 +375,388 @@ class TestSSOTAndCodeHygiene(unittest.TestCase):
                 defects.extend(_check_node_hygiene(rel, node, fmt_specs))
 
         self.assertEqual(defects, [], f"Static hygiene defects found: {defects}")
+
+    def test_node_map_matches_live_ast_and_inventory(self) -> None:
+        node_map_path = ROOT / "NODE_MAP.md"
+        self.assertTrue(node_map_path.exists(), "NODE_MAP.md is missing")
+        text = node_map_path.read_text(encoding="utf-8")
+        marker = "## 4. Module Inventory & Local Dependencies"
+        self.assertIn(marker, text, "NODE_MAP.md missing Section 4 inventory")
+        sec4 = text.split(marker, 1)[1]
+
+        doc_prod_deps: dict[str, set[str]] = {}
+        doc_assets: set[str] = set()
+        doc_tests: set[str] = set()
+        for raw_line in sec4.splitlines():
+            line = raw_line.strip()
+            prod_m = re.match(r"^- \*\*`([^`]+\.py)`\*\* — deps: (.*)$", line)
+            if prod_m:
+                rel_py, deps_raw = prod_m.group(1), prod_m.group(2)
+                deps_clean = re.sub(r"\s*\([^)]*\)\s*$", "", deps_raw).strip()
+                doc_prod_deps[rel_py] = (
+                    set()
+                    if deps_clean == "none"
+                    else set(re.findall(r"`([^`]+)`", deps_clean))
+                )
+                continue
+            asset_m = re.match(r"^- \*\*`([^`]+)`\*\* — ", line)
+            if asset_m and not asset_m.group(1).endswith(".py"):
+                doc_assets.add(asset_m.group(1))
+                continue
+            test_m = re.match(r"^- `(tests/[^`]+\.py)`", line)
+            if test_m:
+                doc_tests.add(test_m.group(1))
+
+        skip_dirs = EXCLUDE_DIRS | {"drive_context"}
+        live_prod_py: set[str] = set()
+        live_tests: set[str] = set()
+        for p in sorted(ROOT.rglob("*.py")):
+            rel = p.relative_to(ROOT)
+            if any(part in skip_dirs or part.startswith(".venv") for part in rel.parts):
+                continue
+            rel_str = str(rel)
+            if rel.parts[0] == "tests":
+                live_tests.add(rel_str)
+            else:
+                live_prod_py.add(rel_str)
+
+        live_assets: set[str] = set()
+        for pattern in (
+            "dashboard/templates/*.html",
+            "dashboard/static/*.js",
+            "dashboard/static/*.css",
+            "ops/*.plist",
+            "ops/*.sh",
+        ):
+            for p in ROOT.glob(pattern):
+                live_assets.add(str(p.relative_to(ROOT)))
+
+        self.assertEqual(
+            set(doc_prod_deps.keys()),
+            live_prod_py,
+            "NODE_MAP.md production Python inventory is out of sync with disk",
+        )
+        self.assertEqual(
+            doc_tests,
+            live_tests,
+            "NODE_MAP.md test inventory is out of sync with disk",
+        )
+        self.assertEqual(
+            doc_assets,
+            live_assets,
+            "NODE_MAP.md frontend/ops asset inventory is out of sync with disk",
+        )
+
+        local_roots = {
+            "core",
+            "dashboard",
+            "execution",
+            "feed",
+            "shadow",
+            "strategy",
+            "trading_params",
+            "daemon",
+        }
+        dep_mismatches: list[str] = []
+        for rel_str in sorted(live_prod_py):
+            if rel_str == "feed/MarketDataFeed_pb2.py":
+                continue
+            tree = ast.parse(
+                (ROOT / rel_str).read_text(encoding="utf-8"), filename=rel_str
+            )
+            pkg = Path(rel_str).parts[0] if len(Path(rel_str).parts) > 1 else ""
+            actual_deps: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".", 1)[0]
+                        if top in local_roots:
+                            actual_deps.add(alias.name)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level and pkg in local_roots:
+                        mod = f"{pkg}.{node.module}" if node.module else pkg
+                        actual_deps.add(mod)
+                    elif node.module:
+                        top = node.module.split(".", 1)[0]
+                        if top in local_roots:
+                            actual_deps.add(node.module)
+            expected_deps = doc_prod_deps.get(rel_str, set())
+            if actual_deps != expected_deps:
+                dep_mismatches.append(
+                    f"{rel_str}: doc={sorted(expected_deps)} actual={sorted(actual_deps)}"
+                )
+
+        self.assertEqual(
+            dep_mismatches,
+            [],
+            f"NODE_MAP.md local dependency map is out of sync: {dep_mismatches}",
+        )
+
+
+class TestOpsHardening(unittest.TestCase):
+    def test_load_open_shadows_rejects_stale_prior_day_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            today_iso = clock.today_ist().isoformat()
+            stale_day = (clock.today_ist() - timedelta(days=2)).isoformat()
+            sample_pos = {
+                "shadow_id": "SH1",
+                "category": "GHOST",
+                "tag": "OVEREXTENDED",
+                "lane": "MCX_CRUDE",
+                "symbol": "CRUDEOIL",
+                "entry_fill": 150.0,
+                "opt_risk_pts": 15.0,
+                "contract": {
+                    "trading_symbol": "CRUDEOIL26DEC6000CE",
+                    "side": "CE",
+                    "lot_size": 100,
+                },
+            }
+            (rdir / "open_shadows.json").write_text(
+                json.dumps({"day": stale_day, "positions": [sample_pos]}),
+                encoding="utf-8",
+            )
+            self.assertEqual(pdash._load_open_shadows_from_file(rdir), [])
+
+            (rdir / "open_shadows.json").write_text(
+                json.dumps({"day": today_iso, "positions": [sample_pos]}),
+                encoding="utf-8",
+            )
+            rows = pdash._load_open_shadows_from_file(rdir)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["shadow_id"], "SH1")
+
+    def test_deduped_alerts_tail_collapses_consecutive_flood(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            apath = Path(td) / "daemon_alerts.jsonl"
+            lines = [
+                json.dumps(
+                    {
+                        "ts": "2026-12-11T09:00:00+05:30",
+                        "level": "INFO",
+                        "title": "Start",
+                        "message": "Booted",
+                    }
+                ),
+            ]
+            for i in range(50):
+                lines.append(
+                    json.dumps(
+                        {
+                            "ts": f"2026-12-11T10:{i:02d}:00+05:30",
+                            "level": "ERROR",
+                            "title": "MCX Watchdog Error",
+                            "message": (
+                                "AttributeError: module 'core.clock' has no attribute "
+                                "'is_eia_flatten_time'"
+                            ),
+                        }
+                    )
+                )
+            apath.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            deduped = pdash._read_deduped_alerts_tail(apath, limit=10)
+            self.assertEqual(len(deduped), 2)
+            self.assertEqual(deduped[0]["title"], "MCX Watchdog Error")
+            self.assertEqual(deduped[0]["repeat_count"], 50)
+            self.assertEqual(deduped[0]["first_ts"], "2026-12-11T10:00:00+05:30")
+            self.assertEqual(deduped[1]["title"], "Start")
+            self.assertEqual(deduped[1]["repeat_count"], 1)
+
+
+class TestNeonHardening(unittest.TestCase):
+    def test_real_data_trades_waterfall_and_forensics(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            trades_path = Path(td) / "trades.jsonl"
+            sample_rows = [
+                {
+                    "trade_id": "T1",
+                    "gross_pnl_inr": 2500.0,
+                    "charges_inr": 115.25,
+                    "net_pnl_inr": 2384.75,
+                    "mfe_r": 1.40,
+                },
+                {
+                    "trade_id": "T2",
+                    "gross_pnl_inr": -800.0,
+                    "charges_inr": 98.50,
+                    "net_pnl_inr": -898.50,
+                    "mfe_r": 0.65,
+                },
+                {
+                    "trade_id": "T3",
+                    "gross_pnl_inr": -1200.0,
+                    "charges_inr": 102.00,
+                    "net_pnl_inr": -1302.00,
+                    "mfe_r": 0.15,
+                },
+            ]
+            trades_path.write_text(
+                "\n".join(json.dumps(r) for r in sample_rows) + "\n",
+                encoding="utf-8",
+            )
+            rows = [
+                json.loads(ln)
+                for ln in trades_path.read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            self.assertEqual(len(rows), 3)
+            gross = sum(float(r.get("gross_pnl_inr", 0.0)) for r in rows)
+            charges = sum(float(r.get("charges_inr", 0.0)) for r in rows)
+            net = sum(float(r.get("net_pnl_inr", 0.0)) for r in rows)
+            self.assertAlmostEqual(gross - charges, net, places=2)
+            g2r_050 = [
+                r
+                for r in rows
+                if float(r.get("mfe_r", 0.0)) >= 0.50
+                and float(r.get("net_pnl_inr", 0.0)) < 0
+            ]
+            self.assertEqual([r["trade_id"] for r in g2r_050], ["T2"])
+
+    def test_atomic_writes_and_locked_jsonl_concurrency(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            txt_p = atomic_write_text(base / "ban.txt", "SBIN,HAL\n")
+            self.assertEqual(txt_p.read_text(encoding="utf-8"), "SBIN,HAL\n")
+
+            json_p = atomic_write_json(base / "summary.json", {"ok": True, "n": 42})
+            self.assertEqual(
+                json.loads(json_p.read_text(encoding="utf-8")), {"ok": True, "n": 42}
+            )
+            self.assertEqual(list(base.glob("*.tmp")), [])
+
+            jl_path = base / "concurrent.jsonl"
+            errors = []
+
+            def _worker(tid: int) -> None:
+                try:
+                    for i in range(25):
+                        append_jsonl_locked(jl_path, {"t": tid, "i": i})
+                except Exception as exc:
+                    errors.append(exc)
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(_worker, range(8)))
+
+            self.assertEqual(errors, [])
+            lines = jl_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 200)
+            parsed = [json.loads(ln) for ln in lines]
+            self.assertEqual(len(parsed), 200)
+
+    def test_dashboard_parse_errors_and_ui_spec_cleanliness(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bad_jsonl = Path(td) / "bad.jsonl"
+            bad_jsonl.write_text(
+                '{"ok": 1}\n{CORRUPT_JSON\n{"ok": 2}\n', encoding="utf-8"
+            )
+            before = pdash.get_parse_errors()
+            rows = pdash._read_jsonl_all(bad_jsonl)
+            after = pdash.get_parse_errors()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(after, before + 1)
+
+            app = pdash.create_app(
+                lambda: {"execution_mode": "PAPER"}, reports_dir=Path(td)
+            )
+            client = app.test_client()
+            resp = client.get("/health")
+            self.assertEqual(resp.status_code, 200)
+            body = resp.get_json()
+            self.assertIn("parse_errors", body)
+            self.assertGreaterEqual(body["parse_errors"], after)
+
+        css = (ROOT / "dashboard" / "static" / "mcx_dashboard.css").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("@keyframes cardJumpPulse", css)
+        self.assertNotIn("animation: cardJumpPulse", css)
+
+        html = (ROOT / "dashboard" / "templates" / "mcx_dashboard.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("<svg", html.lower())
+        self.assertNotIn("<canvas", html.lower())
+
+    def test_upstox_broker_api_endpoints_423_guard_and_zero_fallback_retry(
+        self,
+    ) -> None:
+        dt_maint = datetime(2026, 12, 15, 3, 15, tzinfo=clock.IST)
+        dt_open = datetime(2026, 12, 15, 9, 30, tzinfo=clock.IST)
+        self.assertTrue(is_funds_maintenance_window(dt_maint))
+        self.assertFalse(is_funds_maintenance_window(dt_open))
+
+        seen_requests = []
+
+        def _fake_opener(req, _timeout):
+            seen_requests.append((req.get_method(), req.full_url))
+            return {"status": "success", "data": {"ok": True}}
+
+        sleeps = []
+        api = UpstoxBrokerAPI(
+            token_provider=lambda: "TEST_TOKEN",
+            retry_delay_sec=2.0,
+            max_retries=3,
+            http_opener=_fake_opener,
+            sleep_fn=lambda s: sleeps.append(s),
+        )
+
+        res_maint = api.get_funds_and_margin(now=dt_maint)
+        self.assertFalse(res_maint["ok"])
+        self.assertTrue(res_maint["maintenance_window"])
+        self.assertEqual(res_maint["http_status"], 423)
+        self.assertEqual(res_maint["error_code"], FUNDS_MAINTENANCE_ERROR_CODE)
+        self.assertEqual(len(seen_requests), 0)
+
+        res_open = api.get_funds_and_margin(segment="COM", now=dt_open)
+        self.assertTrue(res_open["ok"])
+        api.get_brokerage("MCX_FO|12345", 1, "I", "BUY", 100.0)
+        api.post_margin(
+            [
+                {
+                    "instrument_key": "MCX_FO|12345",
+                    "quantity": 1,
+                    "transaction_type": "BUY",
+                    "product": "I",
+                }
+            ]
+        )
+        api.get_market_timings("2026-12-15")
+        api.get_market_status("MCX")
+        api.get_option_greek(["MCX_FO|12345"])
+
+        urls = [u for _, u in seen_requests]
+        self.assertTrue(any("/v3/user/get-funds-and-margin" in u for u in urls))
+        self.assertTrue(any("/v2/charges/brokerage" in u for u in urls))
+        self.assertTrue(any("/v2/charges/margin" in u for u in urls))
+        self.assertTrue(any("/v2/market/timings/2026-12-15" in u for u in urls))
+        self.assertTrue(any("/v2/market/status/MCX" in u for u in urls))
+        self.assertTrue(any("/v3/market-quote/option-greek" in u for u in urls))
+
+        attempts = {"n": 0}
+        retry_sleeps = []
+
+        def _always_fail():
+            attempts["n"] += 1
+            raise ConnectionError("network glitch")
+
+        with self.assertRaises(LiveDataUnavailableError):
+            retry_live_zero_fallback(
+                _always_fail,
+                retry_delay_sec=2.0,
+                max_attempts=3,
+                sleep_fn=retry_sleeps.append,
+            )
+        self.assertEqual(attempts["n"], 3)
+        self.assertEqual(retry_sleeps, [2.0, 2.0])
+
+    def test_shadow_cartridges_purged_and_discovery_isolated(self) -> None:
+        self.assertFalse((ROOT / "shadow" / "cartridges").exists())
+        with tempfile.TemporaryDirectory() as td:
+            lab = ShadowStrategyLab(reports_dir=Path(td))
+            self.assertFalse(hasattr(lab, "_cartridges"))
+            self.assertFalse(hasattr(lab, "evaluate_alternative_strategies"))
+            self.assertFalse(hasattr(lab, "evaluate_intrabar_ignition"))
 
 
 if __name__ == "__main__":

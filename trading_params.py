@@ -167,8 +167,6 @@ IGNITION_ER_WINDOW = 13
 
 # Orderbook Flow Guard (per-profile EVAPORATING_BID threshold)
 BOOK_EVAPORATING_BID_RATIO = 0.40
-BLOCK_WALL_CONCENTRATION_PCT = 0.65
-BLOCK_WALL_VS_TOP3_BID_MULT = 3.5
 
 # Filter Governance: LIVE = enforce & log ghost; SHADOW = log tag without blocking; OFF = skip
 MIN_PRE_ENTRY_DRIFT_5M_ATR = 0.35

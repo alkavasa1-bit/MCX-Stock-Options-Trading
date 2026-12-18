@@ -520,12 +520,6 @@ class _BarSeries:
             return 1.0
         return self.bars[-1].volume / avg_v
 
-    @property
-    def session_avg_bar_vol(self) -> float:
-        if self.sess_bar_count <= 0:
-            return 0.0
-        return self.sess_vol / self.sess_bar_count
-
 
 class MarketDataStore:
     """Single writer of live quotes, zero-lag microstructure (OFI/Tape/ATP/IV/OI),

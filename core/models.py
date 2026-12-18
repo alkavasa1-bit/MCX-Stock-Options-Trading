@@ -167,13 +167,6 @@ class Bar:
         r = self.bar_range
         return abs(self.close - self.open) / r if r > 0 else 0.0
 
-    @property
-    def close_location(self) -> float:
-        r = self.bar_range
-        if r <= 0:
-            return 1.0
-        return max(0.0, min(1.0, (self.close - self.low) / r))
-
 
 @dataclass(frozen=True)
 class Contract:

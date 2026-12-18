@@ -42,7 +42,6 @@ from core.io_utils import (
 )
 from core import models as m
 from dashboard.analytics import (
-    CLASSIC_EXIT_PROFILE_KEYS,
     empty_trade_stats,
     compute_breakdown_matrices,
     compute_decision_advisor,
@@ -229,6 +228,21 @@ def _parse_iso_ts(ts_str: str) -> Optional[datetime]:
         return None
 
 
+def _trade_one_r_and_giveback(t: Dict[str, Any]) -> Tuple[float, Dict[str, Any]]:
+    lots = int(t.get("lots", 0) or 0)
+    lot_size = int(t.get("lot_size", 0) or 0)
+    r_pts = float(t.get("initial_opt_risk_pts", 0.0) or 0.0)
+    net_pnl = float(t.get("net_pnl_inr", 0.0) or 0.0)
+    net_r = float(t.get("net_r", 0.0) or 0.0)
+    mfe_r = float(t.get("mfe_r", 0.0) or 0.0)
+    one_r = (
+        round(r_pts * lots * lot_size, 2)
+        if (r_pts > 0 and lots > 0 and lot_size > 0)
+        else (abs(net_pnl / net_r) if abs(net_r) > 0.01 else 0.0)
+    )
+    return one_r, compute_trade_giveback(mfe_r, net_r, net_pnl, one_r)
+
+
 def _read_latest_orders(
     rdir: Path,
     limit: int = 100,
@@ -262,12 +276,7 @@ def _read_latest_orders(
         net_pnl = float(t.get("net_pnl_inr", 0.0) or 0.0)
         net_r = float(t.get("net_r", 0.0) or 0.0)
         mfe_r = float(t.get("mfe_r", 0.0) or 0.0)
-        one_r = (
-            round(r_pts * lots * lot_size, 2)
-            if (r_pts > 0 and lots > 0 and lot_size > 0)
-            else (abs(net_pnl / net_r) if abs(net_r) > 0.01 else 0.0)
-        )
-        gb = compute_trade_giveback(mfe_r, net_r, net_pnl, one_r)
+        _, gb = _trade_one_r_and_giveback(t)
         rows.append(
             {
                 "kind": "CLOSED",
@@ -1091,8 +1100,6 @@ _EDITABLE_SCALARS = {
     "OPT_STOP_DEEP_BREACH_R": float,
     "SHADOW_GHOST_LAB_ENABLED": bool,
 }
-
-_CLASSIC_EXIT_PROFILE_KEYS = set(CLASSIC_EXIT_PROFILE_KEYS)
 
 _EDITABLE_PROFILE_KEYS = {
     "capital_rs": float,
@@ -2526,10 +2533,7 @@ def _build_profiles_summary() -> List[Dict[str, Any]]:
                 "exit_mode": "CLASSIC_3RUNG",
                 "stage1_r": p.rung1_arm_r,
                 "stage2_r": p.rung2_arm_r,
-                "trail_base_keep": 0.0,
-                "trail_max_keep": 0.0,
                 "hard_target_r": p.rung3_target_r,
-                "hard_target_cap_inr_per_lot": 0.0,
                 "open_sl_confirm_ticks": p.opt_stop_confirm_ticks,
                 "profit_lock_confirm_ticks": cfg.PROFIT_LOCK_CONFIRM_TICKS,
             }
@@ -2572,7 +2576,6 @@ def _compute_advisor_sync_key(rdir: Path) -> str:
     for fn in (
         "trades.jsonl",
         "shadow_trades.jsonl",
-        "shadow_entries.jsonl",
         "shadow_ghosts.jsonl",
         "checkpoints.jsonl",
     ):
@@ -2956,17 +2959,7 @@ def _route_api_orders(ctx: _DashboardCtx):
 
 def _enrich_trade_row(t: Dict[str, Any]) -> Dict[str, Any]:
     row = dict(t)
-    mfe_r = float(row.get("mfe_r", 0.0) or 0.0)
-    net_r = float(row.get("net_r", 0.0) or 0.0)
-    net_pnl = float(row.get("net_pnl_inr", 0.0) or 0.0)
-    r_pts = float(row.get("initial_opt_risk_pts", 0.0) or 0.0)
-    units = int(row.get("lots", 1) or 1) * int(row.get("lot_size", 1) or 1)
-    one_r = (
-        r_pts * units
-        if (r_pts > 0 and units > 0)
-        else (abs(net_pnl / net_r) if abs(net_r) > 0.01 else 0.0)
-    )
-    gb = compute_trade_giveback(mfe_r, net_r, net_pnl, one_r)
+    _, gb = _trade_one_r_and_giveback(row)
     row["giveback_net_r"] = gb["giveback_net_r"]
     row["giveback_net_inr"] = gb["giveback_net_inr"]
     row["giveback_basis"] = "NET_CONSISTENT"

@@ -1,7 +1,10 @@
 # Virtual environments & Python caches
-.venv/
-.venv.*/
+.venv*
+venv*
+*_env/
 __pycache__/
+.pytest_cache/
+.ruff_cache/
 *.py[cod]
 *$py.class
 
@@ -12,24 +15,19 @@ __pycache__/
 *.swp
 *.swo
 
-# Runtime locks, logs, backups & environment secrets
+# Runtime locks, logs, data, backups & environment secrets
 .daemon.lock
-.env
-.env.*
-*.log
-_backups/
-drive_context/
-.venv*
-venv*
-*_env/
-__pycache__/
 .env*
 *.log
 *.db
 *.sqlite*
 *.parquet
 *.pkl
+_backups/
+drive_context/
 logs/
 data/
+cache/
+reports/
 checkpoints/
-.DS_Store
+CODEBASE_AUDIT_*.md

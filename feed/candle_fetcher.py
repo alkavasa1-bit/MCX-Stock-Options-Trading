@@ -17,7 +17,7 @@ from core.io_utils import https_request, https_urlopen
 from core import models as m
 from feed.v3_feed import read_access_token_readonly
 
-log = logging.getLogger("feed.runner")
+log = logging.getLogger("feed.candle_fetcher")
 _SYS_RNG = secrets.SystemRandom()
 
 

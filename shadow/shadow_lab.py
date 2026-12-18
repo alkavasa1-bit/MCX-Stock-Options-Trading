@@ -22,27 +22,16 @@ from core import clock
 from core import config as cfg
 from core.io_utils import append_jsonl_locked, atomic_write_json
 from core import models as m
-from execution.execution_engine import book_price, compute_order_charges, round_to_tick
+from core.pricing import (
+    book_price,
+    compute_order_charges,
+    round_to_tick,
+    shadow_entry_price,
+)
+from execution import exits
 from feed.market_data import MarketDataStore
-from strategy import exits
 
 log = logging.getLogger(__name__)
-
-
-
-def shadow_entry_price(
-    profile: cfg.AssetProfile, contract: m.Contract, quote: m.Quote, now: datetime
-) -> Optional[float]:
-    if (
-        not quote.is_fresh(now, cfg.MAX_FEED_AGE_SEC)
-        or quote.ask < profile.min_premium
-        or quote.abs_spread > profile.max_abs_spread
-        or quote.rel_spread > profile.max_rel_spread
-    ):
-        return None
-    if book_price(quote, contract, m.OrderSide.SELL, 1) is None:
-        return None
-    return book_price(quote, contract, m.OrderSide.BUY, 1)
 
 
 def _journal_rows(path: Path) -> Iterator[dict]:

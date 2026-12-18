@@ -57,12 +57,9 @@ def read_access_token_readonly(env_path: Optional[Path] = None) -> str:
 
 
 def _load_pb2_readonly():
-    """Loads Upstox MarketDataFeed_pb2.py from feed/ first, falling back to root or Core
-    Files.
-    """
+    """Loads Upstox MarketDataFeed_pb2.py from feed/ first, falling back to Core Files."""
     candidates = [
         Path(__file__).resolve().parent / "MarketDataFeed_pb2.py",
-        cfg.PKG_DIR / "MarketDataFeed_pb2.py",
         cfg.TITANIUM_CORE_DIR / "Core Files" / "MarketDataFeed_pb2.py",
     ]
     pb_path = next((p for p in candidates if p.is_file()), None)

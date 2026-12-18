@@ -1,5 +1,5 @@
 # MCX & Stock Options Trading — Architecture, Governance & Node Map
-Updated: 2026-12-19 IST | Active Python modules: 34 | Frontend assets: 4 (`mcx_dashboard.html`, `mcx_helpers.js`, `mcx_dashboard.js`, `mcx_dashboard.css`)
+Updated: 2026-12-19 IST | Active Python modules: 35 | Frontend assets: 4 (`mcx_dashboard.html`, `mcx_helpers.js`, `mcx_dashboard.js`, `mcx_dashboard.css`)
 
 > **Single Authoritative Architecture & Dependency Reference:** Read this file first before editing any module, constant, schema, route, or ops script. Do not create a duplicate `ARCHITECTURE.md` or `AGENTS.md` — keep all governance rules, data flows, and cross-file blast-radius contracts unified here.
 
@@ -31,11 +31,11 @@ Updated: 2026-12-19 IST | Active Python modules: 34 | Frontend assets: 4 (`mcx_d
 - **Entrypoint:** `ops/com.titanium.mcx.paper.plist` (or `ops/start_detached.sh`) → `daemon.py` (`ExpansionDaemon`) → embedded Flask server `dashboard/paper_dashboard.py` on `127.0.0.1:8501`.
 - **Dynamic Protobuf Load:** `feed/v3_feed.py:_load_pb2_readonly()` → `feed/MarketDataFeed_pb2.py`.
 - **Pipeline Correlation:**
-  1. **Config & Clock (`trading_params.py` → `core/config.py`, `core/clock.py`, `core/models.py`, `core/io_utils.py`)**: `core/config.py` dynamically proxies every constant from `trading_params.py` via `__getattr__` and resolves `DATA_DIR` / `CACHE_DIR` / `REPORTS_DIR` / `CHECKPOINTS_DIR` / `LOCK_FILE`.
-  2. **Feed & Market State (`feed/v3_feed.py`, `feed/runner.py`, `feed/instrument_resolver.py`, `feed/upstox_broker_api.py` → `feed/market_data.py`)**: WS ticks + REST candle seeding (`fetch_v3_candles`) + BOD contract/ban/holiday resolution feed `MarketDataStore` (bars, VWAP/EMA/ATR/ADX/ER, OFI/tape/OI microstructure).
+  1. **Config, Clock & Pricing (`trading_params.py` → `core/config.py`, `core/clock.py`, `core/models.py`, `core/io_utils.py`, `core/pricing.py`)**: `core/config.py` dynamically proxies every constant from `trading_params.py` via `__getattr__` and resolves `DATA_DIR` / `CACHE_DIR` / `REPORTS_DIR` / `CHECKPOINTS_DIR` / `LOCK_FILE`; `core/pricing.py` holds pure tick rounding, 2026 statutory charge math, depth pricing, and shadow entry price helpers.
+  2. **Feed & Market State (`feed/v3_feed.py`, `feed/candle_fetcher.py`, `feed/instrument_resolver.py`, `feed/upstox_broker_api.py` → `feed/market_data.py`)**: WS ticks + REST candle seeding (`fetch_v3_candles`) + BOD contract/ban/holiday resolution feed `MarketDataStore` (bars, VWAP/EMA/ATR/ADX/ER, OFI/tape/OI microstructure).
   3. **Signal & Risk (`strategy/strategy_engine.py` → `execution/risk_manager.py`)**: Closed-bar & armed-intrabar setups + filter governance (`FILTER_ACTION`, `FILTER_ACTION_BY_PROFILE`) emit `Signal` + `DecisionEvent` (`decisions_*.jsonl`) and check `RiskManager` lot sizing, capital pool, daily loss/profit halts.
-  4. **Execution, Positions & Exits (`execution/execution_engine.py`, `execution/position_manager.py`, `strategy/exits.py`)**: `ExecutionEngine` computes 2026 statutory charges and fills (`orders_*.jsonl`); `PositionManager` tracks `open_positions.json`, evaluates `strategy/exits.py` (3-rung trail, micro-stub guard, `STAGE1_OFI_SHIELD`, dead-trade/IV-crush/EIA/EOD exits), and writes `trades.jsonl`.
-  5. **Shadow Lab (`shadow/shadow_evaluator.py`, `shadow/shadow_lab.py`)**: Runs Pillar B blocked-filter ghosts (`open_shadows.json`, `shadow_ghosts.jsonl`) and Pillar C exit variants (`pending_exit_variants.json`, `shadow_trades.jsonl`) using `strategy/exits.py` parity.
+  4. **Execution, Positions & Exits (`execution/execution_engine.py`, `execution/position_manager.py`, `execution/exits.py`)**: `ExecutionEngine` computes paper fills (`orders_*.jsonl`); `PositionManager` tracks `open_positions.json`, evaluates `execution/exits.py` (3-rung trail, micro-stub guard, `STAGE1_OFI_SHIELD`, dead-trade/IV-crush/EIA/EOD exits), and writes `trades.jsonl`.
+  5. **Shadow Lab (`shadow/shadow_evaluator.py`, `shadow/shadow_lab.py`)**: Runs Pillar B blocked-filter ghosts (`open_shadows.json`, `shadow_ghosts.jsonl`) and Pillar C exit variants (`pending_exit_variants.json`, `shadow_trades.jsonl`) using `execution/exits.py` parity.
   6. **Dashboard & Governance (`dashboard/analytics.py`, `dashboard/filter_governance.py`, `dashboard/paper_dashboard.py` → `mcx_dashboard.html`, `mcx_helpers.js`, `mcx_dashboard.js`, `mcx_dashboard.css`)**: Read-only SSE/JSON APIs + CSRF/freeze-protected mutation routes (`/api/params/*`, `/api/experiments/graduate`, `/api/checkpoints/rollback`, `/api/lane/pause`, `/api/position/flatten`, `/api/restart`).
 
 ---
@@ -48,8 +48,8 @@ Whenever you edit a file on the left, **always check and update all correlated f
 | `trading_params.py` | `core/config.py` (validators & `AssetProfile`), `dashboard/paper_dashboard.py` (`_EDITABLE_SCALARS`, `_EDITABLE_PROFILE_KEYS`, params renderer), `dashboard/filter_governance.py`, `tests/test_config_and_ops.py`, `tests/test_strategy_and_exits.py` |
 | `core/models.py` (`Quote`, `Bar`, `Contract`, `Position`, `ClosedTrade`) | `daemon.py`, `feed/market_data.py`, `feed/v3_feed.py`, `strategy/strategy_engine.py`, `execution/position_manager.py`, `execution/execution_engine.py`, `shadow/shadow_lab.py`, `dashboard/paper_dashboard.py` |
 | `core/clock.py` (DST/EIA/session windows) | `daemon.py`, `feed/instrument_resolver.py`, `strategy/strategy_engine.py`, `execution/position_manager.py`, `shadow/shadow_evaluator.py`, `shadow/shadow_lab.py`, `dashboard/paper_dashboard.py` |
-| `strategy/exits.py` (stops, rungs, OFI shield, stall guards) | `execution/position_manager.py`, `shadow/shadow_evaluator.py`, `shadow/shadow_lab.py`, `dashboard/paper_dashboard.py` (`describe_exit_milestones`), `dashboard/analytics.py`, `tests/test_strategy_and_exits.py` |
-| `execution/execution_engine.py` (charges, `round_to_tick`, `book_price`) | `execution/risk_manager.py`, `execution/position_manager.py`, `shadow/shadow_evaluator.py`, `shadow/shadow_lab.py`, `daemon.py`, `dashboard/paper_dashboard.py`, `tests/test_execution_and_risk.py` |
+| `execution/exits.py` (stops, rungs, OFI shield, stall guards) | `execution/position_manager.py`, `shadow/shadow_evaluator.py`, `shadow/shadow_lab.py`, `dashboard/paper_dashboard.py` (`describe_exit_milestones`), `dashboard/analytics.py`, `tests/test_strategy_and_exits.py` |
+| `core/pricing.py` (charges, `round_to_tick`, `book_price`, `shadow_entry_price`) | `execution/execution_engine.py`, `execution/exits.py`, `execution/risk_manager.py`, `execution/position_manager.py`, `strategy/strategy_engine.py`, `shadow/shadow_evaluator.py`, `shadow/shadow_lab.py`, `daemon.py`, `dashboard/paper_dashboard.py`, `tests/test_execution_and_risk.py` |
 | `daemon.py` (`_build_dashboard_state_unlocked` payload / SSE events) | `dashboard/paper_dashboard.py`, `dashboard/static/mcx_dashboard.js`, `tests/test_dashboard_and_api.py`, `tests/test_execution_and_risk.py` |
 | `dashboard/paper_dashboard.py` (routes, JSON payloads, CSRF/freeze) | `dashboard/static/mcx_dashboard.js`, `dashboard/templates/mcx_dashboard.html`, `dashboard/analytics.py`, `dashboard/filter_governance.py`, `tests/test_dashboard_and_api.py`, `tests/test_config_and_ops.py` |
 | `dashboard/static/mcx_helpers.js` (`window.MCXHelpers`) | `dashboard/templates/mcx_dashboard.html` (`<script>` load order), `dashboard/static/mcx_dashboard.js` (line 6 destructuring) |
@@ -59,35 +59,36 @@ Whenever you edit a file on the left, **always check and update all correlated f
 
 ## 4. Module Inventory & Local Dependencies
 
-### Production Python Modules (28)
+### Production Python Modules (29)
 - **`trading_params.py`** — deps: none (SSOT control plane)
 - **`core/__init__.py`** — deps: none
 - **`core/clock.py`** — deps: `core`
 - **`core/config.py`** — deps: `trading_params`
 - **`core/io_utils.py`** — deps: `core`
 - **`core/models.py`** — deps: none
-- **`daemon.py`** — deps: `core`, `core.io_utils`, `dashboard.analytics`, `dashboard.paper_dashboard`, `execution.execution_engine`, `execution.position_manager`, `execution.risk_manager`, `feed.instrument_resolver`, `feed.market_data`, `feed.runner`, `feed.upstox_broker_api`, `feed.v3_feed`, `shadow.shadow_evaluator`, `shadow.shadow_lab`, `strategy`, `strategy.strategy_engine`
+- **`core/pricing.py`** — deps: `core`
+- **`daemon.py`** — deps: `core`, `core.io_utils`, `core.pricing`, `dashboard.analytics`, `dashboard.paper_dashboard`, `execution`, `execution.execution_engine`, `execution.position_manager`, `execution.risk_manager`, `feed.candle_fetcher`, `feed.instrument_resolver`, `feed.market_data`, `feed.upstox_broker_api`, `feed.v3_feed`, `shadow.shadow_evaluator`, `shadow.shadow_lab`, `strategy.strategy_engine`
 - **`dashboard/__init__.py`** — deps: none
 - **`dashboard/analytics.py`** — deps: `core`
 - **`dashboard/filter_governance.py`** — deps: `core`, `core.io_utils`, `dashboard.analytics`
-- **`dashboard/paper_dashboard.py`** — deps: `core`, `core.io_utils`, `dashboard.analytics`, `dashboard.filter_governance`, `execution.execution_engine`, `execution.position_manager`, `execution.risk_manager`, `strategy`
+- **`dashboard/paper_dashboard.py`** — deps: `core`, `core.io_utils`, `core.pricing`, `dashboard.analytics`, `dashboard.filter_governance`, `execution`, `execution.position_manager`, `execution.risk_manager`
 - **`execution/__init__.py`** — deps: none
-- **`execution/execution_engine.py`** — deps: `core`, `core.io_utils`
-- **`execution/position_manager.py`** — deps: `core`, `core.io_utils`, `execution.execution_engine`, `strategy`
-- **`execution/risk_manager.py`** — deps: `core`, `execution.execution_engine`, `strategy`
+- **`execution/execution_engine.py`** — deps: `core`, `core.io_utils`, `core.pricing`
+- **`execution/exits.py`** — deps: `core`, `core.pricing`
+- **`execution/position_manager.py`** — deps: `core`, `core.io_utils`, `core.pricing`, `execution`
+- **`execution/risk_manager.py`** — deps: `core`, `core.pricing`, `execution`
 - **`feed/__init__.py`** — deps: none
 - **`feed/MarketDataFeed_pb2.py`** — deps: none (loaded dynamically by `feed/v3_feed.py`)
+- **`feed/candle_fetcher.py`** — deps: `core`, `core.io_utils`, `feed.v3_feed` (called by `daemon.py`)
 - **`feed/instrument_resolver.py`** — deps: `core`, `core.clock`, `core.io_utils`
 - **`feed/market_data.py`** — deps: `core`
-- **`feed/runner.py`** — deps: `core`, `core.io_utils`, `feed.v3_feed` (called by `daemon.py`)
 - **`feed/upstox_broker_api.py`** — deps: `core`, `core.io_utils`, `feed.v3_feed`
 - **`feed/v3_feed.py`** — deps: `core`, `core.clock`, `core.io_utils`
 - **`shadow/__init__.py`** — deps: none
-- **`shadow/shadow_evaluator.py`** — deps: `core`, `core.io_utils`, `execution.execution_engine`, `strategy`
-- **`shadow/shadow_lab.py`** — deps: `core`, `core.io_utils`, `execution.execution_engine`, `feed.market_data`, `strategy`
+- **`shadow/shadow_evaluator.py`** — deps: `core`, `core.io_utils`, `core.pricing`, `execution`
+- **`shadow/shadow_lab.py`** — deps: `core`, `core.io_utils`, `core.pricing`, `execution`, `feed.market_data`
 - **`strategy/__init__.py`** — deps: none
-- **`strategy/exits.py`** — deps: `core`, `execution.execution_engine`
-- **`strategy/strategy_engine.py`** — deps: `core`, `core.io_utils`, `execution.execution_engine`, `execution.risk_manager`, `feed.instrument_resolver`, `feed.market_data`, `shadow.shadow_lab`
+- **`strategy/strategy_engine.py`** — deps: `core`, `core.io_utils`, `core.pricing`, `execution.risk_manager`, `feed.instrument_resolver`, `feed.market_data`
 
 ### Frontend & Ops Assets (7)
 - **`dashboard/templates/mcx_dashboard.html`** — loads `mcx_dashboard.css`, `mcx_helpers.js`, `mcx_dashboard.js`
@@ -98,8 +99,8 @@ Whenever you edit a file on the left, **always check and update all correlated f
 - **`ops/install_launchagent.sh`** — validates & bootstraps LaunchAgent
 - **`ops/start_detached.sh`** — detached POSIX fallback launcher / LaunchAgent kickstarter
 
-### Test Modules (6 — 153 `unittest` Cases)
-- `tests/test_config_and_ops.py` (24t)
+### Test Modules (6 — 154 `unittest` Cases)
+- `tests/test_config_and_ops.py` (25t)
 - `tests/test_dashboard_and_api.py` (30t)
 - `tests/test_execution_and_risk.py` (44t)
 - `tests/test_feed_and_broker.py` (19t)

@@ -15,8 +15,8 @@ from core import clock
 from core import config as cfg
 from core.io_utils import append_jsonl_locked, atomic_write_json
 from core import models as m
-from execution.execution_engine import compute_order_charges, round_to_tick
-from strategy import exits
+from core.pricing import compute_order_charges, round_to_tick
+from execution import exits
 
 log = logging.getLogger("expansion.position_manager")
 

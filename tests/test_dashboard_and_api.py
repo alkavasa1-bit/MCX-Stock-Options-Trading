@@ -21,13 +21,13 @@ from dashboard import analytics
 from dashboard.analytics import get_performance_summary
 from dashboard import paper_dashboard as pdash
 from dashboard.paper_dashboard import create_app
+from execution import exits
 from execution.position_manager import PositionManager
 from execution.risk_manager import RiskManager
 from feed.instrument_resolver import InstrumentResolver
 from feed.market_data import MarketDataStore
 from shadow.shadow_evaluator import ShadowEvaluator
 from shadow.shadow_lab import ShadowStrategyLab
-from strategy import exits
 from strategy.strategy_engine import StrategyEngine
 
 ROOT = Path(__file__).resolve().parent.parent

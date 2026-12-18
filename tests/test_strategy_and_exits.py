@@ -14,14 +14,15 @@ import daemon as dmod
 from core import clock
 from core import config as cfg
 from core import models as m
-from execution.execution_engine import ExecutionEngine, compute_order_charges
+from core.pricing import compute_order_charges
+from execution import exits
+from execution.execution_engine import ExecutionEngine
 from execution.position_manager import PositionManager
 from execution.risk_manager import RiskManager
 from feed.instrument_resolver import InstrumentResolver
 from feed.market_data import MarketDataStore, analyze_orderbook
 from shadow.shadow_evaluator import ShadowEvaluator
 from shadow.shadow_lab import ShadowStrategyLab
-from strategy import exits
 from strategy.strategy_engine import StrategyEngine
 
 PKG_DIR = Path(__file__).resolve().parent.parent

@@ -1,4 +1,4 @@
-"""6-variant counterfactual shadow evaluator powered by shared strategy/exits.py math
+"""6-variant counterfactual shadow evaluator powered by shared execution/exits.py math
 (v4.1
 Post-Exit Continuation).
 """
@@ -21,8 +21,8 @@ from core.io_utils import (
     get_path_lock,
 )
 from core import models as m
-from execution.execution_engine import compute_order_charges, round_to_tick
-from strategy import exits
+from core.pricing import compute_order_charges, round_to_tick
+from execution import exits
 
 log = logging.getLogger("shadow.evaluator")
 

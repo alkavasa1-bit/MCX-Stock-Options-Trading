@@ -1,5 +1,5 @@
 """
-strategy/exits.py — Pure stateless exit, profit-lock, day-floor, and micro-stub math
+execution/exits.py — Pure stateless exit, profit-lock, day-floor, and micro-stub math
 shared identically
 by PositionManager, RiskManager, ShadowLab, ShadowEvaluator, and the Dashboard (zero
 import cycles).
@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core import config as cfg
 from core import models as m
-from execution.execution_engine import compute_order_charges, round_to_tick
+from core.pricing import compute_order_charges, round_to_tick
 
 
 def compute_be_buf_pts(

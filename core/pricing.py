@@ -1,0 +1,114 @@
+"""Pure pricing, tick-rounding, statutory charge, and order-book valuation helpers."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Dict, Optional
+
+from core import config as cfg
+from core import models as m
+
+
+def round_to_tick(price: float, tick_size: float) -> float:
+    if tick_size <= 0:
+        raise ValueError(f"Invalid tick_size: {tick_size}")
+    p = Decimal(str(price))
+    t = Decimal(str(tick_size))
+    ticks = (p / t).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    return float((ticks * t).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+
+
+def compute_order_charges(
+    exchange: str, side: str, total_units: int, price: float
+) -> Dict[str, float]:
+    """Exact 2026 Upstox Plus option charges for one leg (BUY or SELL)."""
+    q2 = Decimal("0.01")
+    turnover = max(Decimal("0"), Decimal(str(total_units)) * Decimal(str(price)))
+    brokerage = Decimal(str(cfg.BROKERAGE_PER_ORDER_RS))
+    if exchange == "MCX_FO":
+        stt_ctt = (
+            turnover * Decimal(str(cfg.MCX_OPT_CTT_SELL))
+            if side.upper() == "SELL"
+            else Decimal("0")
+        )
+        txn = turnover * Decimal(str(cfg.MCX_OPT_TXN_RATE))
+    else:
+        stt_ctt = (
+            turnover * Decimal(str(cfg.NSE_OPT_STT_SELL))
+            if side.upper() == "SELL"
+            else Decimal("0")
+        )
+        txn = turnover * Decimal(str(cfg.NSE_OPT_TXN_RATE))
+    sebi = turnover * Decimal(str(cfg.SEBI_TURNOVER_RATE))
+    stamp = (
+        turnover * Decimal(str(cfg.OPT_STAMP_BUY))
+        if side.upper() == "BUY"
+        else Decimal("0")
+    )
+    gst = (brokerage + txn + sebi) * Decimal(str(cfg.GST_RATE))
+    total = (brokerage + stt_ctt + txn + sebi + stamp + gst).quantize(
+        q2, rounding=ROUND_HALF_UP
+    )
+    return {
+        "brokerage": float(brokerage),
+        "stt_ctt": float(stt_ctt.quantize(q2, rounding=ROUND_HALF_UP)),
+        "txn": float(txn.quantize(q2, rounding=ROUND_HALF_UP)),
+        "sebi": float(sebi.quantize(q2, rounding=ROUND_HALF_UP)),
+        "stamp": float(stamp.quantize(q2, rounding=ROUND_HALF_UP)),
+        "gst": float(gst.quantize(q2, rounding=ROUND_HALF_UP)),
+        "total": float(total),
+    }
+
+
+def upstox_order_quantity(exchange: str, lots: int, lot_size: int) -> int:
+    """CRITICAL UPSTOX V3 RULE: MCX accepts number of LOTS; NSE_FO accepts number of
+    UNITS.
+    """
+    if lots <= 0 or lot_size <= 0:
+        raise ValueError(f"Invalid lots={lots}, lot_size={lot_size}")
+    return int(lots) if exchange == "MCX_FO" else int(lots * lot_size)
+
+
+def book_price(
+    quote: m.Quote, contract: m.Contract, side: m.OrderSide, lots: int
+) -> Optional[float]:
+    """Volume-weighted displayed price for a whole order, before slippage."""
+    buying = side == m.OrderSide.BUY
+    if quote.instrument_key != contract.instrument_key or (
+        quote.ask > 0 and quote.bid > quote.ask
+    ):
+        return None
+    levels = quote.ask_depth if buying else quote.bid_depth
+    quantity = upstox_order_quantity(contract.exchange, lots, contract.lot_size)
+    remaining = quantity
+    value = 0.0
+    for level in levels[:5]:
+        if level.price <= 0 or level.qty <= 0:
+            continue
+        if (
+            buying
+            and level.price > quote.ask + cfg.MAX_CHASE_TICKS * contract.tick_size
+        ):
+            break
+        taken = min(remaining, level.qty)
+        value += taken * level.price
+        remaining -= taken
+        if not remaining:
+            return value / quantity
+    return None
+
+
+def shadow_entry_price(
+    profile: cfg.AssetProfile, contract: m.Contract, quote: m.Quote, now: datetime
+) -> Optional[float]:
+    if (
+        not quote.is_fresh(now, cfg.MAX_FEED_AGE_SEC)
+        or quote.ask < profile.min_premium
+        or quote.abs_spread > profile.max_abs_spread
+        or quote.rel_spread > profile.max_rel_spread
+    ):
+        return None
+    if book_price(quote, contract, m.OrderSide.SELL, 1) is None:
+        return None
+    return book_price(quote, contract, m.OrderSide.BUY, 1)

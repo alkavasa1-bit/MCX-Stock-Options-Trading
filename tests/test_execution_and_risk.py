@@ -26,16 +26,17 @@ import daemon as dm
 from core import clock
 from core import config as cfg
 from core import models as m
-from dashboard import analytics
-from dashboard.filter_governance import load_experiments
-from dashboard import paper_dashboard as pdash
-from execution.execution_engine import (
-    ExecutionEngine,
+from core.pricing import (
     book_price,
     compute_order_charges,
     round_to_tick,
     upstox_order_quantity,
 )
+from dashboard import analytics
+from dashboard.filter_governance import load_experiments
+from dashboard import paper_dashboard as pdash
+from execution import exits
+from execution.execution_engine import ExecutionEngine
 from execution.position_manager import PositionManager
 from execution.risk_manager import RiskManager
 from feed.instrument_resolver import InstrumentResolver, trading_days_between
@@ -45,7 +46,6 @@ from feed import v3_feed
 from feed.v3_feed import UpstoxV3FeedClient
 from shadow.shadow_evaluator import ShadowEvaluator, _PendingExitVariant
 from shadow.shadow_lab import ShadowPosition, ShadowStrategyLab
-from strategy import exits
 from strategy.strategy_engine import StrategyEngine
 
 ROOT_DIR = Path(__file__).resolve().parent.parent

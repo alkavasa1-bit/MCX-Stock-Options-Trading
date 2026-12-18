@@ -42,16 +42,14 @@ from dashboard.analytics import (
     load_closed_trades,
 )
 from dashboard.paper_dashboard import create_app
-from execution.execution_engine import (
-    ExecutionEngine,
-    book_price,
-    compute_order_charges,
-)
+from core.pricing import book_price, compute_order_charges
+from execution import exits
+from execution.execution_engine import ExecutionEngine
 from execution.position_manager import PositionManager
 from execution.risk_manager import RiskManager
+from feed.candle_fetcher import fetch_v3_candles
 from feed.instrument_resolver import InstrumentResolver
 from feed.market_data import IndicatorSnapshot, MarketDataStore
-from feed.runner import fetch_v3_candles
 from feed.upstox_broker_api import UpstoxBrokerAPI
 from feed.v3_feed import UpstoxV3FeedClient
 from shadow.shadow_evaluator import ShadowEvaluator
@@ -59,7 +57,6 @@ from shadow.shadow_lab import (
     ShadowStrategyLab,
     summarize_shadow_ghosts,
 )
-from strategy import exits
 from strategy.strategy_engine import StrategyEngine
 
 # Re-export shared clock helpers for backward compatibility
@@ -228,7 +225,7 @@ def is_any_market_open(now: Optional[datetime] = None) -> bool:
 def _fetch_v3_candles(
     instrument_key: str, unit: str, interval: str, days_back: int = 5
 ) -> List[m.Bar]:
-    """Delegates Upstox V3 candle seeding to feed.runner.fetch_v3_candles."""
+    """Delegates Upstox V3 candle seeding to feed.candle_fetcher.fetch_v3_candles."""
     return fetch_v3_candles(
         instrument_key,
         unit,

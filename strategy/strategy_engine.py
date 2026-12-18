@@ -13,11 +13,10 @@ from core import clock
 from core import config as cfg
 from core.io_utils import append_jsonl_locked
 from core import models as m
-from execution.execution_engine import compute_order_charges, round_to_tick
+from core.pricing import compute_order_charges, round_to_tick, shadow_entry_price
 from execution.risk_manager import RiskManager
 from feed.instrument_resolver import InstrumentResolver
 from feed.market_data import IndicatorSnapshot, MarketDataStore, analyze_orderbook
-from shadow.shadow_lab import shadow_entry_price
 
 
 class StrategyEngine:

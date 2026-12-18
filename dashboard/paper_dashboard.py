@@ -63,10 +63,10 @@ from dashboard.filter_governance import (
     record_filter_change_experiments,
     save_experiments,
 )
-from execution.execution_engine import compute_order_charges
+from core.pricing import compute_order_charges
+from execution import exits
 from execution.position_manager import load_open_positions_from_disk
 from execution.risk_manager import RiskManager
-from strategy import exits
 
 DASH_DIR = Path(__file__).resolve().parent
 PKG_DIR = cfg.PKG_DIR

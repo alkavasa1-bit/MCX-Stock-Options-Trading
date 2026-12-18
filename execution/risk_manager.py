@@ -11,8 +11,8 @@ from typing import Any, Deque, Dict, Optional, Set
 from core import clock
 from core import config as cfg
 from core import models as m
-from execution.execution_engine import compute_order_charges
-from strategy import exits
+from core.pricing import compute_order_charges
+from execution import exits
 
 
 class RiskManager:

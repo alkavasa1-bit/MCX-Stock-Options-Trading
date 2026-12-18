@@ -394,6 +394,43 @@ class TestSSOTAndCodeHygiene(unittest.TestCase):
             f"NODE_MAP.md local dependency map is out of sync: {dep_mismatches}",
         )
 
+    def test_strict_one_way_package_dag(self) -> None:
+        allowed: dict[str, set[str]] = {
+            "trading_params": set(),
+            "core": {"trading_params", "core"},
+            "feed": {"core", "feed"},
+            "execution": {"core", "execution"},
+            "strategy": {"core", "feed", "execution", "strategy"},
+            "shadow": {"core", "feed", "execution", "shadow"},
+            "dashboard": {"core", "execution", "dashboard"},
+            "daemon": {"core", "feed", "execution", "strategy", "shadow", "dashboard"},
+        }
+        local_roots = set(allowed.keys())
+        violations: list[str] = []
+        for path in _iter_active_py(include_tests=False):
+            rel = path.relative_to(ROOT)
+            src_pkg = rel.stem if len(rel.parts) == 1 else rel.parts[0]
+            if src_pkg not in allowed:
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(rel))
+            for node in ast.walk(tree):
+                targets: list[str] = []
+                if isinstance(node, ast.Import):
+                    targets = [alias.name.split(".", 1)[0] for alias in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level:
+                        targets = [src_pkg]
+                    elif node.module:
+                        targets = [node.module.split(".", 1)[0]]
+                for tgt in targets:
+                    if tgt in local_roots and tgt not in allowed[src_pkg]:
+                        violations.append(f"{rel}:{node.lineno} ({src_pkg} -> {tgt})")
+        self.assertEqual(
+            violations,
+            [],
+            f"Package layer DAG violations found: {violations}",
+        )
+
 
 class TestOpsHardening(unittest.TestCase):
     def test_load_open_shadows_rejects_stale_prior_day_file(self) -> None:

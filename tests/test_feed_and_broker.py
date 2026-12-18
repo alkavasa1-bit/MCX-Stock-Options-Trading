@@ -1,4 +1,4 @@
-"""Domain tests: Upstox V3 feed, feed/runner.py, instrument resolver, MarketDataStore, OI & Broker API."""
+"""Domain tests: Upstox V3 feed, feed/candle_fetcher.py, instrument resolver, MarketDataStore, OI & Broker API."""
 
 from __future__ import annotations
 
@@ -21,7 +21,8 @@ import daemon as dmod
 from core import clock
 from core import config as cfg
 from core import models as m
-from execution.execution_engine import ExecutionEngine, book_price
+from core.pricing import book_price
+from execution.execution_engine import ExecutionEngine
 from execution.position_manager import PositionManager
 from execution.risk_manager import RiskManager
 from feed.instrument_resolver import InstrumentResolver
@@ -1014,10 +1015,10 @@ class TestV3FeedAndHolidays(unittest.TestCase):
 
 
 class TestFeedRunner(unittest.TestCase):
-    """Unit tests for feed/runner.py (fetch_v3_candles)."""
+    """Unit tests for feed/candle_fetcher.py (fetch_v3_candles)."""
 
     def test_fetch_v3_candles_merges_dedups_sorts_and_normalizes_ist(self) -> None:
-        from feed import runner
+        from feed import candle_fetcher as runner
 
         hist_payload = {
             "status": "success",
@@ -1071,7 +1072,7 @@ class TestFeedRunner(unittest.TestCase):
 
     def test_fetch_v3_candles_retries_http_429_and_alerts_on_401(self) -> None:
         import urllib.error
-        from feed import runner
+        from feed import candle_fetcher as runner
 
         calls = {"n": 0}
         sleeps: list[float] = []

@@ -211,12 +211,17 @@ class _MicroTracker:
         self._update_ofi(q, ts_s)
         self._update_tape(q, trade_qty)
 
+        trade_ts_s = q.trade_ts.timestamp()
         if q.oi > 0:
             self.last_oi = q.oi
             self._oi_win.append((ts_s, q.oi))
             self._oi_win_15m.append((ts_s, q.oi))
-        if q.ltp > 0:
-            self._px_win_15m.append((ts_s, q.ltp))
+        if q.ltp > 0 and (
+            not self._px_win_15m
+            or trade_ts_s > self._px_win_15m[-1][0]
+            or q.ltp != self._px_win_15m[-1][1]
+        ):
+            self._px_win_15m.append((trade_ts_s, q.ltp))
         if q.iv is not None and q.iv > 0:
             self.last_iv = q.iv
             self._iv_win.append((ts_s, q.iv))
@@ -271,22 +276,28 @@ class _MicroTracker:
             (sum(self._skew_win) / len(self._skew_win)) if self._skew_win else 0.0
         )
         oi_d5 = (
-            (self._oi_win[-1][1] - self._oi_win[0][1]) if len(self._oi_win) >= 2 else 0
+            (self._oi_win[-1][1] - self._oi_win[0][1])
+            if len(self._oi_win) >= 2
+            and (self._oi_win[-1][0] - self._oi_win[0][0]) >= 60.0
+            else 0
         )
         oi_d15 = (
             int(self._oi_win_15m[-1][1] - self._oi_win_15m[0][1])
             if len(self._oi_win_15m) >= 2
+            and (self._oi_win_15m[-1][0] - self._oi_win_15m[0][0]) >= 180.0
             else None
         )
         px_d15 = (
             round(self._px_win_15m[-1][1] - self._px_win_15m[0][1], 4)
             if len(self._px_win_15m) >= 2
+            and (self._px_win_15m[-1][0] - self._px_win_15m[0][0]) >= 180.0
             else None
         )
         oi_reg = classify_oi_regime(px_d15, oi_d15)
         iv_d5 = (
             (self._iv_win[-1][1] - self._iv_win[0][1])
             if len(self._iv_win) >= 2
+            and (self._iv_win[-1][0] - self._iv_win[0][0]) >= 60.0
             else 0.0
         )
         return MicrostructureSnapshot(
@@ -689,7 +700,7 @@ class MarketDataStore:
         if tr is None or not same_session:
             tr = _MicroTracker(quote.instrument_key)
             self._micro[quote.instrument_key] = tr
-        signed_qty_candidate = min(qty, quote.ltq) if quote.ltq > 0 else 0
+        signed_qty_candidate = qty if (qty > 0 and quote.ltq > 0) else 0
         tr.on_tick(quote, signed_qty_candidate)
         if not new_trade:
             return []
@@ -860,13 +871,39 @@ class MarketDataStore:
             return None
         return round(((ltp - ref) / ref) * 100.0, 3)
 
+    def _latest_ltp_for_rs(self, instrument_key: str, tf_min: int) -> float:
+        q = self.quotes.get(instrument_key)
+        if q is not None and q.ltp > 0:
+            return q.ltp
+        s = self._series.get((instrument_key, tf_min)) or self._series.get(
+            (instrument_key, 5)
+        )
+        return s.bars[-1].close if (s is not None and s.bars) else 0.0
+
     def relative_strength_vs(
         self, instrument_key: str, bench_key: str = cfg.NIFTY_SPOT_KEY, tf_min: int = 15
     ) -> Optional[float]:
-        sym_chg = self.intraday_change_pct(instrument_key, tf_min)
-        bench_chg = self.intraday_change_pct(bench_key, 15)
-        if sym_chg is None or bench_chg is None:
+        sym_ltp = self._latest_ltp_for_rs(instrument_key, tf_min)
+        bench_ltp = self._latest_ltp_for_rs(bench_key, 15)
+        if sym_ltp <= 0 or bench_ltp <= 0:
             return None
+        sym_open = self.session_open_price(instrument_key, tf_min)
+        bench_open = self.session_open_price(bench_key, 15)
+        if sym_open > 0 and bench_open > 0:
+            sym_ref, bench_ref = sym_open, bench_open
+        else:
+            _, _, sym_dc, _ = self._daily_levels.get(
+                instrument_key, (0.0, 0.0, 0.0, 0.0)
+            )
+            _, _, bench_dc, _ = self._daily_levels.get(
+                bench_key, (0.0, 0.0, 0.0, 0.0)
+            )
+            if sym_dc > 0 and bench_dc > 0:
+                sym_ref, bench_ref = sym_dc, bench_dc
+            else:
+                return None
+        sym_chg = ((sym_ltp - sym_ref) / sym_ref) * 100.0
+        bench_chg = ((bench_ltp - bench_ref) / bench_ref) * 100.0
         return round(sym_chg - bench_chg, 3)
 
     def _aggregate_side_oi(

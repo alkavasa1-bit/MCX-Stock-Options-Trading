@@ -158,9 +158,8 @@ def evaluate_classic_three_rung(
         return "RUNG_3", new_sl, 3, "EXIT_RUNG3_TARGET"
 
     if mfe_r >= profile.rung2_arm_r and new_rung < 2:
-        cand = round_to_tick(
-            entry_fill + profile.rung2_floor_r * opt_risk_pts, tick_size
-        )
+        lock_pts = max(be_buf_pts, profile.rung2_floor_r * opt_risk_pts)
+        cand = round_to_tick(entry_fill + lock_pts, tick_size)
         if cand > new_sl:
             new_sl = cand
         new_rung = 2

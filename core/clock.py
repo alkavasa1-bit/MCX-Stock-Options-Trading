@@ -123,19 +123,26 @@ def is_eia_blackout(symbol: str, now: datetime) -> bool:
 
 
 def is_eia_flatten_window(symbol: str, now: datetime, *, active_rung: int = 0) -> bool:
-    """Return True during the Wednesday EIA pre-release flatten window for unlocked
-    CRUDEOIL.
+    """Return True during the weekly EIA pre-release flatten window for unlocked
+    CRUDEOIL (Wed) and NATGASMINI (Thu).
     """
     if active_rung >= 1:
         return False
     now = to_ist(now)
-    if not symbol.upper().startswith("CRUDE") or now.weekday() != 2:
-        return False
+    sym = symbol.upper()
     hm = hhmm(now)
-    lo, hi = (
-        cfg.EIA_CRUDE_FLATTEN_SUMMER if is_us_dst(now) else cfg.EIA_CRUDE_FLATTEN_WINTER
-    )
-    return lo <= hm <= hi
+    summer = is_us_dst(now)
+    if sym.startswith("CRUDE") and now.weekday() == 2:
+        lo, hi = (
+            cfg.EIA_CRUDE_FLATTEN_SUMMER if summer else cfg.EIA_CRUDE_FLATTEN_WINTER
+        )
+        return lo <= hm <= hi
+    if sym.startswith("NATGAS") and now.weekday() == 3:
+        lo, hi = (
+            cfg.EIA_NATGAS_FLATTEN_SUMMER if summer else cfg.EIA_NATGAS_FLATTEN_WINTER
+        )
+        return lo <= hm <= hi
+    return False
 
 
 def classify_session_bucket(exchange: str, dt: datetime) -> str:

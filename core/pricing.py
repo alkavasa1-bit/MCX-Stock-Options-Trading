@@ -88,7 +88,14 @@ def book_price(
             continue
         if (
             buying
+            and quote.ask > 0
             and level.price > quote.ask + cfg.MAX_CHASE_TICKS * contract.tick_size
+        ):
+            break
+        if (
+            (not buying)
+            and quote.bid > 0
+            and level.price < quote.bid - cfg.MAX_CHASE_TICKS * contract.tick_size
         ):
             break
         taken = min(remaining, level.qty)
@@ -112,3 +119,20 @@ def shadow_entry_price(
     if book_price(quote, contract, m.OrderSide.SELL, 1) is None:
         return None
     return book_price(quote, contract, m.OrderSide.BUY, 1)
+
+
+def compute_opt_risk_pts(
+    profile: cfg.AssetProfile,
+    tick_size: float,
+    ref_price: float,
+    delta_used: float,
+    u_sl_dist: float,
+) -> float:
+    """Shared structural option risk-points formula (live & shadow parity, zero fee-floor inflation)."""
+    min_opt_pct = float(getattr(profile, "min_opt_risk_pct", cfg.MIN_OPT_RISK_PCT))
+    min_opt_risk = max(4.0 * tick_size, min_opt_pct * ref_price)
+    raw_r = max(
+        min_opt_risk,
+        min(delta_used * u_sl_dist, profile.max_opt_risk_pct * ref_price),
+    )
+    return round_to_tick(raw_r, tick_size)

@@ -644,7 +644,7 @@ class TestFeedExecutionAudit(unittest.TestCase):
         frame.currentTs += 1500
         level.bidQ += 5  # LTT/LTQ/VTT repeat as the quote crosses the minute boundary.
         self.assertEqual(consume(), [])
-        self.assertEqual(store.microstructure(key).tape_delta_60s, 4)
+        self.assertEqual(store.microstructure(key).tape_delta_60s, 10)
         self.assertGreater(store.microstructure(key).ofi_60s, 0)
         frame.currentTs = market.ltpc.ltt = ms + 61_000
         market.vtt += 4
@@ -653,7 +653,7 @@ class TestFeedExecutionAudit(unittest.TestCase):
         self.assertEqual((bar.ts, bar.volume, bar.oi), (self.now, 10, 150))
         self.assertEqual(store.snapshot(key, 1, closed=True).vwap, 146)
         self.assertEqual(store.snapshot(key, 1).vwap, 148)
-        self.assertEqual(store.microstructure(key).tape_delta_60s, 8)
+        self.assertEqual(store.microstructure(key).tape_delta_60s, 14)
         frame.currentTs -= 1
         self.assertEqual(feed.decode_protobuf_frame(frame.SerializeToString()), [])
         frame.currentTs += 2

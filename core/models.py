@@ -291,6 +291,7 @@ class Position:
     shadow_tags: Tuple[str, ...] = ()
     tick_trail: List[Tuple[str, float, float]] = field(default_factory=list)
     pending_exit_reason: str = ""
+    last_5m_eval_bucket_iso: str = ""
     tick_trail_complete: bool = True
     entry_telemetry: Dict[str, Any] = field(default_factory=dict)
 

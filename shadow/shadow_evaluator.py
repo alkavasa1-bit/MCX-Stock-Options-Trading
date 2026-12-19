@@ -162,8 +162,9 @@ class _PendingExitVariant:
             r3_px = round_to_tick(
                 self.entry_fill + profile.rung3_target_r * self.r_pts, tick
             )
+            fill_ref = max(bid, r3_px)
             exit_px = max(
-                tick, round_to_tick(r3_px - profile.exit_slip_ticks * tick, tick)
+                tick, round_to_tick(fill_ref - profile.exit_slip_ticks * tick, tick)
             )
             return (exit_px, ts_iso, r3_exit)
         if self._check_stop(
@@ -239,7 +240,23 @@ class ShadowEvaluator:
         self._pending_file = self.reports_dir / "pending_exit_variants.json"
         # key: (trade_id, variant_id) -> _PendingExitVariant
         self.pending_variants: Dict[Tuple[str, str], _PendingExitVariant] = {}
+        self._by_contract: Dict[str, Set[Tuple[str, str]]] = {}
         self._load_pending_state()
+
+    def _add_pending(self, key: Tuple[str, str], pv: _PendingExitVariant) -> None:
+        self.pending_variants[key] = pv
+        if pv.contract_key:
+            self._by_contract.setdefault(pv.contract_key, set()).add(key)
+
+    def _pop_pending(self, key: Tuple[str, str]) -> Optional[_PendingExitVariant]:
+        pv = self.pending_variants.pop(key, None)
+        if pv is not None and pv.contract_key:
+            bucket = self._by_contract.get(pv.contract_key)
+            if bucket is not None:
+                bucket.discard(key)
+                if not bucket:
+                    self._by_contract.pop(pv.contract_key, None)
+        return pv
 
     def _build_tracker(
         self, trade: m.ClosedTrade, variant_id: str, vspec: Dict[str, Any]
@@ -258,7 +275,7 @@ class ShadowEvaluator:
         be_buf_pts = exits.compute_be_buf_pts(
             entry_chg, est_sell_chg, units, tick, profile.exit_slip_ticks
         )
-        cur_sl = round_to_tick(trade.entry_fill - r_pts, tick)
+        cur_sl = max(tick, round_to_tick(trade.entry_fill - r_pts, tick))
         mode = str(vspec.get("mode", "BASELINE"))
 
         return _PendingExitVariant(
@@ -360,7 +377,7 @@ class ShadowEvaluator:
             )
             variants_out[vid] = res
             if pending is not None:
-                self.pending_variants[(trade.trade_id, vid)] = pending
+                self._add_pending((trade.trade_id, vid), pending)
                 added_pending = True
 
         rec = {
@@ -394,6 +411,9 @@ class ShadowEvaluator:
         }
 
     def has_pending_for(self, instrument_key: str) -> bool:
+        bucket = self._by_contract.get(instrument_key)
+        if bucket:
+            return True
         return any(
             pv.contract_key == instrument_key for pv in self.pending_variants.values()
         )
@@ -414,14 +434,22 @@ class ShadowEvaluator:
         completed: List[Tuple[str, str, Dict[str, object]]] = []
         updates_by_trade: Dict[str, Dict[str, Dict[str, object]]] = {}
 
-        for key, pv in list(self.pending_variants.items()):
-            if pv.contract_key != instrument_key:
+        keys = list(self._by_contract.get(instrument_key, ()))
+        if not keys:
+            keys = [
+                k
+                for k, pv in self.pending_variants.items()
+                if pv.contract_key == instrument_key
+            ]
+        for key in keys:
+            pv = self.pending_variants.get(key)
+            if pv is None or pv.contract_key != instrument_key:
                 continue
             exited = pv.step_tick(bid, ts_iso, underlying_ltp=underlying_ltp)
             if exited is not None:
                 exit_px, exit_ts, exit_rsn = exited
                 res = pv.build_result(exit_px, exit_ts, exit_rsn)
-                self.pending_variants.pop(key, None)
+                self._pop_pending(key)
                 updates_by_trade.setdefault(pv.trade_id, {})[pv.variant_id] = res
                 completed.append((pv.trade_id, pv.variant_id, res))
 
@@ -444,11 +472,14 @@ class ShadowEvaluator:
             if not clock.is_eia_flatten_window(pv.symbol, now):
                 continue
             q = md.latest_quote(pv.contract_key) if md is not None else None
+            fresh = bool(q and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC))
             bid = (
-                q.bid if (q and q.bid > 0) else (q.ltp if (q and q.ltp > 0) else 0.0)
+                q.bid
+                if (q and fresh and q.bid > 0)
+                else (q.ltp if (q and fresh and q.ltp > 0) else 0.0)
             ) or (pv.last_live or pv.entry_fill)
             res = pv.finalize_at_mark(bid, now.isoformat(), "EXIT_EIA_FLATTEN")
-            self.pending_variants.pop(key, None)
+            self._pop_pending(key)
             updates_by_trade.setdefault(pv.trade_id, {})[pv.variant_id] = res
             closed += 1
 
@@ -494,16 +525,16 @@ class ShadowEvaluator:
                 )
             bid = (
                 q.bid
-                if (q is not None and q.bid > 0)
+                if (q is not None and fresh and q.bid > 0)
                 else (
                     q.ltp
-                    if (q is not None and q.ltp > 0 and (fresh or not (force_mark or before_day)))
+                    if (q is not None and fresh and q.ltp > 0)
                     else (pv.last_live or pv.entry_fill)
                 )
             )
 
             res = pv.finalize_at_mark(bid, now.isoformat(), reason)
-            self.pending_variants.pop(key, None)
+            self._pop_pending(key)
             updates_by_trade.setdefault(pv.trade_id, {})[pv.variant_id] = res
             closed += 1
 
@@ -586,6 +617,6 @@ class ShadowEvaluator:
                 if item.get("profile_key") not in cfg.PROFILES:
                     continue
                 pv = _PendingExitVariant(**item)
-                self.pending_variants[(pv.trade_id, pv.variant_id)] = pv
+                self._add_pending((pv.trade_id, pv.variant_id), pv)
         except Exception as exc:
             log.warning("Failed loading pending_exit_variants.json: %s", exc)

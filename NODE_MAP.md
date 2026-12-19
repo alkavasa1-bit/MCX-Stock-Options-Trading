@@ -106,3 +106,4 @@ Whenever you edit a file on the left, **always check and update all correlated f
 - `tests/test_feed_and_broker.py` (19t)
 - `tests/test_shadow_and_governance.py` (11t)
 - `tests/test_strategy_and_exits.py` (25t)
+- `tests/test_f1_f27_hardening.py` (10t)

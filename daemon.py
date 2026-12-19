@@ -548,13 +548,14 @@ class ExpansionDaemon:
             funds = self.broker_api.get_funds_and_margin(segment=segment, now=dt)
             telemetry["funds_ok"] = bool(funds.get("ok"))
             if funds.get("ok") and isinstance(funds.get("data"), dict):
-                seg_data = (
-                    funds["data"].get("commodity")
-                    if segment == "COM"
-                    else funds["data"].get("equity")
-                )
-                if isinstance(seg_data, dict):
-                    avail_margin = float(seg_data.get("available_margin") or 0.0)
+                att = funds["data"].get("available_to_trade")
+                if isinstance(att, dict):
+                    cash = att.get("cash_available_to_trade")
+                    if isinstance(cash, dict) and cash.get("total") is not None:
+                        avail_margin = float(cash["total"])
+                    elif att.get("total") is not None:
+                        avail_margin = float(att["total"])
+                if avail_margin is not None:
                     telemetry["available_margin_inr"] = avail_margin
         except Exception as exc:
             log.warning("Pre-trade funds check failed (%s): %s", sig.symbol, exc)
@@ -590,6 +591,12 @@ class ExpansionDaemon:
         except Exception as exc:
             log.warning("Pre-trade option-greek check failed (%s): %s", sig.symbol, exc)
 
+        if not cfg.PAPER_ONLY_LOCK and (avail_margin is None or req_margin is None):
+            log.error(
+                "Pre-trade margin check inconclusive in LIVE mode for %s; blocking",
+                sig.symbol,
+            )
+            return False, telemetry
         if (
             avail_margin is not None
             and req_margin is not None
@@ -1097,6 +1104,7 @@ class ExpansionDaemon:
             self.risk.set_lane_paused(lk, True)
         replayed = 0
         prior_pnl = 0.0
+        epoch_iso = str(getattr(cfg, "ACCOUNT_CAPITAL_EPOCH_DATE", "") or "").strip()
         for line in trades_file.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
@@ -1104,7 +1112,8 @@ class ExpansionDaemon:
                 rec = json.loads(line)
                 exit_day = str(rec.get("exit_ts") or rec.get("entry_ts") or "")[:10]
                 if len(exit_day) == 10 and exit_day < today_iso:
-                    prior_pnl += float(rec.get("net_pnl_inr", 0.0) or 0.0)
+                    if not epoch_iso or exit_day >= epoch_iso:
+                        prior_pnl += float(rec.get("net_pnl_inr", 0.0) or 0.0)
                     continue
                 if not str(rec.get("exit_ts", "")).startswith(today_iso):
                     continue
@@ -1126,7 +1135,7 @@ class ExpansionDaemon:
         Dict[str, str],
         List[str],
         List[tuple[str, str]],
-        List[tuple[str, str, str, cfg.AssetProfile, bool]],
+        List[tuple[str, str, str, cfg.AssetProfile]],
         List[tuple[str, str, str, int]],
     ]:
         new_underlying_map: Dict[str, tuple[str, str]] = {}
@@ -1136,7 +1145,7 @@ class ExpansionDaemon:
         stock_prof = cfg.PROFILES["NSE_STOCK"]
         stf = stock_prof.signal_timeframe_min
         stock_entries: List[tuple[str, str]] = []
-        mcx_entries: List[tuple[str, str, str, cfg.AssetProfile, bool]] = []
+        mcx_entries: List[tuple[str, str, str, cfg.AssetProfile]] = []
         fetch_specs: List[tuple[str, str, str, int]] = [
             (cfg.NIFTY_SPOT_KEY, "minutes", "15", 7)
         ]
@@ -1311,6 +1320,10 @@ class ExpansionDaemon:
         for pos in self.positions.open_positions.values():
             sub_keys.append(pos.contract.instrument_key)
             self.md.ensure_series(pos.contract.instrument_key, 5)
+            if pos.entry_ts.date() < today:
+                pos.pending_exit_reason = pos.pending_exit_reason or "EXIT_EOD"
+                self.risk.set_lane_paused(pos.lane.value, True)
+                self.positions.persist_open_positions()
         for shadow in self.shadow_lab.open_shadows.values():
             sub_keys.append(shadow.contract.instrument_key)
             self.md.ensure_series(shadow.contract.instrument_key, 5)
@@ -1350,8 +1363,16 @@ class ExpansionDaemon:
         candle_cache = self._fetch_candle_cache(fetch_specs)
 
         seeded_series = sum(1 for bars in candle_cache.values() if bars)
-        min_expected_series = max(1, len(fetch_specs) // 4) if fetch_specs else 0
-        bootstrap_complete = (not fetch_specs) or (seeded_series >= min_expected_series)
+        nifty_spec = (cfg.NIFTY_SPOT_KEY, "minutes", "15", 7)
+        nifty_ok = (nifty_spec not in candle_cache) or bool(
+            candle_cache.get(nifty_spec)
+        )
+        min_expected_series = (
+            max(1, int(len(fetch_specs) * 0.85)) if fetch_specs else 0
+        )
+        bootstrap_complete = (not fetch_specs) or (
+            nifty_ok and seeded_series >= min_expected_series
+        )
 
         with self._state_lock:
             self._bootstrap_last_attempt_mono = time.monotonic()
@@ -1363,7 +1384,9 @@ class ExpansionDaemon:
             self._underlying_map = new_underlying_map
             self._symbol_to_ukey = new_symbol_to_ukey
             self._symbol_to_futkey = new_symbol_to_futkey
-            loaded_pos = self.positions.load_open_positions()
+            loaded_pos = self.positions.load_open_positions(
+                merge_only=bool(self.positions.open_positions)
+            )
             replayed = self._restore_risk_from_trades_ledger(today_iso)
             self.execution.prune_old_orders(today)
             self.strategy.prune_seen_keys(today_iso)
@@ -1478,8 +1501,8 @@ class ExpansionDaemon:
         if self._dashboard_notify is not None:
             try:
                 self._dashboard_notify()
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("Dashboard notify failed after close: %s", exc)
         log.info(
             "CLOSED %s %s (%s | %s) net=Rs%.2f (%.2fR)",
             closed.symbol,
@@ -1497,12 +1520,17 @@ class ExpansionDaemon:
         before first bar increment so late-bucket entries are not penalized.
         """
         bucket = now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
+        bucket_iso = bucket.isoformat()
         for tid, pos in list(self.positions.open_positions.items()):
             if bucket <= pos.entry_ts or (now - pos.entry_ts).total_seconds() < 240.0:
                 continue
-            if self._last_5m_eval_bucket.get(tid) == bucket:
+            if (
+                pos.last_5m_eval_bucket_iso == bucket_iso
+                or self._last_5m_eval_bucket.get(tid) == bucket
+            ):
                 continue
             self._last_5m_eval_bucket[tid] = bucket
+            pos.last_5m_eval_bucket_iso = bucket_iso
             q = self.md.latest_quote(pos.contract.instrument_key)
             live_bid = (
                 q.bid if (q and q.bid > 0) else (pos.last_live_bid or pos.entry_fill)
@@ -1515,9 +1543,13 @@ class ExpansionDaemon:
         for sid, sp in list(self.shadow_lab.open_shadows.items()):
             if bucket <= sp.entry_ts or (now - sp.entry_ts).total_seconds() < 240.0:
                 continue
-            if self._last_5m_eval_bucket.get(sid) == bucket:
+            if (
+                sp.last_5m_eval_bucket_iso == bucket_iso
+                or self._last_5m_eval_bucket.get(sid) == bucket
+            ):
                 continue
             self._last_5m_eval_bucket[sid] = bucket
+            sp.last_5m_eval_bucket_iso = bucket_iso
             q = self.md.latest_quote(sp.contract.instrument_key)
             s_bid = (
                 q.bid
@@ -1620,10 +1652,22 @@ class ExpansionDaemon:
                     sh_micro = self.md.microstructure(sp.contract.instrument_key)
                     break
             closed_sh = self.shadow_lab.on_tick(
-                quote.instrument_key, shadow_bid, u_ltp_sh, now, opt_micro=sh_micro
+                quote.instrument_key,
+                shadow_bid,
+                u_ltp_sh,
+                now,
+                opt_micro=sh_micro,
+                count_underlying_breach=False,
             )
             for rec in closed_sh:
                 self._last_5m_eval_bucket.pop(rec.get("shadow_id", ""), None)
+            if quote.instrument_key in self._underlying_map:
+                _, u_sym_sh = self._underlying_map[quote.instrument_key]
+                closed_u_sh = self.shadow_lab.on_underlying_tick(
+                    u_sym_sh, quote.ltp, self.md, now
+                )
+                for rec in closed_u_sh:
+                    self._last_5m_eval_bucket.pop(rec.get("shadow_id", ""), None)
 
         if self.shadow.has_pending_for(quote.instrument_key):
             pv_bid = quote.bid if quote.bid > 0 else (quote.ltp or 0.0)
@@ -1765,6 +1809,7 @@ class ExpansionDaemon:
             open_positions=self.positions.open_positions,
             feed_paused=self.feed_paused,
             fut_key=self._symbol_to_futkey.get(sym),
+            defer_commit=True,
         )
         if sig is None or verdict is None or not verdict.approved:
             if sig is None and bool(getattr(cfg, "ARMED_INTRABAR_ENABLED", True)):
@@ -1780,7 +1825,7 @@ class ExpansionDaemon:
                 )
             return
         if sig.setup_reason.startswith("INTRABAR_"):
-            self._execute_immediate_paper_entry(
+            filled = self._execute_immediate_paper_entry(
                 sig,
                 prof,
                 verdict.lots,
@@ -1788,10 +1833,14 @@ class ExpansionDaemon:
                 sub_to_add,
                 fill_mode="IMMEDIATE_INTRABAR",
             )
+            if filled:
+                self.strategy.confirm_signal_executed(sig.signal_id)
             return
-        self._execute_immediate_paper_entry(
+        filled = self._execute_immediate_paper_entry(
             sig, prof, verdict.lots, now, sub_to_add, fill_mode="IMMEDIATE"
         )
+        if filled:
+            self.strategy.confirm_signal_executed(sig.signal_id)
 
     async def _tick_router(self) -> None:
         while not self._stop_event.is_set():
@@ -1808,6 +1857,11 @@ class ExpansionDaemon:
                     self._manage_open_positions_on_tick(quote, now)
                     self._manage_shadow_positions_on_tick(quote, now)
                     self._presubscribe_drifting_strikes(quote, now, sub_to_add)
+                    if any(b.timeframe_min == 5 for b in closed_bars):
+                        self._evaluate_5m_clock_guards(now)
+                    for bar in closed_bars:
+                        if bar.instrument_key in self._underlying_map:
+                            self._handle_closed_underlying_bar(bar, now, sub_to_add)
                     if (
                         quote.instrument_key in self._underlying_map
                         and bool(getattr(cfg, "ARMED_INTRABAR_ENABLED", True))
@@ -1825,6 +1879,7 @@ class ExpansionDaemon:
                                 open_positions=self.positions.open_positions,
                                 feed_paused=self.feed_paused,
                                 fut_key=self._symbol_to_futkey.get(ib_sym),
+                                defer_commit=True,
                             )
                         )
                         if (
@@ -1832,7 +1887,7 @@ class ExpansionDaemon:
                             and verdict_ib is not None
                             and verdict_ib.approved
                         ):
-                            self._execute_immediate_paper_entry(
+                            filled_ib = self._execute_immediate_paper_entry(
                                 sig_ib,
                                 cfg.PROFILES[ib_prof_key],
                                 verdict_ib.lots,
@@ -1840,11 +1895,11 @@ class ExpansionDaemon:
                                 sub_to_add,
                                 fill_mode="IMMEDIATE_INTRABAR",
                             )
-                    if any(b.timeframe_min == 5 for b in closed_bars):
-                        self._evaluate_5m_clock_guards(now)
-                    for bar in closed_bars:
-                        if bar.instrument_key in self._underlying_map:
-                            self._handle_closed_underlying_bar(bar, now, sub_to_add)
+                            if filled_ib:
+                                self.strategy.confirm_signal_executed(
+                                    sig_ib.signal_id,
+                                    underlying_key=quote.instrument_key,
+                                )
 
                 if self._dashboard_notify is not None:
                     now_m = time.monotonic()
@@ -1922,20 +1977,35 @@ class ExpansionDaemon:
         self.shadow_lab.check_clock_exits(self.md, now)
         self.shadow.check_clock_exits(self.md, now)
 
-        if hm >= 1525 and self._nse_shadow_flattened_day != today_iso:
+        nse_eod_hm = cfg.PROFILES["NSE_STOCK"].eod_flatten_hhmm_summer
+        if hm >= nse_eod_hm and self._nse_shadow_flattened_day != today_iso:
+            for tid, pos in list(self.positions.open_positions.items()):
+                if pos.lane == m.Lane.NSE_STOCKS:
+                    self._execute_exit(
+                        tid,
+                        "EXIT_EOD",
+                        now,
+                        force_mark=bool(cfg.PAPER_ONLY_LOCK),
+                    )
+                    if not cfg.PAPER_ONLY_LOCK and tid in self.positions.open_positions:
+                        send_desktop_alert(
+                            "NSE EOD Primary Position Still Open",
+                            f"{pos.symbol} {pos.contract.trading_symbol} could not close at {nse_eod_hm} IST in LIVE mode",
+                            level="CRITICAL",
+                        )
             n_nse = self.shadow_lab.flatten_all(
-                "EXIT_EOD", self.md, now, lane_filter=m.Lane.NSE_STOCKS
+                "EXIT_EOD", self.md, now, lane_filter=m.Lane.NSE_STOCKS, force_mark=True
             )
             n_nse_pv = self.shadow.flatten_all(
-                "EXIT_EOD", self.md, now, lane_filter=m.Lane.NSE_STOCKS
+                "EXIT_EOD", self.md, now, lane_filter=m.Lane.NSE_STOCKS, force_mark=True
             )
             self._nse_shadow_flattened_day = today_iso
             if n_nse or n_nse_pv:
                 log.info(
-                    "Flattened %d NSE Shadow Lab + %d post-exit variants at 15:25 CAS "
-                    "2.0",
+                    "Flattened %d NSE Shadow Lab + %d post-exit variants at %04d IST",
                     n_nse,
                     n_nse_pv,
+                    nse_eod_hm,
                 )
 
         if (
@@ -2083,6 +2153,16 @@ class ExpansionDaemon:
                     self._bootstrap_instruments_and_candles
                 )
                 await self.feed.subscribe(sub_keys, mode="full")
+            except Exception as exc:
+                with self._state_lock:
+                    self._bootstrap_needs_retry = True
+                    self._bootstrap_last_attempt_mono = time.monotonic()
+                log.error("Startup bootstrap failed (will retry): %s", exc)
+                send_desktop_alert(
+                    "MCX Startup Bootstrap Failed",
+                    f"{type(exc).__name__}: {exc}",
+                    level="WARNING",
+                )
             finally:
                 self._bootstrapping = False
         else:

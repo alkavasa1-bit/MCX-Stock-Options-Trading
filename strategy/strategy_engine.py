@@ -13,7 +13,12 @@ from core import clock
 from core import config as cfg
 from core.io_utils import append_jsonl_locked
 from core import models as m
-from core.pricing import compute_order_charges, round_to_tick, shadow_entry_price
+from core.pricing import (
+    compute_opt_risk_pts,
+    compute_order_charges,
+    round_to_tick,
+    shadow_entry_price,
+)
 from execution.risk_manager import RiskManager
 from feed.instrument_resolver import InstrumentResolver
 from feed.market_data import IndicatorSnapshot, MarketDataStore, analyze_orderbook
@@ -53,6 +58,13 @@ class StrategyEngine:
             for k, v in self._armed_setups.items()
             if keep_date_iso in v["bar_ts"].isoformat()
         }
+
+    def confirm_signal_executed(self, sig_id: str, underlying_key: str = "") -> None:
+        """Marks a deferred signal as executed after fill succeeds."""
+        if sig_id:
+            self._seen_keys.add(sig_id)
+        if underlying_key:
+            self._armed_setups.pop(underlying_key, None)
 
     def _maybe_spawn_ghost(
         self,
@@ -638,6 +650,7 @@ class StrategyEngine:
         *,
         feed_paused: bool = False,
         fut_key: Optional[str] = None,
+        defer_commit: bool = False,
     ) -> Tuple[Optional[m.DecisionEvent], Optional[m.Signal], Optional[m.RiskVerdict]]:
         profile = cfg.PROFILES[profile_key]
         lane = m.Lane(profile.lane)
@@ -782,6 +795,7 @@ class StrategyEngine:
             underlying_key=underlying_key,
             fut_key=fut_key,
             u_drift_5m_atr=u_drift_5m_atr,
+            defer_commit=defer_commit,
         )
 
     def _should_emit_reject(
@@ -1213,6 +1227,7 @@ class StrategyEngine:
         underlying_key: str = "",
         fut_key: Optional[str] = None,
         u_drift_5m_atr: Optional[float] = None,
+        defer_commit: bool = False,
     ) -> Tuple[Optional[m.DecisionEvent], Optional[m.Signal], Optional[m.RiskVerdict]]:
         profile = cfg.PROFILES[profile_key]
         lane = m.Lane(profile.lane)
@@ -1304,15 +1319,13 @@ class StrategyEngine:
         )
         u_sl_dist = profile.sl_atr_mult * snap.atr14
         u_sl = (bar.close - u_sl_dist) if side == m.Side.CE else (bar.close + u_sl_dist)
-        min_opt_pct = float(getattr(profile, "min_opt_risk_pct", cfg.MIN_OPT_RISK_PCT))
-        min_opt_risk = max(
-            4.0 * chosen_contract.tick_size, min_opt_pct * chosen_quote.ask
+        opt_risk_pts = compute_opt_risk_pts(
+            profile,
+            chosen_contract.tick_size,
+            chosen_quote.ask,
+            delta_used,
+            u_sl_dist,
         )
-        raw_opt_risk = max(
-            min_opt_risk,
-            min(delta_used * u_sl_dist, profile.max_opt_risk_pct * chosen_quote.ask),
-        )
-        opt_risk_pts = round_to_tick(raw_opt_risk, chosen_contract.tick_size)
 
         entry_telemetry = self._build_entry_telemetry(
             profile_key=profile_key,
@@ -1482,6 +1495,7 @@ class StrategyEngine:
             open_positions,
             now,
             dedupe_rejects,
+            defer_commit=defer_commit,
         )
 
     def _evaluate_risk_and_chase(
@@ -1501,6 +1515,7 @@ class StrategyEngine:
         open_positions: Dict[str, m.Position],
         now: datetime,
         dedupe_rejects: bool,
+        defer_commit: bool = False,
     ) -> Tuple[Optional[m.DecisionEvent], Optional[m.Signal], Optional[m.RiskVerdict]]:
         buy_chg = compute_order_charges(
             profile.exchange, "BUY", chosen_contract.lot_size, chosen_quote.ask
@@ -1552,6 +1567,17 @@ class StrategyEngine:
         ):
             if not self._should_emit_reject(sig_id, "PRICE_RAN_AWAY", dedupe_rejects):
                 return None, None, verdict
+            self._maybe_spawn_ghost(
+                "PRICE_RAN_AWAY",
+                profile_key,
+                symbol,
+                side,
+                bar,
+                snap,
+                now,
+                contract=chosen_contract,
+                quote=live_q or chosen_quote,
+            )
             return (
                 self._emit(
                     m.DecisionEvent(
@@ -1569,7 +1595,8 @@ class StrategyEngine:
                 verdict,
             )
 
-        self._seen_keys.add(sig_id)
+        if not defer_commit:
+            self._seen_keys.add(sig_id)
         ev = self._emit(
             m.DecisionEvent(
                 now,
@@ -1747,6 +1774,7 @@ class StrategyEngine:
         *,
         feed_paused: bool = False,
         fut_key: Optional[str] = None,
+        defer_commit: bool = False,
     ) -> Tuple[Optional[m.DecisionEvent], Optional[m.Signal], Optional[m.RiskVerdict]]:
         """Stage 2 of Two-Stage ARMED -> FIRING intrabar trigger.
         Fires immediately on live underlying ticks breaking the armed level with
@@ -1811,7 +1839,12 @@ class StrategyEngine:
             self._armed_setups.pop(underlying_key, None)
             return None, None, None
 
-        snap: IndicatorSnapshot = armed["snap"]
+        live_snap = self.md.snapshot(underlying_key, tf, closed=False)
+        snap: IndicatorSnapshot = (
+            live_snap
+            if (live_snap is not None and live_snap.atr14 > 0 and live_snap.vwap > 0)
+            else armed["snap"]
+        )
         intrabar_shadow_tags: List[str] = []
         if profile.exchange == "NSE_FO":
             rs_ev = self._check_nse_relative_strength(
@@ -1855,8 +1888,9 @@ class StrategyEngine:
             underlying_key=underlying_key,
             fut_key=fut_key,
             u_drift_5m_atr=u_drift_5m_atr,
+            defer_commit=defer_commit,
         )
-        if sig is not None or (
+        if (sig is not None and not defer_commit) or (
             ev is not None
             and ev.reason_code
             in ("EXHAUSTION_EXTENDED", "IV_SPIKE_PRE5M", "DTE_CUTOFF", "NO_CONTRACT")

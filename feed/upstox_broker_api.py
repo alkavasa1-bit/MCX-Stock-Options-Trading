@@ -193,8 +193,9 @@ class UpstoxBrokerAPI:
                     "window."
                 ),
             }
-        query = {"segment": str(segment).upper()} if segment else None
-        url = self._build_url(PATH_V3_FUNDS, query)
+        # V3 endpoint takes no segment query param; keep arg unused for backwards compatibility.
+        del segment
+        url = self._build_url(PATH_V3_FUNDS)
         try:
             data = self._request_json(url, method="GET")
             inner = data.get("data") if isinstance(data, dict) else None

@@ -24,6 +24,7 @@ from core.io_utils import append_jsonl_locked, atomic_write_json
 from core import models as m
 from core.pricing import (
     book_price,
+    compute_opt_risk_pts,
     compute_order_charges,
     round_to_tick,
     shadow_entry_price,
@@ -80,6 +81,7 @@ class ShadowPosition:
     entry_iv: Optional[float] = None
     detail: str = ""
     pending_exit_reason: str = ""
+    last_5m_eval_bucket_iso: str = ""
 
     @property
     def tick_size(self) -> float:
@@ -130,6 +132,7 @@ class ShadowStrategyLab:
                 rec["lane"] = m.Lane(rec["lane"])
                 rec.setdefault("entry_iv", None)
                 rec.setdefault("bars_since_peak", 0)
+                rec.setdefault("last_5m_eval_bucket_iso", "")
                 sp = ShadowPosition(**rec)
                 self.open_shadows[sp.shadow_id] = sp
             except Exception as exc:
@@ -222,15 +225,9 @@ class ShadowStrategyLab:
         entry_chg = compute_order_charges(
             contract.exchange, "BUY", contract.lot_size, entry_fill
         )["total"]
-        min_fee_r_pts = (entry_chg * 4.0) / max(1, contract.lot_size)
-        min_opt_pct = float(getattr(profile, "min_opt_risk_pct", cfg.MIN_OPT_RISK_PCT))
-        min_opt_risk = max(4.0 * contract.tick_size, min_opt_pct * entry_fill)
-        raw_r = max(
-            min_opt_risk,
-            min_fee_r_pts,
-            min(delta_used * u_sl_dist, profile.max_opt_risk_pct * entry_fill),
+        opt_risk_pts = compute_opt_risk_pts(
+            profile, contract.tick_size, entry_fill, delta_used, u_sl_dist
         )
-        opt_risk_pts = round_to_tick(raw_r, contract.tick_size)
         init_sl = max(
             contract.tick_size,
             round_to_tick(entry_fill - opt_risk_pts, contract.tick_size),
@@ -371,7 +368,10 @@ class ShadowStrategyLab:
             pos.current_opt_sl,
             pos.active_rung,
         )
-        pos.exit_stage = stg
+        if new_rng >= pos.active_rung and (
+            pos.exit_stage != "OFI_LOCK" or new_rng > pos.active_rung
+        ):
+            pos.exit_stage = stg
         pos.current_opt_sl = max(pos.current_opt_sl, new_sl)
         pos.active_rung = max(pos.active_rung, new_rng)
         return r3_exit
@@ -383,6 +383,8 @@ class ShadowStrategyLab:
         live_bid: float,
         prev_bid: float,
         underlying_ltp: float,
+        *,
+        count_underlying_breach: bool = True,
     ) -> Optional[str]:
         u_breached = underlying_ltp > 0 and (
             (pos.contract.side == m.Side.CE and underlying_ltp <= pos.underlying_sl)
@@ -407,12 +409,13 @@ class ShadowStrategyLab:
                 return exits.resolve_sl_exit_reason(pos, profile)
         else:
             pos.sl_breach_ticks = max(0, pos.sl_breach_ticks - 1)
-        if pos.active_rung == 0 and u_breached and live_bid < pos.entry_fill:
-            pos.u_sl_breach_ticks += 1
-            if pos.u_sl_breach_ticks >= 2:
-                return "EXIT_UNDERLYING_SL"
-        else:
-            pos.u_sl_breach_ticks = 0
+        if count_underlying_breach:
+            if pos.active_rung == 0 and u_breached and live_bid < pos.entry_fill:
+                pos.u_sl_breach_ticks += 1
+                if pos.u_sl_breach_ticks >= 2:
+                    return "EXIT_UNDERLYING_SL"
+            else:
+                pos.u_sl_breach_ticks = 0
         return None
 
     def _process_shadow_tick(
@@ -423,6 +426,8 @@ class ShadowStrategyLab:
         underlying_ltp: float,
         now: datetime,
         opt_micro: Optional[Any],
+        *,
+        count_underlying_breach: bool = True,
     ) -> Optional[Dict[str, Any]]:
         if pos.pending_exit_reason:
             return self._close_shadow(sid, live_bid, pos.pending_exit_reason, now)
@@ -457,7 +462,12 @@ class ShadowStrategyLab:
         ):
             exits.apply_dynamic_ofi_floor_to_pos(pos, opt_micro, be_buf, live_bid)
         stop_exit = self._check_shadow_stop_breach(
-            pos, profile, live_bid, prev_bid, underlying_ltp
+            pos,
+            profile,
+            live_bid,
+            prev_bid,
+            underlying_ltp,
+            count_underlying_breach=count_underlying_breach,
         )
         if stop_exit is not None:
             return self._close_shadow(sid, live_bid, stop_exit, now)
@@ -473,6 +483,8 @@ class ShadowStrategyLab:
         now: datetime,
         *,
         opt_micro: Optional[Any] = None,
+        shadow_id: Optional[str] = None,
+        count_underlying_breach: bool = True,
     ) -> List[Dict[str, Any]]:
         """Updates all open shadow positions watching instrument_key with full
         PositionManager exit parity.
@@ -481,13 +493,65 @@ class ShadowStrategyLab:
             return []
         closed_recs: List[Dict[str, Any]] = []
         for sid, pos in list(self.open_shadows.items()):
+            if shadow_id is not None and sid != shadow_id:
+                continue
             if pos.contract.instrument_key != instrument_key:
                 continue
             rec = self._process_shadow_tick(
-                sid, pos, live_bid, underlying_ltp, now, opt_micro
+                sid,
+                pos,
+                live_bid,
+                underlying_ltp,
+                now,
+                opt_micro,
+                count_underlying_breach=count_underlying_breach,
             )
             if rec is not None:
                 closed_recs.append(rec)
+        return closed_recs
+
+    def on_underlying_tick(
+        self,
+        symbol: str,
+        underlying_ltp: float,
+        md: MarketDataStore,
+        now: datetime,
+    ) -> List[Dict[str, Any]]:
+        """Evaluates underlying SL breaches on live underlying ticks (parity with primary desk)."""
+        if underlying_ltp <= 0 or not self.open_shadows:
+            return []
+        closed_recs: List[Dict[str, Any]] = []
+        for sid, pos in list(self.open_shadows.items()):
+            if pos.symbol != symbol:
+                continue
+            q = md.latest_quote(pos.contract.instrument_key)
+            live_bid = (
+                q.bid
+                if (q and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC) and q.bid > 0)
+                else (pos.last_live_bid or pos.entry_fill)
+            )
+            if live_bid <= 0:
+                continue
+            if exits.is_catastrophic_underlying_breach(
+                pos.contract.side, underlying_ltp, pos.underlying_entry, pos.underlying_sl
+            ):
+                closed_recs.append(
+                    self._close_shadow(sid, live_bid, "EXIT_UNDERLYING_SL", now)
+                )
+                continue
+            u_breached = (
+                pos.contract.side == m.Side.CE and underlying_ltp <= pos.underlying_sl
+            ) or (
+                pos.contract.side == m.Side.PE and underlying_ltp >= pos.underlying_sl
+            )
+            if pos.active_rung == 0 and u_breached and live_bid < pos.entry_fill:
+                pos.u_sl_breach_ticks += 1
+                if pos.u_sl_breach_ticks >= 2:
+                    closed_recs.append(
+                        self._close_shadow(sid, live_bid, "EXIT_UNDERLYING_SL", now)
+                    )
+            else:
+                pos.u_sl_breach_ticks = 0
         return closed_recs
 
     @staticmethod

@@ -78,7 +78,7 @@ def _normalize_tick_size(raw_tick: Any, default_rs: float) -> float:
         return default_rs
     if val <= 0:
         return default_rs
-    return round(val / 100.0, 4) if val >= 1.0 else val
+    return round(val / 100.0, 4) if val >= 5.0 else val
 
 
 class InstrumentResolver:
@@ -422,12 +422,27 @@ class InstrumentResolver:
                 req = https_request(NSE_BAN_URL, headers={"User-Agent": cfg.HTTP_USER_AGENT})
                 with https_urlopen(req, timeout=15) as resp:
                     text = resp.read().decode("utf-8", errors="ignore")
+                low = text.lower()
+                if "<html" in low or "<!doctype" in low or "securities in ban" not in low:
+                    raise ValueError("Invalid NSE F&O ban CSV payload (HTML or missing header)")
                 atomic_write_text(ban_file, text, encoding="utf-8")
             except Exception as exc:
                 log.warning("NSE F&O ban fetch failed (%s); checking cache", exc)
                 cached = sorted(self.cache_dir.glob("nse_fo_ban_*.txt"))
                 if cached:
                     ban_file = cached[-1]
+                    try:
+                        cached_date = date.fromisoformat(
+                            ban_file.stem.replace("nse_fo_ban_", "")
+                        )
+                        if (today - cached_date).days > 1:
+                            log.warning(
+                                "Using stale NSE F&O ban cache %s (%d days old)",
+                                ban_file.name,
+                                (today - cached_date).days,
+                            )
+                    except ValueError:
+                        pass
 
         self._ban_set.clear()
         if ban_file.is_file():
@@ -452,10 +467,16 @@ class InstrumentResolver:
         return symbol.upper() in self._ban_set
 
     def is_in_earnings_blackout(self, symbol: str, as_of: date) -> bool:
+        hols = self.holidays_for("NSE_FO")
         for ed in self._earnings_blackout.get(symbol.upper(), []):
-            delta_days = (as_of - ed).days
-            if -2 <= delta_days <= 1:
+            if as_of == ed:
                 return True
+            if as_of < ed:
+                if trading_days_between(as_of, ed, hols) <= 2:
+                    return True
+            else:
+                if trading_days_between(ed, as_of, hols) <= 1:
+                    return True
         return False
 
     def equity_key(self, symbol: str) -> Optional[str]:

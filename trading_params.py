@@ -89,6 +89,9 @@ EIA_CRUDE_FLATTEN_WINTER: Tuple[int, int] = (2055, 2110)
 EIA_NATGAS_BLACKOUT_SUMMER: Tuple[int, int] = (1945, 2015)
 # Thursday US EST (21:00 IST release)
 EIA_NATGAS_BLACKOUT_WINTER: Tuple[int, int] = (2045, 2115)
+# Flatten unlocked NatGas T-5m before Thursday EIA
+EIA_NATGAS_FLATTEN_SUMMER: Tuple[int, int] = (1955, 2010)
+EIA_NATGAS_FLATTEN_WINTER: Tuple[int, int] = (2055, 2110)
 
 NIFTY_SPOT_KEY = "NSE_INDEX|Nifty 50"
 
@@ -137,11 +140,13 @@ MICRO_STUB_ENTRY_FRAC = 0.05
 # =============================================================================
 # Total shared capital pool (Rs 1.5 Lakh across NSE morning + MCX evening)
 ACCOUNT_CAPITAL_RS = 150_000.0
+# Optional ISO date ("YYYY-MM-DD") from which prior trades compound into rolling capital; "" = all history
+ACCOUNT_CAPITAL_EPOCH_DATE = ""
 # 8% of start-of-day rolling capital (auto-scales daily)
 ACCOUNT_MAX_DAILY_LOSS_PCT = 0.08
 ACCOUNT_MAX_DAILY_LOSS_RS = round(ACCOUNT_CAPITAL_RS * ACCOUNT_MAX_DAILY_LOSS_PCT, 2)
-# Before 15:25 NSE gets priority; after 15:25 MCX unlocks full pool
-NSE_SESSION_END_HHMM = 1525
+# 5m buffer before Upstox 15:20 intraday auto square-off; after 15:15 MCX unlocks full pool
+NSE_SESSION_END_HHMM = 1515
 # Soft cap for MCX Crude before NSE_SESSION_END_HHMM (allows 1-lot morning Crude)
 MCX_CRUDE_MORNING_CAP_RS = 60_000.0
 # Soft cap for MCX NatGas before NSE_SESSION_END_HHMM
@@ -341,10 +346,10 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         # Skip 09:30-09:45 opening chop
         "entry_start_hhmm": 945,
         "entry_end_hhmm": 1445,
-        # SEBI CAS 2.0: 5m before 15:30 equity CAS; F&O closes 15:45
-        "eod_flatten_hhmm_summer": 1525,
-        "eod_flatten_hhmm_winter": 1525,
-        "min_dte_trading_days": 3,
+        # 5m buffer before Upstox 15:20 intraday auto square-off
+        "eod_flatten_hhmm_summer": 1515,
+        "eod_flatten_hhmm_winter": 1515,
+        "min_dte_trading_days": 5,  # stay clear of E-4/E-3 physical-settlement margin ramp
         "signal_timeframe_min": 5,
         "allowed_setups": (
             "PDHL_5M",

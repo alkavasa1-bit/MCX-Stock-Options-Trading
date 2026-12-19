@@ -154,6 +154,7 @@ def load_open_positions_from_disk(reports_dir: Path) -> Dict[str, m.Position]:
                 else None,
                 setup_reason=str(d.get("setup_reason", "")),
                 pending_exit_reason=str(d.get("pending_exit_reason", "")),
+                last_5m_eval_bucket_iso=str(d.get("last_5m_eval_bucket_iso", "")),
                 tick_trail_complete=False,
                 shadow_tags=tuple(d.get("shadow_tags", ())),
                 entry_telemetry=dict(d.get("entry_telemetry") or {}),
@@ -571,13 +572,20 @@ class PositionManager:
                 "entry_iv": p.entry_iv,
                 "setup_reason": p.setup_reason,
                 "pending_exit_reason": p.pending_exit_reason,
+                "last_5m_eval_bucket_iso": p.last_5m_eval_bucket_iso,
                 "shadow_tags": list(p.shadow_tags),
                 "entry_telemetry": dict(p.entry_telemetry),
             }
         atomic_write_json(self._state_file, payload, indent=2)
 
-    def load_open_positions(self) -> int:
-        self.open_positions = load_open_positions_from_disk(self.reports_dir)
+    def load_open_positions(self, *, merge_only: bool = False) -> int:
+        loaded = load_open_positions_from_disk(self.reports_dir)
+        if merge_only:
+            for tid, pos in loaded.items():
+                if tid not in self.open_positions:
+                    self.open_positions[tid] = pos
+        else:
+            self.open_positions = loaded
         return len(self.open_positions)
 
     def _append_closed_trade(self, t: m.ClosedTrade) -> None:

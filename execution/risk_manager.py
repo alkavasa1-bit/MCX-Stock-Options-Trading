@@ -533,12 +533,19 @@ class RiskManager:
         if total_risk_1lot > lane_room:
             return m.RiskVerdict(False, 0, "LANE_OPEN_RISK_ROOM")
 
-        raw_lots = int(
-            min(account_room, lane_room, profile.max_trade_risk_rs)
-            // max(1.0, total_risk_1lot)
+        risk_budget = min(account_room, lane_room, profile.max_trade_risk_rs)
+        fixed_rt_brokerage = (
+            2.0 * float(cfg.BROKERAGE_PER_ORDER_RS) * (1.0 + float(cfg.GST_RATE))
+        )
+        var_chg_1lot = max(0.0, est_rt_charges_1lot - fixed_rt_brokerage)
+        var_risk_per_lot = (signal.opt_risk_pts + slip_pts) * lot_size + var_chg_1lot
+        raw_lots = (
+            int(max(0.0, risk_budget - fixed_rt_brokerage) // max(1.0, var_risk_per_lot))
+            if risk_budget >= total_risk_1lot
+            else 0
         )
         lots, cap_err = self._apply_lot_caps(
-            min(profile.max_lots_cap, raw_lots),
+            min(profile.max_lots_cap, max(1, raw_lots)),
             signal,
             profile,
             lane_open,
@@ -551,6 +558,23 @@ class RiskManager:
         )
         if cap_err is not None:
             return cap_err
+
+        while lots > 1:
+            total_units = lots * lot_size
+            est_rt_chg_try = (
+                compute_order_charges(
+                    profile.exchange, "BUY", total_units, signal.signal_ask
+                )["total"]
+                + compute_order_charges(
+                    profile.exchange, "SELL", total_units, signal.signal_ask
+                )["total"]
+            )
+            est_risk_try = (
+                signal.opt_risk_pts + slip_pts
+            ) * total_units + est_rt_chg_try
+            if est_risk_try <= risk_budget + 1e-6:
+                break
+            lots -= 1
 
         total_units = lots * lot_size
         est_rt_chg_total = (

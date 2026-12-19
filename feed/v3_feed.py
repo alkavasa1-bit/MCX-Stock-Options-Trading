@@ -33,9 +33,9 @@ class TokenExpiredError(RuntimeError):
     """
 
 
-def read_access_token_readonly(env_path: Optional[Path] = None) -> str:
-    """Strictly read-only token reader from .env. Prefers 1-year UPSTOX_ANALYTICS_TOKEN,
-    falls back to UPSTOX_ACCESS_TOKEN.
+def read_access_token_with_type(env_path: Optional[Path] = None) -> Tuple[str, str]:
+    """Strictly read-only token reader from .env returning (token, token_type).
+    Prefers 1-year UPSTOX_ANALYTICS_TOKEN (ANALYTICS), falls back to UPSTOX_ACCESS_TOKEN (ACCESS).
     """
     path = env_path or cfg.ENV_FILE_PATH
     if not path.is_file():
@@ -48,12 +48,21 @@ def read_access_token_readonly(env_path: Optional[Path] = None) -> str:
             k, v = k.strip(), v.strip().strip('"').strip("'")
             if k in ("UPSTOX_ANALYTICS_TOKEN", "UPSTOX_ACCESS_TOKEN") and v:
                 vals[k] = v
-    token = vals.get("UPSTOX_ANALYTICS_TOKEN") or vals.get("UPSTOX_ACCESS_TOKEN")
-    if token:
-        return token
+    if vals.get("UPSTOX_ANALYTICS_TOKEN"):
+        return vals["UPSTOX_ANALYTICS_TOKEN"], "ANALYTICS"
+    if vals.get("UPSTOX_ACCESS_TOKEN"):
+        return vals["UPSTOX_ACCESS_TOKEN"], "ACCESS"
     raise RuntimeError(
         "UPSTOX_ANALYTICS_TOKEN / UPSTOX_ACCESS_TOKEN not found in read-only .env"
     )
+
+
+def read_access_token_readonly(env_path: Optional[Path] = None) -> str:
+    """Strictly read-only token reader from .env. Prefers 1-year UPSTOX_ANALYTICS_TOKEN,
+    falls back to UPSTOX_ACCESS_TOKEN.
+    """
+    token, _ = read_access_token_with_type(env_path)
+    return token
 
 
 def _load_pb2_readonly():
@@ -94,6 +103,10 @@ class UpstoxV3FeedClient:
         self._priority_keys_fn = priority_keys_fn
         self._pb2 = _load_pb2_readonly()
         self._subscribed: Set[str] = set()
+        self._needs_snapshot_keys: Set[str] = set()
+        self._max_subscriptions: int = int(
+            getattr(cfg, "MAX_WS_SUBSCRIPTIONS", 1500) or 1500
+        )
         self._previous: Dict[str, m.Quote] = {}
         self._stop_event = asyncio.Event()
         self._send_lock: Optional[asyncio.Lock] = None
@@ -101,6 +114,7 @@ class UpstoxV3FeedClient:
         self.connected: bool = False
         self.state: str = "DISCONNECTED"
         self.token_expired: bool = False
+        self.token_type: str = ""
         self.last_error: str = ""
         self.last_tick_ts: Optional[datetime] = None
         self.last_disconnect_ts: Optional[datetime] = None
@@ -122,6 +136,10 @@ class UpstoxV3FeedClient:
 
     def _authorize_ws_url(self) -> str:
         token = read_access_token_readonly(self.env_path)
+        try:
+            _, self.token_type = read_access_token_with_type(self.env_path)
+        except Exception:
+            self.token_type = ""
         req = https_request(
             WS_AUTH_URL,
             headers={
@@ -201,9 +219,36 @@ class UpstoxV3FeedClient:
     async def subscribe(
         self, instrument_keys: Iterable[str], mode: str = "full"
     ) -> None:
-        new_keys = [k for k in instrument_keys if k and k not in self._subscribed]
+        new_keys = list(
+            dict.fromkeys(k for k in instrument_keys if k and k not in self._subscribed)
+        )
         if not new_keys:
             return
+        overflow = len(self._subscribed) + len(new_keys) - self._max_subscriptions
+        if overflow > 0:
+            priority_keys = (
+                self._priority_keys_fn() if self._priority_keys_fn is not None else set()
+            )
+            sheddable = sorted(k for k in self._subscribed if k not in priority_keys)
+            if sheddable:
+                to_shed = sheddable[:overflow]
+                await self.unsubscribe(to_shed)
+                log.warning(
+                    "WS subscription cap (%d): shed %d non-priority keys",
+                    self._max_subscriptions,
+                    len(to_shed),
+                )
+            room = max(0, self._max_subscriptions - len(self._subscribed))
+            if len(new_keys) > room:
+                log.warning(
+                    "WS subscription cap (%d): truncating %d -> %d new keys",
+                    self._max_subscriptions,
+                    len(new_keys),
+                    room,
+                )
+                new_keys = new_keys[:room]
+            if not new_keys:
+                return
         self._subscribed.update(new_keys)
         ws = self._ws
         if ws is not None and self.connected:
@@ -244,6 +289,7 @@ class UpstoxV3FeedClient:
             "connected": self.connected,
             "state": self.state,
             "token_expired": self.token_expired,
+            "token_type": self.token_type,
             "token_expiry_sec": seconds_until_token_expiry(now),
             "reconnect_count": self.reconnect_count,
             "out_of_order_frames": self.out_of_order_frames,
@@ -252,7 +298,7 @@ class UpstoxV3FeedClient:
             "queue_maxsize": qmax,
             "queue_pct": round((qsize / qmax) * 100.0, 1) if qmax > 0 else 0.0,
             "subscribed_count": len(self._subscribed),
-            "subscribed_limit": 1500,
+            "subscribed_limit": self._max_subscriptions,
             "subscribed_keys": sorted(self._subscribed),
             "last_error": self.last_error,
             "last_tick_ts": self.last_tick_ts.isoformat()
@@ -444,6 +490,9 @@ class UpstoxV3FeedClient:
         ltp = float(fields.get("ltp", 0.0))
         if ltp <= 0:
             return None
+        if ikey in self._needs_snapshot_keys:
+            self._needs_snapshot_keys.discard(ikey)
+            is_snapshot = True
         ltt_ms = int(fields.get("ltt_ms", 0))
         ltq = int(fields.get("ltq", 0))
         vtt = int(fields.get("vtt", 0))
@@ -540,6 +589,8 @@ class UpstoxV3FeedClient:
         self.state = "CONNECTED"
         self.last_error = ""
         connected_since = time.monotonic()
+        if self.reconnect_count > 0 and self._subscribed:
+            self._needs_snapshot_keys.update(self._subscribed)
         if self._subscribed:
             await self._send_method_batches(
                 ws, "sub", sorted(self._subscribed), "full", "exp_resub"

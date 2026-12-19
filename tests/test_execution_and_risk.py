@@ -2410,12 +2410,12 @@ class TestAudit20261215Repro(unittest.TestCase):
                     ltp=105.0,
                     bid=105.0,
                     ask=106.0,
-                    bid_depth=(m.DepthLevel(105.0, 10, 1), m.DepthLevel(95.0, 90, 2)),
+                    bid_depth=(m.DepthLevel(105.0, 10, 1), m.DepthLevel(104.60, 90, 2)),
                 )
                 expected_sized = book_price(q_opt, c, m.OrderSide.SELL, 1)
                 if expected_sized is None:
                     self.fail("expected depth-sized book_price")
-                self.assertAlmostEqual(expected_sized, 96.0, places=4)
+                self.assertAlmostEqual(expected_sized, 104.64, places=4)
 
                 captured: List[float] = []
 
@@ -2426,6 +2426,7 @@ class TestAudit20261215Repro(unittest.TestCase):
                     _now: datetime,
                     *,
                     opt_micro=None,
+                    **_kwargs,
                 ):
                     _ = opt_micro
                     captured.append(live_bid)
@@ -2691,7 +2692,15 @@ class TestAuditBlueprintRegressions(unittest.TestCase):
                     patch.object(
                         d.broker_api,
                         "get_funds_and_margin",
-                        return_value={"ok": True, "data": {"commodity": {"available_margin": 5000.0}}},
+                        return_value={
+                            "ok": True,
+                            "data": {
+                                "available_to_trade": {
+                                    "total": 5000.0,
+                                    "cash_available_to_trade": {"total": 5000.0},
+                                }
+                            },
+                        },
                     ),
                     patch.object(
                         d.broker_api,

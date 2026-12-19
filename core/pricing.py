@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
+import math
 from typing import Dict, Optional
 
 from core import config as cfg
@@ -11,8 +12,8 @@ from core import models as m
 
 
 def round_to_tick(price: float, tick_size: float) -> float:
-    if tick_size <= 0:
-        raise ValueError(f"Invalid tick_size: {tick_size}")
+    if not (math.isfinite(price) and math.isfinite(tick_size)) or tick_size <= 0:
+        raise ValueError(f"Invalid price={price}, tick_size={tick_size}")
     p = Decimal(str(price))
     t = Decimal(str(tick_size))
     ticks = (p / t).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
@@ -83,19 +84,22 @@ def book_price(
     quantity = upstox_order_quantity(contract.exchange, lots, contract.lot_size)
     remaining = quantity
     value = 0.0
+    ref_px = quote.ask if buying else quote.bid
     for level in levels[:5]:
         if level.price <= 0 or level.qty <= 0:
             continue
+        if ref_px <= 0:
+            ref_px = level.price
         if (
             buying
-            and quote.ask > 0
-            and level.price > quote.ask + cfg.MAX_CHASE_TICKS * contract.tick_size
+            and ref_px > 0
+            and level.price > ref_px + cfg.MAX_CHASE_TICKS * contract.tick_size
         ):
             break
         if (
             (not buying)
-            and quote.bid > 0
-            and level.price < quote.bid - cfg.MAX_CHASE_TICKS * contract.tick_size
+            and ref_px > 0
+            and level.price < ref_px - cfg.MAX_CHASE_TICKS * contract.tick_size
         ):
             break
         taken = min(remaining, level.qty)

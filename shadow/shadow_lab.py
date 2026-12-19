@@ -369,7 +369,7 @@ class ShadowStrategyLab:
             pos.active_rung,
         )
         if new_rng >= pos.active_rung and (
-            pos.exit_stage != "OFI_LOCK" or new_rng > pos.active_rung
+            pos.exit_stage != "STAGE2_OFI_LOCK" or new_rng > pos.active_rung
         ):
             pos.exit_stage = stg
         pos.current_opt_sl = max(pos.current_opt_sl, new_sl)

@@ -691,7 +691,7 @@ def _build_underperforming_lane_card(
             f"{best_exit_meta['summary']} "
             f"(or reduce Daily Loss Cap / pause entries on Live Desk)."
         )
-    elif prof and not use_unified:
+    elif prof:
         new_r1 = max(0.45, round(prof.rung1_arm_r - 0.10, 2))
         new_r2 = max(0.85, round(prof.rung2_arm_r - 0.10, 2))
         new_cap = int(round(prof.max_daily_loss_rs * 0.75 / 500.0) * 500)
@@ -721,38 +721,6 @@ def _build_underperforming_lane_card(
         rule_summary = (
             f"Tighten Classic 3-Rung arms and daily loss cap on {lane_name} "
             f"(Rung 1 → {new_r1:.2f}R, Rung 2 → {new_r2:.2f}R, Daily Loss Cap → "
-            f"₹{new_cap:,.0f}) or pause lane on Live Desk."
-        )
-    elif prof:
-        new_s1 = max(0.45, round(prof.unified_stage1_trigger_r - 0.15, 2))
-        new_s2 = max(0.85, round(prof.unified_stage2_start_r - 0.15, 2))
-        new_cap = int(round(prof.max_daily_loss_rs * 0.75 / 500.0) * 500)
-        lane_changes = [
-            {
-                "param": "unified_stage1_trigger_r",
-                "field_key": "unified_stage1_trigger_r",
-                "current": f"{prof.unified_stage1_trigger_r:.2f}R",
-                "proposed": f"{new_s1:.2f}R (lock breakeven earlier)",
-                "proposed_value": new_s1,
-            },
-            {
-                "param": "unified_stage2_start_r",
-                "field_key": "unified_stage2_start_r",
-                "current": f"{prof.unified_stage2_start_r:.2f}R",
-                "proposed": f"{new_s2:.2f}R (start trailing earlier)",
-                "proposed_value": new_s2,
-            },
-            {
-                "param": "max_daily_loss_rs",
-                "field_key": "max_daily_loss_rs",
-                "current": f"₹{prof.max_daily_loss_rs:,.0f}",
-                "proposed": f"₹{new_cap:,.0f} (tighten daily stop)",
-                "proposed_value": new_cap,
-            },
-        ]
-        rule_summary = (
-            f"Tighten profit-lock triggers and daily loss cap on {lane_name} "
-            f"(Stage 1 → {new_s1:.2f}R, Stage 2 → {new_s2:.2f}R, Daily Loss Cap → "
             f"₹{new_cap:,.0f}) or pause lane on Live Desk."
         )
     else:
@@ -829,30 +797,6 @@ def _build_marginal_lane_card(
             f"Tighten Rung 1 ({prof.rung1_arm_r:.2f}R → {new_r1:.2f}R) and Rung 2 "
             f"({prof.rung2_arm_r:.2f}R → {new_r2:.2f}R) on {lane_name} to lift PF "
             "above 1.35."
-        )
-    elif prof:
-        new_s1 = max(0.50, round(prof.unified_stage1_trigger_r - 0.10, 2))
-        new_s2 = max(0.90, round(prof.unified_stage2_start_r - 0.10, 2))
-        marg_changes = [
-            {
-                "param": "unified_stage1_trigger_r",
-                "field_key": "unified_stage1_trigger_r",
-                "current": f"{prof.unified_stage1_trigger_r:.2f}R",
-                "proposed": f"{new_s1:.2f}R",
-                "proposed_value": new_s1,
-            },
-            {
-                "param": "unified_stage2_start_r",
-                "field_key": "unified_stage2_start_r",
-                "current": f"{prof.unified_stage2_start_r:.2f}R",
-                "proposed": f"{new_s2:.2f}R",
-                "proposed_value": new_s2,
-            },
-        ]
-        marg_rule = (
-            f"Tighten Stage 1 ({prof.unified_stage1_trigger_r:.2f}R → {new_s1:.2f}R) "
-            f"and Stage 2 ({prof.unified_stage2_start_r:.2f}R → {new_s2:.2f}R) on "
-            f"{lane_name} to lift PF above 1.35."
         )
     else:
         marg_rule = (

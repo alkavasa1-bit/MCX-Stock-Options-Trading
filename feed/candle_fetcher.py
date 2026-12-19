@@ -66,37 +66,40 @@ def fetch_v3_candles(
                     raw_map[str(c[0])] = c
                 break
             except urllib.error.HTTPError as exc:
-                if exc.code == 429 and attempt < 2:
-                    delay = (1.5 * (2**attempt)) + _SYS_RNG.uniform(0.1, 0.6)
+                try:
+                    if exc.code == 429 and attempt < 2:
+                        delay = (1.5 * (2**attempt)) + _SYS_RNG.uniform(0.1, 0.6)
+                        log.warning(
+                            "HTTP 429 rate-limit on candle seed (%s %s); backing off %.1fs",
+                            instrument_key,
+                            interval,
+                            delay,
+                        )
+                        time.sleep(delay)
+                        continue
+                    if exc.code in (401, 403):
+                        log.error(
+                            "Upstox token expired/unauthorized (HTTP %d) during candle seed",
+                            exc.code,
+                        )
+                        if on_alert is not None:
+                            on_alert(
+                                "Upstox Token Expired",
+                                f"Candle seed rejected with HTTP {exc.code}. Refresh "
+                                "UPSTOX_ACCESS_TOKEN in .env.",
+                                "CRITICAL",
+                            )
+                        break
                     log.warning(
-                        "HTTP 429 rate-limit on candle seed (%s %s); backing off %.1fs",
+                        "Candle seed HTTP %d (%s %s): %s",
+                        exc.code,
                         instrument_key,
                         interval,
-                        delay,
+                        exc,
                     )
-                    time.sleep(delay)
-                    continue
-                if exc.code in (401, 403):
-                    log.error(
-                        "Upstox token expired/unauthorized (HTTP %d) during candle seed",
-                        exc.code,
-                    )
-                    if on_alert is not None:
-                        on_alert(
-                            "Upstox Token Expired",
-                            f"Candle seed rejected with HTTP {exc.code}. Refresh "
-                            "UPSTOX_ACCESS_TOKEN in .env.",
-                            "CRITICAL",
-                        )
                     break
-                log.warning(
-                    "Candle seed HTTP %d (%s %s): %s",
-                    exc.code,
-                    instrument_key,
-                    interval,
-                    exc,
-                )
-                break
+                finally:
+                    exc.close()
             except Exception as exc:
                 log.warning(
                     "Candle seed warning (%s %s): %s", instrument_key, interval, exc

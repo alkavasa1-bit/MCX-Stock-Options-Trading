@@ -86,7 +86,14 @@ class Quote:
         )
 
     def is_fresh(self, now: datetime, max_age: float) -> bool:
-        return not self.is_snapshot and 0 <= (now - self.ts).total_seconds() <= max_age
+        if self.is_snapshot:
+            return False
+        ts = self.ts
+        if ts.tzinfo is not None and now.tzinfo is None:
+            now = now.replace(tzinfo=ts.tzinfo)
+        elif ts.tzinfo is None and now.tzinfo is not None:
+            ts = ts.replace(tzinfo=now.tzinfo)
+        return 0 <= (now - ts).total_seconds() <= max_age
 
     @property
     def mid(self) -> float:

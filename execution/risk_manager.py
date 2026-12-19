@@ -117,7 +117,7 @@ class RiskManager:
             self._lane_win_gross_inr[lane_key] = round(
                 self._lane_win_gross_inr.get(lane_key, 0.0) + gross_win_val, 2
             )
-        else:
+        elif trade.net_pnl_inr < 0:
             self._lane_losses[lane_key] = self._lane_losses.get(lane_key, 0) + 1
             self._lane_loss_inr[lane_key] = round(
                 self._lane_loss_inr.get(lane_key, 0.0) + abs(trade.net_pnl_inr), 2

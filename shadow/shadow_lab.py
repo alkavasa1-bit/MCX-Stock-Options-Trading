@@ -201,6 +201,7 @@ class ShadowStrategyLab:
         quote: m.Quote,
         now: datetime,
         detail: str = "",
+        fallback_delta: Optional[float] = None,
     ) -> Optional[ShadowPosition]:
         self._roll_day(now.date())
         profile = cfg.PROFILES[profile_key]
@@ -211,10 +212,11 @@ class ShadowStrategyLab:
             return None
 
         entry_fill = round(price + profile.entry_slip_ticks * contract.tick_size, 4)
+        default_delta = float(fallback_delta) if fallback_delta is not None else 0.52
         delta_used = (
             abs(quote.delta)
             if (quote.delta is not None and abs(quote.delta) > 0)
-            else 0.55
+            else default_delta
         )
         u_sl_dist = profile.sl_atr_mult * atr_val
         u_sl = (
@@ -273,6 +275,8 @@ class ShadowStrategyLab:
         contract: m.Contract,
         quote: m.Quote,
         now: datetime,
+        *,
+        fallback_delta: Optional[float] = None,
     ) -> Optional[ShadowPosition]:
         """Pillar B: Tracks a live-tick Ghost trade whenever a primary setup is blocked
         by a LIVE filter or risk gate.
@@ -295,6 +299,7 @@ class ShadowStrategyLab:
             quote=quote,
             now=now,
             detail=f"Blocked by {filter_reason}",
+            fallback_delta=fallback_delta,
         )
         if pos is not None:
             self._seen_signals.add(dedupe_key)
@@ -453,7 +458,8 @@ class ShadowStrategyLab:
             pos.peak_bid = conf_pk
             pos.bars_since_peak = 0
         pos.mfe_r = max(pos.mfe_r, (pos.peak_bid - pos.entry_fill) / pos.opt_risk_pts)
-        floor_exit = self._update_shadow_floor(pos, profile, live_bid, be_buf)
+        eval_bid = conf_pk if conf_pk > 0 else pos.peak_bid
+        floor_exit = self._update_shadow_floor(pos, profile, eval_bid, be_buf)
         if floor_exit is not None:
             return self._close_shadow(sid, live_bid, floor_exit, now)
         if opt_micro is not None and (
@@ -525,31 +531,42 @@ class ShadowStrategyLab:
             if pos.symbol != symbol:
                 continue
             q = md.latest_quote(pos.contract.instrument_key)
-            live_bid = (
-                q.bid
-                if (q and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC) and q.bid > 0)
-                else (pos.last_live_bid or pos.entry_fill)
-            )
-            if live_bid <= 0:
+            fresh_px: Optional[float] = None
+            if q and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
+                sized_px = book_price(q, pos.contract, m.OrderSide.SELL, 1)
+                if sized_px is not None and sized_px > 0:
+                    fresh_px = sized_px
+                elif q.bid > 0:
+                    fresh_px = q.bid
+            ref_bid = fresh_px if fresh_px is not None else (pos.last_live_bid or pos.entry_fill)
+            if ref_bid <= 0:
                 continue
             if exits.is_catastrophic_underlying_breach(
                 pos.contract.side, underlying_ltp, pos.underlying_entry, pos.underlying_sl
             ):
-                closed_recs.append(
-                    self._close_shadow(sid, live_bid, "EXIT_UNDERLYING_SL", now)
-                )
+                if fresh_px is not None:
+                    closed_recs.append(
+                        self._close_shadow(sid, fresh_px, "EXIT_UNDERLYING_SL", now)
+                    )
+                else:
+                    pos.pending_exit_reason = "EXIT_UNDERLYING_SL"
+                    self.persist_state()
                 continue
             u_breached = (
                 pos.contract.side == m.Side.CE and underlying_ltp <= pos.underlying_sl
             ) or (
                 pos.contract.side == m.Side.PE and underlying_ltp >= pos.underlying_sl
             )
-            if pos.active_rung == 0 and u_breached and live_bid < pos.entry_fill:
+            if pos.active_rung == 0 and u_breached and ref_bid < pos.entry_fill:
                 pos.u_sl_breach_ticks += 1
                 if pos.u_sl_breach_ticks >= 2:
-                    closed_recs.append(
-                        self._close_shadow(sid, live_bid, "EXIT_UNDERLYING_SL", now)
-                    )
+                    if fresh_px is not None:
+                        closed_recs.append(
+                            self._close_shadow(sid, fresh_px, "EXIT_UNDERLYING_SL", now)
+                        )
+                    else:
+                        pos.pending_exit_reason = "EXIT_UNDERLYING_SL"
+                        self.persist_state()
             else:
                 pos.u_sl_breach_ticks = 0
         return closed_recs
@@ -590,7 +607,7 @@ class ShadowStrategyLab:
         shadow_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         closed_recs: List[Dict[str, Any]] = []
-        if live_bid <= 0:
+        if live_bid < 0:
             return closed_recs
         for sid, pos in list(self.open_shadows.items()):
             if shadow_id is not None and sid != shadow_id:
@@ -601,9 +618,14 @@ class ShadowStrategyLab:
             pos.bars_held += 1
             stall_rsn = self._check_shadow_bar_stall(pos, live_bid, profile, live_iv)
             if stall_rsn is not None:
-                closed_recs.append(self._close_shadow(sid, live_bid, stall_rsn, now))
+                if live_bid > 0:
+                    closed_recs.append(self._close_shadow(sid, live_bid, stall_rsn, now))
+                else:
+                    pos.pending_exit_reason = stall_rsn
+                    self.persist_state()
                 continue
-            exits.apply_stagnation_tighten_to_pos(pos, live_bid, profile)
+            if live_bid > 0:
+                exits.apply_stagnation_tighten_to_pos(pos, live_bid, profile)
             if sid in self.open_shadows:
                 self.persist_state()
         return closed_recs

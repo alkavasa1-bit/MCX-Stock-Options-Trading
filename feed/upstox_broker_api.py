@@ -207,18 +207,21 @@ class UpstoxBrokerAPI:
                 else (data if isinstance(data, dict) else {}),
             }
         except urllib.error.HTTPError as exc:
-            if exc.code == 423:
-                return {
-                    "ok": False,
-                    "maintenance_window": True,
-                    "http_status": 423,
-                    "error_code": FUNDS_MAINTENANCE_ERROR_CODE,
-                    "message": (
-                        "Upstox V3 funds API returned HTTP 423 Locked (settlement "
-                        "window)."
-                    ),
-                }
-            raise
+            try:
+                if exc.code == 423:
+                    return {
+                        "ok": False,
+                        "maintenance_window": True,
+                        "http_status": 423,
+                        "error_code": FUNDS_MAINTENANCE_ERROR_CODE,
+                        "message": (
+                            "Upstox V3 funds API returned HTTP 423 Locked (settlement "
+                            "window)."
+                        ),
+                    }
+                raise
+            finally:
+                exc.close()
 
     def get_market_timings(self, date_iso: str) -> Dict[str, Any]:
         """Queries GET /v2/market/timings/{date} for official exchange session windows.

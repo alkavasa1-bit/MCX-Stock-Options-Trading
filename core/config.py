@@ -1,5 +1,5 @@
 """Dynamic SSOT Config Loader & Startup Validator for MCX & NSE Stock Options Desk
-(v4.0).
+(v4.3).
 
 All editable trading parameters live strictly in root `trading_params.py`. This module
 dynamically exposes every constant from `trading_params.py` via `__getattr__` so adding
@@ -161,31 +161,38 @@ def _build_profiles(params_mod: Any = tp) -> Dict[str, AssetProfile]:
 
 PARAMS_LOCK = threading.RLock()
 PROFILES: Dict[str, AssetProfile] = _build_profiles(tp)
-EXECUTION_MODE = (
-    "PAPER"
-    if tp.PAPER_ONLY_LOCK
-    else os.getenv("EXPANSION_EXECUTION_MODE", "PAPER").strip().upper()
-)
+EXECUTION_MODE = "PAPER"
 
 
 def __getattr__(name: str) -> Any:
     """Dynamically expose every uppercase parameter from trading_params.py (zero
     double-wiring).
     """
-    if hasattr(tp, name):
-        return getattr(tp, name)
+    with PARAMS_LOCK:
+        if hasattr(tp, name):
+            return getattr(tp, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def reload_params() -> None:
-    """Reload trading_params.py and rebuild PROFILES / EXECUTION_MODE under PARAMS_LOCK.
-    """
+    """Reload trading_params.py and validate rebuilt PROFILES under PARAMS_LOCK."""
     global PROFILES, EXECUTION_MODE
     with PARAMS_LOCK:
+        prev_profiles = PROFILES
         importlib.reload(tp)
-        PROFILES = _build_profiles(tp)
-        raw_mode = os.getenv("EXPANSION_EXECUTION_MODE", "PAPER").strip().upper()
-        EXECUTION_MODE = "PAPER" if tp.PAPER_ONLY_LOCK else raw_mode
+        new_profiles = _build_profiles(tp)
+        try:
+            validate_config(
+                profiles=new_profiles,
+                execution_mode="PAPER",
+                check_env_exists=False,
+                params_mod=tp,
+            )
+        except Exception:
+            PROFILES = prev_profiles
+            raise
+        PROFILES = new_profiles
+        EXECUTION_MODE = "PAPER"
 
 
 def filter_action(name: str, profile_key: str = "") -> str:
@@ -249,8 +256,8 @@ def _validate_global_params(
     variants: Dict[str, Dict[str, object]],
     check_env_exists: bool,
 ) -> None:
-    if mode not in ("PAPER", "LIVE"):
-        raise ConfigValidationError(f"Invalid EXECUTION_MODE: {mode}")
+    if mode != "PAPER":
+        raise ConfigValidationError(f"Invalid EXECUTION_MODE: {mode} (paper-only desk)")
     if port == 8500 or not (8501 <= port <= 8999):
         raise ConfigValidationError(
             f"DASHBOARD_PORT must be 8501..8999 (never 8500), got {port}"

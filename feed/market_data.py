@@ -1,6 +1,6 @@
 """Incremental O(1) multi-timeframe bar builder, ignition ER, and orderbook flow
 analytics
-(v4.0).
+(v4.3).
 """
 
 from __future__ import annotations
@@ -8,11 +8,15 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+import logging
+import time
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 from core import clock
 from core import config as cfg
 from core import models as m
+
+log = logging.getLogger("feed.market_data")
 
 
 def _floor_bar_ts(ts: datetime, tf_min: int) -> datetime:
@@ -103,12 +107,13 @@ class MicrostructureSnapshot:
     tbq_tsq_ratio: float = 1.0
     top3_flow_ratio: float = 1.0
     oi: int = 0
-    oi_delta_5m: int = 0
+    oi_delta_5m: Optional[int] = None
     oi_delta_15m: Optional[int] = None
     price_delta_15m: Optional[float] = None
     oi_regime: Optional[str] = None
     iv: Optional[float] = None
     iv_delta_5m: float = 0.0
+    iv_5m_ready: bool = False
 
 
 class _MicroTracker:
@@ -231,7 +236,7 @@ class _MicroTracker:
         self._prune_window(self._oi_win, ts_s - 300.0)
         self._prune_window(self._iv_win, ts_s - 300.0)
         self._prune_window(self._oi_win_15m, ts_s - 900.0)
-        self._prune_window(self._px_win_15m, ts_s - 900.0)
+        self._prune_window(self._px_win_15m, trade_ts_s - 900.0)
 
     def price_ago(
         self,
@@ -276,10 +281,10 @@ class _MicroTracker:
             (sum(self._skew_win) / len(self._skew_win)) if self._skew_win else 0.0
         )
         oi_d5 = (
-            (self._oi_win[-1][1] - self._oi_win[0][1])
+            int(self._oi_win[-1][1] - self._oi_win[0][1])
             if len(self._oi_win) >= 2
             and (self._oi_win[-1][0] - self._oi_win[0][0]) >= 60.0
-            else 0
+            else None
         )
         oi_d15 = (
             int(self._oi_win_15m[-1][1] - self._oi_win_15m[0][1])
@@ -294,12 +299,11 @@ class _MicroTracker:
             else None
         )
         oi_reg = classify_oi_regime(px_d15, oi_d15)
-        iv_d5 = (
-            (self._iv_win[-1][1] - self._iv_win[0][1])
-            if len(self._iv_win) >= 2
+        iv_5m_ready = (
+            len(self._iv_win) >= 2
             and (self._iv_win[-1][0] - self._iv_win[0][0]) >= 60.0
-            else 0.0
         )
+        iv_d5 = (self._iv_win[-1][1] - self._iv_win[0][1]) if iv_5m_ready else 0.0
         return MicrostructureSnapshot(
             instrument_key=self.instrument_key,
             ticks_seen=self.ticks_seen,
@@ -313,12 +317,13 @@ class _MicroTracker:
             tbq_tsq_ratio=round(self.last_tbq_tsq, 3),
             top3_flow_ratio=round(self.last_top3_flow, 3),
             oi=self.last_oi,
-            oi_delta_5m=int(oi_d5),
+            oi_delta_5m=oi_d5,
             oi_delta_15m=oi_d15,
             price_delta_15m=px_d15,
             oi_regime=oi_reg,
             iv=round(self.last_iv, 4) if self.last_iv is not None else None,
             iv_delta_5m=round(iv_d5, 4),
+            iv_5m_ready=iv_5m_ready,
         )
 
 
@@ -544,6 +549,8 @@ class MarketDataStore:
         self._daily_levels: Dict[str, Tuple[float, float, float, float]] = {}
         self._micro: Dict[str, _MicroTracker] = {}
         self._prev_ts_before_jump: Dict[str, datetime] = {}
+        self.dropped_future_ticks: int = 0
+        self._last_future_tick_log_m: float = 0.0
 
     def ensure_series(
         self, instrument_key: str, tf_min: int, ema_fast: int = 9, ema_slow: int = 21
@@ -684,7 +691,18 @@ class MarketDataStore:
         """Updates live quote, microstructure tracker (preserving OFI/CVD on reconnect
         snapshots), and bar series.
         """
-        if (clock.to_ist(quote.ts) - clock.now_ist()).total_seconds() > 10.0:
+        future_skew = (clock.to_ist(quote.ts) - clock.now_ist()).total_seconds()
+        if future_skew > 10.0:
+            self.dropped_future_ticks += 1
+            now_m = time.monotonic()
+            if (now_m - self._last_future_tick_log_m) >= 60.0:
+                self._last_future_tick_log_m = now_m
+                log.warning(
+                    "Dropped future-timestamped tick for %s (skew=+%.1fs, total=%d)",
+                    quote.instrument_key,
+                    future_skew,
+                    self.dropped_future_ticks,
+                )
             return []
         prev = self.quotes.get(quote.instrument_key)
         if not self._accept_tick_timestamp(quote, prev):

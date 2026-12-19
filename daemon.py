@@ -1,6 +1,5 @@
-"""Isolated Asyncio Supervisor for MCX Energy & NSE Top-10 Single-Stock Options (v4.0
-Paper
-+ 3-Pillar Shadow Lab).
+"""Isolated Asyncio Supervisor for MCX Energy & NSE Top-10 Single-Stock Options (v4.3
+Paper + 3-Pillar Shadow Lab).
 """
 
 from __future__ import annotations
@@ -305,16 +304,17 @@ class ExpansionDaemon:
         send_desktop_alert(title, msg, level=lvl)
 
     def _priority_instrument_keys(self) -> Set[str]:
-        """Returns contract keys of all currently open primary, pending pullback, and
-        shadow positions so their ticks are never dropped.
+        """Returns contract keys of all currently open primary and shadow positions so
+        their ticks are never dropped.
         """
-        keys: Set[str] = set()
-        for p in list(self.positions.open_positions.values()):
-            keys.add(p.contract.instrument_key)
-        for sp in list(self.shadow_lab.open_shadows.values()):
-            keys.add(sp.contract.instrument_key)
-        keys.update(self.shadow.active_contract_keys())
-        return keys
+        with self._state_lock:
+            keys: Set[str] = set()
+            for p in list(self.positions.open_positions.values()):
+                keys.add(p.contract.instrument_key)
+            for sp in list(self.shadow_lab.open_shadows.values()):
+                keys.add(sp.contract.instrument_key)
+            keys.update(self.shadow.active_contract_keys())
+            return keys
 
     def toggle_lane_pause(self, lane_key: str, paused: bool) -> Dict[str, Any]:
         """Soft-pauses or resumes new entries for a specific lane while keeping open
@@ -388,69 +388,74 @@ class ExpansionDaemon:
     def update_feed_pause_guard(self, now: Optional[datetime] = None) -> bool:
         """30-second feed-down auto-pause / auto-resume circuit breaker."""
         dt = now or clock.now_ist()
-        # Skip pre-open warmup (08:55-08:59 IST) before live exchange ticks begin at
-        # 09:00.
-        if self._bootstrapping or not is_any_market_open(dt) or clock.hhmm(dt) < 900:
-            self.feed_paused = False
-            self.feed_paused_reason = ""
-            self._feed_down_since = None
-            self._feed_alert_sent = False
-            return False
+        with self._state_lock:
+            # Skip pre-open warmup (08:55-08:59 IST) before live exchange ticks begin at
+            # 09:00.
+            if (
+                self._bootstrapping
+                or not is_any_market_open(dt)
+                or clock.hhmm(dt) < 900
+            ):
+                self.feed_paused = False
+                self.feed_paused_reason = ""
+                self._feed_down_since = None
+                self._feed_alert_sent = False
+                return False
 
-        tick_age = (
-            (dt - self.feed.last_tick_ts).total_seconds()
-            if self.feed.last_tick_ts
-            else 999.0
-        )
-        unhealthy = (not self.feed.connected) or (tick_age > cfg.FEED_PAUSE_SEC)
-
-        if unhealthy:
-            if self._feed_down_since is None:
-                self._feed_down_since = dt
-            down_sec = (dt - self._feed_down_since).total_seconds()
-            stale_while_connected = (
-                self.feed.connected
-                and self.feed.last_tick_ts is not None
-                and tick_age > cfg.FEED_PAUSE_SEC
+            tick_age = (
+                (dt - self.feed.last_tick_ts).total_seconds()
+                if self.feed.last_tick_ts
+                else 999.0
             )
-            if down_sec >= cfg.FEED_PAUSE_SEC or stale_while_connected:
-                if not self.feed_paused:
-                    self.feed_paused = True
-                    self.feed_paused_reason = (
-                        f"WS_DISCONNECTED ({down_sec:.0f}s)"
-                        if not self.feed.connected
-                        else f"FEED_STALE ({tick_age:.0f}s)"
-                    )
-                    log.warning(
-                        "FEED CIRCUIT BREAKER ARMED: %s — pausing new entries",
-                        self.feed_paused_reason,
-                    )
-                    if not self._feed_alert_sent:
-                        self._feed_alert_sent = True
-                        send_desktop_alert(
-                            "MCX Paper Feed Paused",
-                            f"Circuit breaker armed: {self.feed_paused_reason}",
-                            level="WARNING",
-                        )
-        else:
-            if self.feed_paused:
-                log.info(
-                    "FEED CIRCUIT BREAKER CLEARED: fresh ticks resumed — auto-resuming "
-                    "entries"
+            unhealthy = (not self.feed.connected) or (tick_age > cfg.FEED_PAUSE_SEC)
+
+            if unhealthy:
+                if self._feed_down_since is None:
+                    self._feed_down_since = dt
+                down_sec = (dt - self._feed_down_since).total_seconds()
+                stale_while_connected = (
+                    self.feed.connected
+                    and self.feed.last_tick_ts is not None
+                    and tick_age > cfg.FEED_PAUSE_SEC
                 )
-                if self._bootstrap_needs_retry:
-                    self._bootstrap_last_attempt_mono = 0.0
-                if self._feed_alert_sent:
-                    self._feed_alert_sent = False
-                    send_desktop_alert(
-                        "MCX Paper Feed Resumed",
-                        "Fresh ticks resumed; entries auto-resumed.",
-                        level="INFO",
+                if down_sec >= cfg.FEED_PAUSE_SEC or stale_while_connected:
+                    if not self.feed_paused:
+                        self.feed_paused = True
+                        self.feed_paused_reason = (
+                            f"WS_DISCONNECTED ({down_sec:.0f}s)"
+                            if not self.feed.connected
+                            else f"FEED_STALE ({tick_age:.0f}s)"
+                        )
+                        log.warning(
+                            "FEED CIRCUIT BREAKER ARMED: %s — pausing new entries",
+                            self.feed_paused_reason,
+                        )
+                        if not self._feed_alert_sent:
+                            self._feed_alert_sent = True
+                            send_desktop_alert(
+                                "MCX Paper Feed Paused",
+                                f"Circuit breaker armed: {self.feed_paused_reason}",
+                                level="WARNING",
+                            )
+            else:
+                if self.feed_paused:
+                    log.info(
+                        "FEED CIRCUIT BREAKER CLEARED: fresh ticks resumed — auto-resuming "
+                        "entries"
                     )
-            self.feed_paused = False
-            self.feed_paused_reason = ""
-            self._feed_down_since = None
-        return self.feed_paused
+                    if self._bootstrap_needs_retry:
+                        self._bootstrap_last_attempt_mono = 0.0
+                    if self._feed_alert_sent:
+                        self._feed_alert_sent = False
+                        send_desktop_alert(
+                            "MCX Paper Feed Resumed",
+                            "Fresh ticks resumed; entries auto-resumed.",
+                            level="INFO",
+                        )
+                self.feed_paused = False
+                self.feed_paused_reason = ""
+                self._feed_down_since = None
+            return self.feed_paused
 
     def write_daily_summary(self, now: Optional[datetime] = None) -> Path:
         """Writes an end-of-day JSON snapshot of primary paper KPIs + 3-pillar Shadow
@@ -889,8 +894,8 @@ class ExpansionDaemon:
                     "tape_delta_60s": 0.0
                     if market_closed
                     else round(umicro.tape_delta_60s, 0),
-                    "oi_delta_5m": 0.0
-                    if market_closed
+                    "oi_delta_5m": None
+                    if (market_closed or fmicro.oi_delta_5m is None)
                     else round(fmicro.oi_delta_5m, 0),
                     "fut_oi_delta_15m": None if market_closed else fmicro.oi_delta_15m,
                     "oi_regime": None if market_closed else fmicro.oi_regime,
@@ -1532,9 +1537,10 @@ class ExpansionDaemon:
             self._last_5m_eval_bucket[tid] = bucket
             pos.last_5m_eval_bucket_iso = bucket_iso
             q = self.md.latest_quote(pos.contract.instrument_key)
-            live_bid = (
-                q.bid if (q and q.bid > 0) else (pos.last_live_bid or pos.entry_fill)
-            )
+            if q is not None and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
+                live_bid = q.bid if q.bid > 0 else 0.0
+            else:
+                live_bid = pos.last_live_bid or pos.entry_fill
             live_iv = self.md.microstructure(pos.contract.instrument_key).iv
             rsn = self.positions.on_5m_bar_close(tid, live_bid, live_iv=live_iv)
             if rsn:
@@ -1551,16 +1557,14 @@ class ExpansionDaemon:
             self._last_5m_eval_bucket[sid] = bucket
             sp.last_5m_eval_bucket_iso = bucket_iso
             q = self.md.latest_quote(sp.contract.instrument_key)
-            s_bid = (
-                q.bid
-                if (q and q.bid > 0)
-                else (
-                    (book_price(q, sp.contract, m.OrderSide.SELL, 1) if q else None)
-                    or (q.ltp if (q and q.ltp > 0) else None)
-                    or sp.last_live_bid
-                    or sp.entry_fill
+            if q is not None and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
+                s_bid = (
+                    q.bid
+                    if q.bid > 0
+                    else (book_price(q, sp.contract, m.OrderSide.SELL, 1) or 0.0)
                 )
-            )
+            else:
+                s_bid = sp.last_live_bid or sp.entry_fill
             live_iv = self.md.microstructure(sp.contract.instrument_key).iv
             closed_sh = self.shadow_lab.on_5m_bar_close(
                 sp.contract.instrument_key, s_bid, now, live_iv=live_iv, shadow_id=sid
@@ -1705,7 +1709,7 @@ class ExpansionDaemon:
             return
         for opt_side in (m.Side.CE, m.Side.PE):
             for oc in self.resolver.resolve_strike_band(
-                u_sym, quote.ltp, opt_side, u_exp, width=1
+                u_sym, quote.ltp, opt_side, u_exp, width=2
             ):
                 if oc is not None and oc.instrument_key not in self._subscribed_keys:
                     self._subscribed_keys.add(oc.instrument_key)
@@ -1744,11 +1748,44 @@ class ExpansionDaemon:
     ) -> bool:
         q = self.md.latest_quote(sig.contract.instrument_key)
         if q is None:
+            self.strategy._emit(
+                m.DecisionEvent(
+                    now,
+                    sig.lane,
+                    sig.symbol,
+                    sig.bar_ts,
+                    m.DecisionStatus.INVALIDATED_PRE_EXEC,
+                    "NO_OPTION_QUOTE",
+                    detail=f"{sig.contract.trading_symbol} lots={lots}",
+                    signal_id=sig.signal_id,
+                    shadow_tags=sig.shadow_tags,
+                )
+            )
             return False
+        eff_lots = max(1, int(lots))
+        if q.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
+            while (
+                eff_lots > 1
+                and book_price(q, sig.contract, m.OrderSide.BUY, eff_lots) is None
+            ):
+                eff_lots -= 1
         ok_margin, broker_telemetry = self.check_pre_trade_margin_and_greeks(
-            sig, prof, lots, now=now
+            sig, prof, eff_lots, now=now
         )
         if not ok_margin:
+            self.strategy._emit(
+                m.DecisionEvent(
+                    now,
+                    sig.lane,
+                    sig.symbol,
+                    sig.bar_ts,
+                    m.DecisionStatus.INVALIDATED_PRE_EXEC,
+                    "MARGIN_SHORTFALL",
+                    detail=f"{sig.contract.trading_symbol} lots={eff_lots}",
+                    signal_id=sig.signal_id,
+                    shadow_tags=sig.shadow_tags,
+                )
+            )
             return False
         fill = self.execution.submit_paper_order(
             lane=sig.lane,
@@ -1756,13 +1793,31 @@ class ExpansionDaemon:
             symbol=sig.symbol,
             contract=sig.contract,
             order_side=m.OrderSide.BUY,
-            lots=lots,
+            lots=eff_lots,
             quote=q,
             now=now,
         )
         if not fill.filled_lots:
+            self.strategy._emit(
+                m.DecisionEvent(
+                    now,
+                    sig.lane,
+                    sig.symbol,
+                    sig.bar_ts,
+                    m.DecisionStatus.INVALIDATED_PRE_EXEC,
+                    "REJECTED_EXECUTION",
+                    detail=(
+                        f"{sig.contract.trading_symbol} req_lots={lots} "
+                        f"eff_lots={eff_lots}"
+                    ),
+                    signal_id=sig.signal_id,
+                    shadow_tags=sig.shadow_tags,
+                )
+            )
             return False
         extra_tel: Dict[str, Any] = {"fill_mode": fill_mode}
+        if eff_lots < lots:
+            extra_tel["downsized_from_lots"] = int(lots)
         extra_tel.update(broker_telemetry)
         self.positions.open_position(sig, fill, extra_telemetry=extra_tel)
         self.md.ensure_series(sig.contract.instrument_key, 5)
@@ -1787,16 +1842,44 @@ class ExpansionDaemon:
     def _handle_closed_underlying_bar(
         self, bar: m.Bar, now: datetime, sub_to_add: List[str]
     ) -> None:
-        close_age = (
-            now - bar.ts - timedelta(minutes=bar.timeframe_min)
-        ).total_seconds()
-        if not 0 <= close_age <= cfg.MAX_FEED_AGE_SEC:
-            return
         prof_key, sym = self._underlying_map[bar.instrument_key]
         prof = cfg.PROFILES[prof_key]
         if bar.timeframe_min != prof.signal_timeframe_min:
             return
+        close_age = (
+            now - bar.ts - timedelta(minutes=bar.timeframe_min)
+        ).total_seconds()
+        if close_age < 0:
+            return
         self._subscribe_bar_strikes(sym, prof, bar.close, now, sub_to_add)
+        if close_age > cfg.MAX_FEED_AGE_SEC:
+            self.strategy._emit(
+                m.DecisionEvent(
+                    now,
+                    m.Lane(prof.lane),
+                    sym,
+                    bar.ts,
+                    m.DecisionStatus.REJECTED_ELIGIBILITY,
+                    "BAR_CLOSE_LATE",
+                    detail=f"close_age={close_age:.1f}s>{cfg.MAX_FEED_AGE_SEC:.1f}s",
+                )
+            )
+            arm_grace_sec = min(120.0, float(bar.timeframe_min) * 30.0)
+            if (
+                close_age <= arm_grace_sec
+                and bool(getattr(cfg, "ARMED_INTRABAR_ENABLED", True))
+            ):
+                self.strategy.arm_from_closed_bar(
+                    profile_key=prof_key,
+                    symbol=sym,
+                    underlying_key=bar.instrument_key,
+                    bar=bar,
+                    now=now,
+                    ws_connected=self.feed.connected,
+                    last_tick_ts=self.feed.last_tick_ts,
+                    feed_paused=self.feed_paused,
+                )
+            return
 
         _ev, sig, verdict = self.strategy.evaluate_bar_close(
             profile_key=prof_key,
@@ -1823,18 +1906,6 @@ class ExpansionDaemon:
                     last_tick_ts=self.feed.last_tick_ts,
                     feed_paused=self.feed_paused,
                 )
-            return
-        if sig.setup_reason.startswith("INTRABAR_"):
-            filled = self._execute_immediate_paper_entry(
-                sig,
-                prof,
-                verdict.lots,
-                now,
-                sub_to_add,
-                fill_mode="IMMEDIATE_INTRABAR",
-            )
-            if filled:
-                self.strategy.confirm_signal_executed(sig.signal_id)
             return
         filled = self._execute_immediate_paper_entry(
             sig, prof, verdict.lots, now, sub_to_add, fill_mode="IMMEDIATE"
@@ -1977,7 +2048,12 @@ class ExpansionDaemon:
         self.shadow_lab.check_clock_exits(self.md, now)
         self.shadow.check_clock_exits(self.md, now)
 
-        nse_eod_hm = cfg.PROFILES["NSE_STOCK"].eod_flatten_hhmm_summer
+        nse_prof = cfg.PROFILES["NSE_STOCK"]
+        nse_eod_hm = (
+            nse_prof.eod_flatten_hhmm_summer
+            if clock.is_us_dst(now)
+            else nse_prof.eod_flatten_hhmm_winter
+        )
         if hm >= nse_eod_hm and self._nse_shadow_flattened_day != today_iso:
             for tid, pos in list(self.positions.open_positions.items()):
                 if pos.lane == m.Lane.NSE_STOCKS:
@@ -1985,14 +2061,8 @@ class ExpansionDaemon:
                         tid,
                         "EXIT_EOD",
                         now,
-                        force_mark=bool(cfg.PAPER_ONLY_LOCK),
+                        force_mark=True,
                     )
-                    if not cfg.PAPER_ONLY_LOCK and tid in self.positions.open_positions:
-                        send_desktop_alert(
-                            "NSE EOD Primary Position Still Open",
-                            f"{pos.symbol} {pos.contract.trading_symbol} could not close at {nse_eod_hm} IST in LIVE mode",
-                            level="CRITICAL",
-                        )
             n_nse = self.shadow_lab.flatten_all(
                 "EXIT_EOD", self.md, now, lane_filter=m.Lane.NSE_STOCKS, force_mark=True
             )
@@ -2012,8 +2082,15 @@ class ExpansionDaemon:
             hm >= mcx_eod_flatten_hhmm(now)
             and self._mcx_shadow_flattened_day != today_iso
         ):
-            n_mcx = self.shadow_lab.flatten_all("EXIT_EOD", self.md, now)
-            n_mcx_pv = self.shadow.flatten_all("EXIT_EOD", self.md, now)
+            mcx_lanes = (m.Lane.MCX_CRUDE, m.Lane.MCX_NATGAS)
+            n_mcx = sum(
+                self.shadow_lab.flatten_all("EXIT_EOD", self.md, now, lane_filter=ln)
+                for ln in mcx_lanes
+            )
+            n_mcx_pv = sum(
+                self.shadow.flatten_all("EXIT_EOD", self.md, now, lane_filter=ln)
+                for ln in mcx_lanes
+            )
             self._mcx_shadow_flattened_day = today_iso
             if n_mcx or n_mcx_pv:
                 log.info(
@@ -2279,7 +2356,7 @@ def main() -> None:
                 relaunch_cmd = (
                     f"for _ in $(seq 1 40); do kill -0 {old_pid} 2>/dev/null || break; "
                     "sleep 0.2; done; "
-                    f"sleep 0.5; cd {pkg_dir} && EXPANSION_EXECUTION_MODE=PAPER "
+                    f"sleep 0.5; cd {pkg_dir} && "
                     f"TITANIUM_ENV_FILE={env_file} TITANIUM_DATA_DIR={data_dir} "
                     f"PYTHONDONTWRITEBYTECODE=1 "
                     f"exec {py_exec} {daemon_script} >> {log_file} 2>&1"

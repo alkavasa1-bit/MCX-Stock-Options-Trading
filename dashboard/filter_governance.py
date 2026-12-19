@@ -1,5 +1,5 @@
 """
-dashboard/filter_governance.py — Clean v4.0 Filter Governance, 6-Gate Promotion Scorer,
+dashboard/filter_governance.py — Clean v4.3 Filter Governance, 6-Gate Promotion Scorer,
 Per-Lane Override Support, Single-Slot Sequential Experiment Lock & Alert Engine.
 
 Design principles:
@@ -8,8 +8,7 @@ Design principles:
 (trades.jsonl)
    carrying that shadow tag, excluding trades already blocked by currently-LIVE filters.
 3. Candidates are stratified by (filter, lane, entry_path) so a filter that hurts
-Ignition
-   or one lane never blindly kills profitable DONCHIAN_5M continuations or another lane.
+   one lane never blindly kills profitable DONCHIAN_5M continuations or another lane.
 4. At most ONE active filter experiment is allowed per lane (or 1 global) at a time.
 5. Active experiments track post-start ghosts and automatically signal Early Abort
 (Revert),
@@ -627,12 +626,6 @@ def _score_shadow_candidate(
         if total_pool > 0
         else 0.0
     )
-    ign_s = _summarize_rows(
-        [t for t in tagged if str(t.get("setup_reason") or "") == "OFI_IGNITION"]
-    )
-    bar_s = _summarize_rows(
-        [t for t in tagged if str(t.get("setup_reason") or "") != "OFI_IGNITION"]
-    )
     don_s = _summarize_rows(
         [t for t in tagged if str(t.get("setup_reason") or "").startswith("DONCHIAN")]
     )
@@ -665,15 +658,10 @@ def _score_shadow_candidate(
             str(t.get("trade_id") or "") for t in tagged if t.get("trade_id")
         },
         "by_path": {
-            "IGNITION": {
-                "trades": ign_s["trades"],
-                "net_pnl_inr": ign_s["net_pnl_inr"],
-                "avg_r": ign_s["avg_r"],
-            },
             "BAR_CLOSE": {
-                "trades": bar_s["trades"],
-                "net_pnl_inr": bar_s["net_pnl_inr"],
-                "avg_r": bar_s["avg_r"],
+                "trades": stats["trades"],
+                "net_pnl_inr": stats["net_pnl_inr"],
+                "avg_r": stats["avg_r"],
             },
             "DONCHIAN": {
                 "trades": don_s["trades"],
@@ -1273,17 +1261,16 @@ def _build_live_filter_cards_and_alerts(
                 action="KEEP",
                 subject=human_f,
                 fname=fn,
-                tag="",
                 rule_summary=f"Keep FILTER_ACTION[{fn}] ({human_f}) in LIVE mode.",
                 confidence=f"{cur_ver} Verified ({row['trades']} blocked)",
                 sample_n=row["trades"],
                 est_impact_inr=round(abs(row["net_pnl_inr"]), 2),
                 impact_label="Saved",
-                headline= (
+                headline=(
                     f"Keep {human_f} active — saved ₹{abs(row['net_pnl_inr']):,.0f} "
                     f"({cur_ver})"
                 ),
-                detail= (
+                detail=(
                     f"Blocked {row['trades']} {cur_ver} setups averaging "
                     f"{row['avg_r']:+.2f}R. No change needed."
                 ),
@@ -1298,7 +1285,6 @@ def _build_live_filter_cards_and_alerts(
                 ],
                 cta_label="Open Filter Settings",
             )
-            card.pop("target_tag", None)
             cards.append(card)
         elif (
             row["trades"] >= MIN_SAMPLE_TRADES
@@ -1313,18 +1299,17 @@ def _build_live_filter_cards_and_alerts(
                 action="CHANGE",
                 subject=human_f,
                 fname=fn,
-                tag="",
                 rule_summary=(
                     f"Switch FILTER_ACTION[{fn}] ({human_f}) from LIVE to SHADOW."
                 ),
                 confidence=f"{cur_ver} Verified ({row['trades']} blocked)",
                 sample_n=row["trades"],
                 est_impact_inr=round(row["net_pnl_inr"], 2),
-                headline= (
+                headline=(
                     f"Switch {human_f} from LIVE to SHADOW "
                     f"(+₹{row['net_pnl_inr']:,.0f} missed)"
                 ),
-                detail= (
+                detail=(
                     f"Blocked {row['trades']} {cur_ver} setups averaging "
                     f"{row['avg_r']:+.2f}R. Move to SHADOW to stop blocking winners."
                 ),
@@ -1340,7 +1325,6 @@ def _build_live_filter_cards_and_alerts(
                 cta_label="Edit Filter Mode",
                 extra={"alert_id": alert_id},
             )
-            card.pop("target_tag", None)
             cards.append(card)
             alerts.append(
                 {

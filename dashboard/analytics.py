@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core import clock
 from core import config as cfg
+from core.io_utils import atomic_write_text
 
 log = logging.getLogger(__name__)
 
@@ -172,7 +173,7 @@ def _compute_group_kpis(
             gross_win_inr += net
             win_gross_pnl_inr += gross if gross > 0 else (net + chg)
             win_r_sum += nr
-        else:
+        elif net < 0:
             losses += 1
             gross_loss_inr += abs(net)
             loss_r_sum += nr
@@ -593,7 +594,7 @@ def build_filter_advisor_card(
     action: str,
     subject: str,
     fname: str,
-    tag: str,
+    tag: str = "",
     rule_summary: str,
     confidence: str,
     sample_n: int,
@@ -616,7 +617,6 @@ def build_filter_advisor_card(
         "lane": "",
         "target_profile": "",
         "target_filter": fname,
-        "target_tag": tag,
         "target_fields": [fname],
         "rule_summary": rule_summary,
         "confidence": confidence,
@@ -630,6 +630,8 @@ def build_filter_advisor_card(
         "cta_tab": "settings",
         "workbench_section": "filters",
     }
+    if tag:
+        card["target_tag"] = tag
     if impact_label:
         card["impact_label"] = impact_label
     if extra:
@@ -1370,23 +1372,13 @@ def generate_daily_quant_brief(
 
     if decisions:
         queued = sum(1 for d in decisions if d.get("status") == "SIGNAL_QUEUED")
-        pb_to = sum(
-            1
-            for d in decisions
-            if str(d.get("reason_code", "")).startswith("PULLBACK_")
-        )
         drift_blk = sum(
             1 for d in decisions if d.get("reason_code") == "LOW_PRE_ENTRY_DRIFT"
-        )
-        fill_rate = (
-            f" · Pullback fill rate {(n_day / queued) * 100.0:.1f}%"
-            if queued > 0 and pb_to > 0
-            else ""
         )
         lines.append(
             f"- **Decision Funnel:** **{len(decisions)}** bar evaluations → "
             f"**{queued}** queued signals → **{n_day}** closed trades"
-            f" (pullback cancels: {pb_to}, low-drift blocks: {drift_blk}{fill_rate})."
+            f" (low-drift blocks: {drift_blk})."
         )
 
     if n_day > 0:
@@ -1593,9 +1585,7 @@ def generate_daily_quant_brief(
         f"{dt.strftime('%Y-%m-%d %H:%M:%S')}.*"
     )
     body = "\n".join(lines) + "\n"
-    tmp_path = out_path.with_suffix(".md.tmp")
-    tmp_path.write_text(body, encoding="utf-8")
-    tmp_path.replace(out_path)
+    atomic_write_text(out_path, body)
     return out_path
 
 

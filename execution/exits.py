@@ -254,10 +254,8 @@ def compute_dynamic_microstructure_floor(
         shield_px = round_to_tick(entry_fill + be_buf_pts, tick_size)
         if mfe_r < 0.70 or gain < be_buf_pts:
             return None, prev_floor
-        if (
-            executable_bid is not None
-            and executable_bid > 0
-            and executable_bid < shield_px
+        if executable_bid is not None and (
+            executable_bid <= 0 or executable_bid < shield_px
         ):
             return None, prev_floor
         if shield_px > prev_floor:

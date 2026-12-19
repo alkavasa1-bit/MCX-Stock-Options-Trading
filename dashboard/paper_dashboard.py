@@ -1,5 +1,5 @@
 """Local 6-Tab Interactive Decision-Cockpit Paper Trading Dashboard on 127.0.0.1:8501
-(v4.0).
+(v4.3).
 """
 
 from __future__ import annotations
@@ -2342,7 +2342,12 @@ class _DashboardCtx:
         default_factory=lambda: {"sig": None, "rows": []}
     )
     gov_cache: Dict[str, Any] = field(
-        default_factory=lambda: {"sync_key": "", "alerts": [], "active_experiments": {}}
+        default_factory=lambda: {
+            "sync_key": "",
+            "alerts": [],
+            "active_experiments": {},
+            "degraded": False,
+        }
     )
     state_revision: List[int] = field(default_factory=lambda: [0])
     preview_hashes: Dict[str, float] = field(default_factory=dict)
@@ -2620,10 +2625,11 @@ def _compute_orders_sync_key(
 
 def _refresh_gov_cache(
     ctx: _DashboardCtx, sync_key: str
-) -> Tuple[List[Any], Dict[str, Any]]:
+) -> Tuple[List[Any], Dict[str, Any], bool]:
     with ctx.cache_lock:
         need_gov = ctx.gov_cache.get("sync_key") != sync_key
     if need_gov:
+        degraded = False
         try:
             fg = evaluate_filter_governance(
                 ctx.rdir,
@@ -2632,15 +2638,19 @@ def _refresh_gov_cache(
             )
             alerts = fg.get("alerts") or []
             active_exps = (fg.get("experiments") or {}).get("active") or {}
-        except Exception:
-            alerts, active_exps = [], {}
+        except Exception as exc:
+            log.warning("Filter governance evaluation failed: %s", exc)
+            alerts, active_exps, degraded = [], {}, True
         with ctx.cache_lock:
             ctx.gov_cache["sync_key"] = sync_key
             ctx.gov_cache["alerts"] = alerts
             ctx.gov_cache["active_experiments"] = active_exps
+            ctx.gov_cache["degraded"] = degraded
     with ctx.cache_lock:
-        return (ctx.gov_cache.get("alerts") or []), (
-            ctx.gov_cache.get("active_experiments") or {}
+        return (
+            (ctx.gov_cache.get("alerts") or []),
+            (ctx.gov_cache.get("active_experiments") or {}),
+            bool(ctx.gov_cache.get("degraded", False)),
         )
 
 
@@ -2729,7 +2739,7 @@ def _build_full_state_for_ctx(
         st["orders_sync_key"] = _compute_orders_sync_key(
             ctx.rdir, st.get("open_positions", [])
         )
-        st["filter_alerts"], st["active_experiments"] = _refresh_gov_cache(
+        st["filter_alerts"], st["active_experiments"], gov_degraded = _refresh_gov_cache(
             ctx, sync_key
         )
         meta_ttl = SLOW_META_TTL_IDLE_SEC if is_closed else SLOW_META_TTL_LIVE_SEC
@@ -2773,6 +2783,7 @@ def _build_full_state_for_ctx(
             "experiment_lock_active": bool(st.get("active_experiments")),
             "live_mutation_locked": bool(freeze_active or open_cnt > 0),
             "lock_reasons": lock_reasons,
+            "degraded": gov_degraded,
         }
         st["filter_display"] = dict(FILTER_DISPLAY)
         st["instrument_cards"] = _build_instrument_cards(
@@ -2803,8 +2814,8 @@ def _route_health(ctx: _DashboardCtx):
             "ok": True,
             "pid": os.getpid(),
             "boot_ts": ctx.boot_ts,
-            "execution_mode": st.get("execution_mode", cfg.EXECUTION_MODE),
-            "paper_only_lock": cfg.PAPER_ONLY_LOCK,
+            "execution_mode": "PAPER",
+            "paper_only_lock": True,
             "ws_connected": bool(st.get("ws_connected", False)),
             "feed_state": str(st.get("feed_state", "")),
             "market_closed": bool(st.get("market_closed", False)),
@@ -3447,7 +3458,8 @@ def _route_api_logs(ctx: _DashboardCtx):
             lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[
                 -80:
             ]
-        except Exception:
+        except Exception as exc:
+            log.warning("Failed reading daemon log %s: %s", log_path, exc)
             lines = []
     return jsonify(
         _sanitize_json(
@@ -3636,8 +3648,8 @@ def _standalone_state_provider(rdir: Optional[Path] = None) -> Dict[str, Any]:
         "strategy_version": cfg.STRATEGY_VERSION,
         "checkpoint": cfg.STRATEGY_CHECKPOINT,
         "market_closed": market_closed,
-        "execution_mode": cfg.EXECUTION_MODE,
-        "paper_only_lock": cfg.PAPER_ONLY_LOCK,
+        "execution_mode": "PAPER",
+        "paper_only_lock": True,
         "auto_start_hhmm": cfg.AUTO_START_HHMM,
         "auto_shutdown_enabled": cfg.AUTO_SHUTDOWN_ENABLED,
         "auto_shutdown_hhmm": clock.mcx_shutdown_hhmm(now_ist),

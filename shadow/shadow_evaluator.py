@@ -1,6 +1,5 @@
-"""6-variant counterfactual shadow evaluator powered by shared execution/exits.py math
-(v4.1
-Post-Exit Continuation).
+"""4-variant counterfactual shadow evaluator powered by shared execution/exits.py math
+(v4.3 Post-Exit Continuation).
 """
 
 from __future__ import annotations
@@ -117,12 +116,12 @@ class _PendingExitVariant:
     def is_profit_locked(self) -> bool:
         return self.active_rung >= 1 or self.floor_px > self.cur_sl
 
-    def _update_confirmed_peak(self, bid: float) -> Optional[float]:
+    def _update_confirmed_peak(self, bid: float) -> Tuple[Optional[float], float]:
         prev_b = self.last_live
         conf_pk, self.last_live = exits.confirmed_peak(self.last_live, bid)
         if conf_pk > self.peak:
             self.peak = conf_pk
-        return prev_b
+        return prev_b, conf_pk
 
     def _step_classic_3rung(
         self, bid: float, ts_iso: str, underlying_ltp: float, profile: Any, tick: float
@@ -130,11 +129,12 @@ class _PendingExitVariant:
         prof_ovs = (self.vspec.get("profile_overrides") or {}).get(self.profile_key)
         if isinstance(prof_ovs, dict) and prof_ovs:
             profile = replace(profile, **prof_ovs)
-        prev_b = self._update_confirmed_peak(bid)
+        prev_b, conf_pk = self._update_confirmed_peak(bid)
+        eval_bid = conf_pk if conf_pk > 0 else self.peak
         _, self.cur_sl, self.active_rung, r3_exit = exits.evaluate_classic_three_rung(
             self.entry_fill,
             self.peak,
-            bid,
+            eval_bid,
             self.r_pts,
             self.be_buf_pts,
             tick,
@@ -469,7 +469,9 @@ class ShadowEvaluator:
         for key, pv in list(self.pending_variants.items()):
             if pv.exchange != "MCX_FO" or pv.is_profit_locked():
                 continue
-            if not clock.is_eia_flatten_window(pv.symbol, now):
+            if not clock.is_eia_flatten_window(
+                pv.symbol, now, active_rung=pv.active_rung
+            ):
                 continue
             q = md.latest_quote(pv.contract_key) if md is not None else None
             fresh = bool(q and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC))
@@ -515,7 +517,9 @@ class ShadowEvaluator:
                 continue
             q = md.latest_quote(pv.contract_key) if md is not None else None
             fresh = bool(q and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC))
-            if not fresh:
+            if fresh and q is not None and (q.bid > 0 or q.ltp > 0):
+                bid = q.bid if q.bid > 0 else q.ltp
+            elif force_mark:
                 log.debug(
                     "ShadowEvaluator flatten_all using fallback mark for %s/%s (fresh=%s, force_mark=%s)",
                     pv.trade_id,
@@ -523,15 +527,9 @@ class ShadowEvaluator:
                     fresh,
                     force_mark,
                 )
-            bid = (
-                q.bid
-                if (q is not None and fresh and q.bid > 0)
-                else (
-                    q.ltp
-                    if (q is not None and fresh and q.ltp > 0)
-                    else (pv.last_live or pv.entry_fill)
-                )
-            )
+                bid = pv.last_live or pv.entry_fill
+            else:
+                continue
 
             res = pv.finalize_at_mark(bid, now.isoformat(), reason)
             self._pop_pending(key)

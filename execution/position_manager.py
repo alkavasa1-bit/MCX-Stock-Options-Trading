@@ -155,7 +155,12 @@ def load_open_positions_from_disk(reports_dir: Path) -> Dict[str, m.Position]:
                 setup_reason=str(d.get("setup_reason", "")),
                 pending_exit_reason=str(d.get("pending_exit_reason", "")),
                 last_5m_eval_bucket_iso=str(d.get("last_5m_eval_bucket_iso", "")),
-                tick_trail_complete=False,
+                tick_trail=[
+                    (str(x[0]), float(x[1]), float(x[2]))
+                    for x in (d.get("tick_trail") or [])
+                    if isinstance(x, (list, tuple)) and len(x) >= 3
+                ],
+                tick_trail_complete=bool(d.get("tick_trail_complete", False)),
                 shadow_tags=tuple(d.get("shadow_tags", ())),
                 entry_telemetry=dict(d.get("entry_telemetry") or {}),
             )
@@ -461,6 +466,11 @@ class PositionManager:
             pos.mae_r = min(pos.mae_r, fill_r)
 
         telem = dict(pos.entry_telemetry)
+        struct_r_pts = float(telem.get("structural_risk_pts") or 0.0)
+        if struct_r_pts > 0 and pos.total_units > 0:
+            telem["structural_net_r"] = round(
+                net / max(1.0, struct_r_pts * pos.total_units), 4
+            )
         hold_sec = round(max(0.0, (exit_fill.fill_ts - pos.entry_ts).total_seconds()), 1)
         telem["hold_duration_sec"] = hold_sec
         telem["giveback_r"] = round(max(0.0, pos.mfe_r - net_r), 3)
@@ -573,6 +583,10 @@ class PositionManager:
                 "setup_reason": p.setup_reason,
                 "pending_exit_reason": p.pending_exit_reason,
                 "last_5m_eval_bucket_iso": p.last_5m_eval_bucket_iso,
+                "tick_trail": [list(t) for t in p.tick_trail[-5000:]],
+                "tick_trail_complete": bool(
+                    p.tick_trail_complete and len(p.tick_trail) <= 5000
+                ),
                 "shadow_tags": list(p.shadow_tags),
                 "entry_telemetry": dict(p.entry_telemetry),
             }

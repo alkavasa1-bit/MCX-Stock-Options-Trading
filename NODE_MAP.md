@@ -1,5 +1,5 @@
 # MCX & Stock Options Trading — Architecture, Governance & Node Map
-Updated: 2026-12-19 IST | Active Python modules: 35 | Frontend assets: 4 (`mcx_dashboard.html`, `mcx_helpers.js`, `mcx_dashboard.js`, `mcx_dashboard.css`)
+Updated: 2026-12-20 IST | Active Python modules: 37 (29 production + 8 tests) | Strategy: `v4.3` (4 shadow variants) | Frontend assets: 4 (`mcx_dashboard.html`, `mcx_helpers.js`, `mcx_dashboard.js`, `mcx_dashboard.css`)
 
 > **Single Authoritative Architecture & Dependency Reference:** Read this file first before editing any module, constant, schema, route, or ops script. Do not create a duplicate `ARCHITECTURE.md` or `AGENTS.md` — keep all governance rules, data flows, and cross-file blast-radius contracts unified here.
 
@@ -69,7 +69,7 @@ Whenever you edit a file on the left, **always check and update all correlated f
 - **`core/pricing.py`** — deps: `core`
 - **`daemon.py`** — deps: `core`, `core.io_utils`, `core.pricing`, `dashboard.analytics`, `dashboard.paper_dashboard`, `execution`, `execution.execution_engine`, `execution.position_manager`, `execution.risk_manager`, `feed.candle_fetcher`, `feed.instrument_resolver`, `feed.market_data`, `feed.upstox_broker_api`, `feed.v3_feed`, `shadow.shadow_evaluator`, `shadow.shadow_lab`, `strategy.strategy_engine`
 - **`dashboard/__init__.py`** — deps: none
-- **`dashboard/analytics.py`** — deps: `core`
+- **`dashboard/analytics.py`** — deps: `core`, `core.io_utils`
 - **`dashboard/filter_governance.py`** — deps: `core`, `core.io_utils`, `dashboard.analytics`
 - **`dashboard/paper_dashboard.py`** — deps: `core`, `core.io_utils`, `core.pricing`, `dashboard.analytics`, `dashboard.filter_governance`, `execution`, `execution.position_manager`, `execution.risk_manager`
 - **`execution/__init__.py`** — deps: none
@@ -99,12 +99,12 @@ Whenever you edit a file on the left, **always check and update all correlated f
 - **`ops/install_launchagent.sh`** — validates & bootstraps LaunchAgent
 - **`ops/start_detached.sh`** — detached POSIX fallback launcher / LaunchAgent kickstarter
 
-### Test Modules (6 — 154 `unittest` Cases)
+### Test Modules (8 — 176 `unittest` Cases)
 - `tests/test_config_and_ops.py` (25t)
 - `tests/test_dashboard_and_api.py` (30t)
 - `tests/test_execution_and_risk.py` (44t)
 - `tests/test_feed_and_broker.py` (19t)
 - `tests/test_shadow_and_governance.py` (11t)
 - `tests/test_strategy_and_exits.py` (25t)
-- `tests/test_f1_f27_hardening.py` (10t)
+- `tests/test_f1_f27_hardening.py` (16t)
 - `tests/test_audit_baseline.py` (6t)

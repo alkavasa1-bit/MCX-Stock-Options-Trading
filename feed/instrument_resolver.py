@@ -1,6 +1,5 @@
 """Upstox BOD JSON instrument resolver, per-exchange live holidays, DTE calculator, and
-NSE
-F&O ban/earnings loader (v4.0).
+NSE F&O ban/earnings loader (v4.3).
 """
 
 from __future__ import annotations
@@ -66,9 +65,11 @@ def _parse_expiry(raw_exp: object) -> Optional[date]:
     return None
 
 
-def _normalize_tick_size(raw_tick: Any, default_rs: float) -> float:
+def _normalize_tick_size(
+    raw_tick: Any, default_rs: Optional[float] = None
+) -> Optional[float]:
     """Normalizes Upstox BOD tick_size from paise to rupees (5.0 -> 0.05, 10.0 -> 0.10,
-    100.0 -> 1.00).
+    100.0 -> 1.00). Returns default_rs (None when strict) if missing or non-positive.
     """
     if raw_tick is None:
         return default_rs
@@ -298,13 +299,24 @@ class InstrumentResolver:
             exp = _parse_expiry(row.get("expiry"))
             if not exp:
                 return 0
-            lot = int(row.get("lot_size") or 1)
-            default_tick = (
-                0.05
-                if seg == "NSE_FO"
-                else (1.0 if name.startswith("CRUDEOIL") else 0.10)
-            )
-            tick = _normalize_tick_size(row.get("tick_size"), default_tick)
+            raw_lot = row.get("lot_size")
+            try:
+                lot = int(raw_lot) if raw_lot is not None else 0
+            except (TypeError, ValueError):
+                lot = 0
+            if lot <= 0:
+                log.warning(
+                    "Skipping BOD future %s: missing/invalid lot_size=%r", ikey, raw_lot
+                )
+                return 0
+            tick = _normalize_tick_size(row.get("tick_size"), None)
+            if tick is None or tick <= 0:
+                log.warning(
+                    "Skipping BOD future %s: missing/invalid tick_size=%r",
+                    ikey,
+                    row.get("tick_size"),
+                )
+                return 0
             self._futures_by_sym.setdefault(name, []).append(
                 (exp, ikey, tsym, lot, tick)
             )
@@ -333,9 +345,24 @@ class InstrumentResolver:
         strike = row.get("strike_price")
         if exp is None or strike is None:
             return 0
-        lot = int(row.get("lot_size") or 1)
-        default_opt_tick = 0.10 if sym == "CRUDEOIL" else 0.05
-        tick = _normalize_tick_size(row.get("tick_size"), default_opt_tick)
+        raw_lot = row.get("lot_size")
+        try:
+            lot = int(raw_lot) if raw_lot is not None else 0
+        except (TypeError, ValueError):
+            lot = 0
+        if lot <= 0:
+            log.warning(
+                "Skipping BOD option %s: missing/invalid lot_size=%r", ikey, raw_lot
+            )
+            return 0
+        tick = _normalize_tick_size(row.get("tick_size"), None)
+        if tick is None or tick <= 0:
+            log.warning(
+                "Skipping BOD option %s: missing/invalid tick_size=%r",
+                ikey,
+                row.get("tick_size"),
+            )
+            return 0
         freeze = int(row.get("freeze_quantity") or 0)
         c = m.Contract(
             symbol=sym,

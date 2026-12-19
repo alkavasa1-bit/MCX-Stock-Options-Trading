@@ -16,6 +16,7 @@ from core import models as m
 from core.pricing import (
     compute_opt_risk_pts,
     compute_order_charges,
+    compute_structural_risk_pts,
     round_to_tick,
     shadow_entry_price,
 )
@@ -77,6 +78,7 @@ class StrategyEngine:
         now: datetime,
         contract: Optional[m.Contract] = None,
         quote: Optional[m.Quote] = None,
+        fallback_delta: Optional[float] = None,
     ) -> None:
         """Pillar B hook: spawns a live-tick Ghost trade when a valid setup is blocked
         by a
@@ -86,6 +88,7 @@ class StrategyEngine:
             return
         profile = cfg.PROFILES[profile_key]
         c_use, q_use = contract, quote
+        delta_fb = fallback_delta
         if c_use is None or q_use is None:
             exp = self.resolver.nearest_valid_expiry(
                 symbol, profile.min_dte_trading_days, now.date()
@@ -102,6 +105,7 @@ class StrategyEngine:
                     and shadow_entry_price(profile, cand, q, now) is not None
                 ):
                     c_use, q_use = cand, q
+                    delta_fb = 0.52 if cand == atm else 0.64
                     break
         if c_use is None or q_use is None:
             return
@@ -116,6 +120,7 @@ class StrategyEngine:
             contract=c_use,
             quote=q_use,
             now=now,
+            fallback_delta=delta_fb,
         )
 
     _DIAGNOSTIC_NO_SIGNAL_REASONS = frozenset(
@@ -473,11 +478,11 @@ class StrategyEngine:
         dl: float,
         adx_min: Optional[float] = None,
     ) -> Tuple[Optional[m.Side], str, bool, Optional[Tuple[str, str]]]:
-        adx_min = float(profile.adx_min if adx_min is None else adx_min)
         """Market-first setup routing: evaluates ONLY enabled, non-symbol-blocked
         setups in deterministic priority order so a disabled setup can never suppress
         an eligible setup on the same candle.
         """
+        adx_min = float(profile.adx_min if adx_min is None else adx_min)
         tf = profile.signal_timeframe_min
         pdhl_name = f"PDHL_{tf}M"
         donchian_name = f"DONCHIAN_{tf}M"
@@ -846,7 +851,7 @@ class StrategyEngine:
             raw_foi = f_q.oi if (f_q is not None and f_q.oi > 0) else f_ms.oi
             if raw_foi > 0:
                 fut_oi = int(raw_foi)
-                if f_ms.ticks_seen >= 2:
+                if f_ms.ticks_seen >= 2 and f_ms.oi_delta_5m is not None:
                     fut_oi_delta_5m = int(f_ms.oi_delta_5m)
             fut_oi_delta_15m = f_ms.oi_delta_15m
             oi_regime = f_ms.oi_regime
@@ -864,7 +869,11 @@ class StrategyEngine:
         opt_oi: Optional[int] = int(raw_opt_oi) if raw_opt_oi > 0 else None
         opt_oi_delta_5m: Optional[int] = (
             int(opt_ms.oi_delta_5m)
-            if (opt_oi is not None and opt_ms.ticks_seen >= 2)
+            if (
+                opt_oi is not None
+                and opt_ms.ticks_seen >= 2
+                and opt_ms.oi_delta_5m is not None
+            )
             else None
         )
         opt_iv: Optional[float] = (
@@ -874,7 +883,7 @@ class StrategyEngine:
         )
         opt_iv_delta_5m: Optional[float] = (
             round(opt_ms.iv_delta_5m, 4)
-            if (opt_iv is not None and opt_ms.ticks_seen >= 2)
+            if (opt_iv is not None and opt_ms.ticks_seen >= 2 and opt_ms.iv_5m_ready)
             else None
         )
         rs_vs_nifty = (
@@ -1312,10 +1321,11 @@ class StrategyEngine:
                 None,
             )
 
+        delta_fb = 0.52 if chosen_contract == atm else 0.64
         delta_used = (
             abs(chosen_quote.delta)
             if chosen_quote.delta is not None
-            else (0.52 if chosen_contract == atm else 0.64)
+            else delta_fb
         )
         u_sl_dist = profile.sl_atr_mult * snap.atr14
         u_sl = (bar.close - u_sl_dist) if side == m.Side.CE else (bar.close + u_sl_dist)
@@ -1325,6 +1335,20 @@ class StrategyEngine:
             chosen_quote.ask,
             delta_used,
             u_sl_dist,
+        )
+        structural_risk_pts = compute_structural_risk_pts(
+            chosen_contract.tick_size,
+            delta_used,
+            u_sl_dist,
+        )
+        min_opt_pct = float(getattr(profile, "min_opt_risk_pct", cfg.MIN_OPT_RISK_PCT))
+        min_opt_risk = max(4.0 * chosen_contract.tick_size, min_opt_pct * chosen_quote.ask)
+        max_opt_risk = profile.max_opt_risk_pct * chosen_quote.ask
+        raw_struct = delta_used * u_sl_dist
+        risk_clamp_mode = (
+            "FLOOR"
+            if raw_struct < min_opt_risk
+            else ("CAP" if raw_struct > max_opt_risk else "STRUCTURAL")
         )
 
         entry_telemetry = self._build_entry_telemetry(
@@ -1344,6 +1368,12 @@ class StrategyEngine:
             bar=bar,
         )
         entry_telemetry["u_drift_5m_atr"] = u_drift_5m_atr
+        entry_telemetry["structural_risk_pts"] = structural_risk_pts
+        entry_telemetry["opt_risk_pts"] = opt_risk_pts
+        entry_telemetry["risk_clamp_mode"] = risk_clamp_mode
+        entry_telemetry["structural_1r_inr"] = round(
+            structural_risk_pts * chosen_contract.lot_size, 2
+        )
 
         max_vwap_atr = float(cfg.MAX_ENTRY_VWAP_DIST_ATR)
         max_range_pos = float(cfg.MAX_ENTRY_DAY_RANGE_POS)
@@ -1351,13 +1381,21 @@ class StrategyEngine:
         u_vwap_dist = entry_telemetry.get("u_vwap_dist_atr")
         u_range_pos = entry_telemetry.get("u_day_range_pos")
         opt_drift_r = entry_telemetry.get("opt_drift_5m_r")
+        entry_telemetry["opt_history_ready_5m"] = opt_drift_r is not None
         vwap_extended = (
             u_vwap_dist is not None and float(u_vwap_dist) >= max_vwap_atr
         )
+        drift_extreme = (
+            (opt_drift_r is not None and float(opt_drift_r) >= max_opt_drift_r)
+            or (
+                opt_drift_r is None
+                and u_drift_5m_atr is not None
+                and float(u_drift_5m_atr) >= 1.5 * profile.sl_atr_mult
+            )
+        )
         range_extreme = (
             u_range_pos is not None
-            and opt_drift_r is not None
-            and float(opt_drift_r) >= max_opt_drift_r
+            and drift_extreme
             and (
                 (side == m.Side.CE and float(u_range_pos) >= max_range_pos)
                 or (side == m.Side.PE and float(u_range_pos) <= (1.0 - max_range_pos))
@@ -1383,6 +1421,7 @@ class StrategyEngine:
                 now,
                 contract=chosen_contract,
                 quote=chosen_quote,
+                fallback_delta=delta_fb,
             )
             return (
                 self._emit(
@@ -1407,6 +1446,21 @@ class StrategyEngine:
 
         iv_pre5m_chg_pct = self._compute_iv_pre5m_chg_pct(entry_telemetry)
         entry_telemetry["iv_pre5m_chg_pct"] = iv_pre5m_chg_pct
+        entry_telemetry["opt_iv_ready_5m"] = iv_pre5m_chg_pct is not None
+        warmup_blind_filters: List[str] = []
+        if (
+            opt_drift_r is None
+            and cfg.filter_action("EXHAUSTION_EXTENDED", profile_key) == "LIVE"
+        ):
+            warmup_blind_filters.append("EXHAUSTION_EXTENDED")
+        if (
+            iv_pre5m_chg_pct is None
+            and cfg.filter_action("IV_SPIKE_PRE5M", profile_key) == "LIVE"
+        ):
+            warmup_blind_filters.append("IV_SPIKE_PRE5M")
+        entry_telemetry["filter_warmup_blind"] = bool(warmup_blind_filters)
+        if warmup_blind_filters:
+            entry_telemetry["filter_warmup_blind_list"] = warmup_blind_filters
 
         max_iv_spike_pct = float(cfg.MAX_PRE_ENTRY_IV_SPIKE_5M_PCT)
         opt_micro_skew = entry_telemetry.get("opt_micro_skew")
@@ -1439,6 +1493,7 @@ class StrategyEngine:
                 now,
                 contract=chosen_contract,
                 quote=chosen_quote,
+                fallback_delta=delta_fb,
             )
             return (
                 self._emit(

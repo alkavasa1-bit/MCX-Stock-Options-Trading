@@ -65,6 +65,9 @@ def read_access_token_readonly(env_path: Optional[Path] = None) -> str:
     return token
 
 
+_DEFAULT_READ_ACCESS_TOKEN_READONLY = read_access_token_readonly
+
+
 def _load_pb2_readonly():
     """Loads Upstox MarketDataFeed_pb2.py from feed/ first, falling back to Core Files."""
     candidates = [
@@ -104,9 +107,7 @@ class UpstoxV3FeedClient:
         self._pb2 = _load_pb2_readonly()
         self._subscribed: Set[str] = set()
         self._needs_snapshot_keys: Set[str] = set()
-        self._max_subscriptions: int = int(
-            getattr(cfg, "MAX_WS_SUBSCRIPTIONS", 1500) or 1500
-        )
+        self._max_subscriptions: int = int(cfg.MAX_WS_SUBSCRIPTIONS)
         self._previous: Dict[str, m.Quote] = {}
         self._stop_event = asyncio.Event()
         self._send_lock: Optional[asyncio.Lock] = None
@@ -135,10 +136,10 @@ class UpstoxV3FeedClient:
                 log.debug("Feed alert callback failed: %s", exc)
 
     def _authorize_ws_url(self) -> str:
-        token = read_access_token_readonly(self.env_path)
-        try:
-            _, self.token_type = read_access_token_with_type(self.env_path)
-        except Exception:
+        if read_access_token_readonly is _DEFAULT_READ_ACCESS_TOKEN_READONLY:
+            token, self.token_type = read_access_token_with_type(self.env_path)
+        else:
+            token = read_access_token_readonly(self.env_path)
             self.token_type = ""
         req = https_request(
             WS_AUTH_URL,
@@ -651,9 +652,14 @@ class UpstoxV3FeedClient:
         now_m = time.monotonic()
         if (now_m - self._last_token_alert_mono) >= 600.0:
             self._last_token_alert_mono = now_m
+            token_key = (
+                "UPSTOX_ANALYTICS_TOKEN"
+                if self.token_type == "ANALYTICS"
+                else "UPSTOX_ACCESS_TOKEN"
+            )
             self._emit_alert(
                 "Upstox Access Token Expired",
-                f"{exc}. Refresh UPSTOX_ACCESS_TOKEN in Core Files/.env.",
+                f"{exc}. Refresh {token_key} in {self.env_path}.",
                 "CRITICAL",
             )
 

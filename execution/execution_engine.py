@@ -1,4 +1,4 @@
-"""Paper/Live order state machine."""
+"""Paper-only order state machine."""
 
 from __future__ import annotations
 
@@ -23,12 +23,10 @@ class ExecutionEngine:
         self,
         reports_dir: Optional[Path] = None,
         execution_mode: Optional[str] = None,
-        broker_api: Optional[object] = None,
     ) -> None:
         self.reports_dir = reports_dir or cfg.REPORTS_DIR
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         self.execution_mode = (execution_mode or cfg.EXECUTION_MODE).upper()
-        self.broker_api = broker_api
         self.orders: Dict[str, m.Order] = {}
 
     def prune_old_orders(self, keep_date: date) -> int:
@@ -80,9 +78,9 @@ class ExecutionEngine:
         """Executes a realistic 5-depth paper fill against live Ask/Bid + configured
         slippage ticks.
         """
-        if self.execution_mode != "PAPER" and not profile.paper_only:
+        if self.execution_mode != "PAPER":
             raise RuntimeError(
-                "Live V3 order routing is disabled in Phase 1 PAPER build."
+                "Live order routing is disabled — paper-only desk."
             )
 
         oid = f"PAPER_{uuid.uuid4().hex[:10].upper()}"

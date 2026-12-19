@@ -13,8 +13,9 @@ from unittest.mock import patch
 from core import clock
 from core import config as cfg
 from core import models as m
-from core.pricing import book_price, compute_opt_risk_pts
+from core.pricing import (book_price, compute_opt_risk_pts, compute_structural_risk_pts)
 from daemon import ExpansionDaemon
+from dashboard.analytics import _compute_group_kpis
 from execution import exits
 from execution.position_manager import PositionManager
 from execution.risk_manager import RiskManager
@@ -325,6 +326,222 @@ class TestF1ToF27Hardening(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ev = ShadowEvaluator(reports_dir=Path(td))
             self.assertFalse(ev.has_pending_for("NSE_FO|NONE"))
+
+    def test_savant_q3_ofi_shield_blocks_zero_executable_bid(self) -> None:
+        stg, sl = exits.compute_dynamic_microstructure_floor(
+            entry_fill=100.0,
+            confirmed_peak_bid=108.0,
+            be_buf_pts=2.0,
+            tick_size=0.05,
+            active_rung=0,
+            prev_floor=90.0,
+            ofi_z=-2.5,
+            micro_skew_avg=-0.30,
+            top3_flow_ratio=0.40,
+            mfe_r=0.80,
+            executable_bid=0.0,
+        )
+        self.assertIsNone(stg)
+        self.assertEqual(sl, 90.0)
+
+    def test_savant_a1_shadow_rung3_requires_two_tick_confirm(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lab = ShadowStrategyLab(reports_dir=Path(td))
+            c = m.Contract(
+                "CRUDEOIL", "MCX_FO", "MCX_FO|C1", "CRUDEOIL6000CE",
+                m.Side.CE, 6000.0, date(2026, 12, 31), 100, 0.10,
+            )
+            now = datetime(2026, 12, 18, 18, 0, tzinfo=clock.IST)
+            sp = ShadowPosition(
+                shadow_id="SHD_A1", category="GHOST", tag="GHOST:TEST",
+                lane=m.Lane.MCX_CRUDE, profile_key="CRUDEOIL", symbol="CRUDEOIL",
+                contract=c, entry_ts=now, entry_fill=100.0, entry_charges_inr=30.0,
+                peak_bid=100.0, last_live_bid=100.0, opt_risk_pts=10.0,
+                initial_opt_sl=90.0, current_opt_sl=90.0,
+                underlying_entry=6000.0, underlying_sl=5960.0,
+            )
+            lab.open_shadows[sp.shadow_id] = sp
+            # Rung3 target is 100 + 1.85 * 10 = 118.5; 1-tick spike must NOT exit
+            res1 = lab.on_tick("MCX_FO|C1", 120.0, 6050.0, now + timedelta(seconds=1))
+            self.assertEqual(res1, [])
+            self.assertIn("SHD_A1", lab.open_shadows)
+            # 2nd confirming tick >= 118.5 exits at Rung 3
+            res2 = lab.on_tick("MCX_FO|C1", 119.0, 6050.0, now + timedelta(seconds=2))
+            self.assertEqual(len(res2), 1)
+            self.assertEqual(res2[0]["exit_reason"], "EXIT_RUNG3_TARGET")
+
+            # ShadowEvaluator parity: 1-tick spike does not book Rung 3
+            ev = ShadowEvaluator(reports_dir=Path(td))
+            ct = m.ClosedTrade(
+                trade_id="TRD_A1", lane=m.Lane.MCX_CRUDE, profile_key="CRUDEOIL",
+                symbol="CRUDEOIL", contract_key="MCX_FO|C1", trading_symbol="CRUDEOIL6000CE",
+                side=m.Side.CE, lot_size=100, lots=1, entry_ts=now,
+                exit_ts=now + timedelta(seconds=10), entry_fill=100.0, exit_fill=102.0,
+                initial_opt_risk_pts=10.0, exit_reason="EXIT_MANUAL", gross_pnl_inr=200.0,
+                charges_inr=60.0, net_pnl_inr=140.0, net_r=0.14, mfe_r=0.2, mae_r=0.0,
+                bars_held=1, active_rung_reached=0, tick_size=0.10,
+                tick_trail=(
+                    ((now + timedelta(seconds=1)).isoformat(), 120.0, 6050.0),
+                    ((now + timedelta(seconds=2)).isoformat(), 105.0, 6010.0),
+                ),
+            )
+            rec = ev.evaluate_closed_trade(ct)
+            self.assertNotEqual(rec["variants"]["V1_CLASSIC_3RUNG"]["exit_reason"], "EXIT_RUNG3_TARGET")
+
+    def test_savant_s2_multilot_downsize_and_reject_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = ExpansionDaemon(check_env_exists=False)
+            d.positions = PositionManager(reports_dir=Path(td))
+            d.strategy.reports_dir = Path(td)
+            d.execution.reports_dir = Path(td)
+            c = m.Contract(
+                "CRUDEOIL", "MCX_FO", "MCX_FO|C2", "CRUDEOIL6000CE",
+                m.Side.CE, 6000.0, date(2026, 12, 31), 100, 0.10,
+            )
+            now = datetime(2026, 12, 18, 18, 0, tzinfo=clock.IST)
+            # Ask depth covers only 1 lot (MCX depth qty is in lots)
+            d.md.quotes[c.instrument_key] = m.Quote(
+                c.instrument_key, now, 100.0, bid=99.5, ask=100.0,
+                bid_depth=(m.DepthLevel(99.5, 5),),
+                ask_depth=(m.DepthLevel(100.0, 1),),
+            )
+            sig = m.Signal(
+                signal_id="SIG_S2", lane=m.Lane.MCX_CRUDE, profile_key="CRUDEOIL",
+                symbol="CRUDEOIL", side=m.Side.CE, bar_ts=now, underlying_price=6000.0,
+                atr_value=40.0, setup_reason="DONCHIAN_5M", contract=c,
+                signal_ask=100.0, delta_used=0.52, opt_risk_pts=10.0, underlying_sl=5960.0,
+            )
+            ok = d._execute_immediate_paper_entry(sig, cfg.PROFILES["CRUDEOIL"], 2, now, [])
+            self.assertTrue(ok)
+            pos = next(iter(d.positions.open_positions.values()))
+            self.assertEqual(pos.lots, 1)
+            self.assertEqual(pos.entry_telemetry.get("downsized_from_lots"), 2)
+
+            # Zero ask depth emits REJECTED_EXECUTION decision event
+            d.md.quotes[c.instrument_key] = m.Quote(
+                c.instrument_key, now, 100.0, bid=99.5, ask=100.0,
+                bid_depth=(m.DepthLevel(99.5, 5),), ask_depth=(),
+            )
+            ok2 = d._execute_immediate_paper_entry(sig, cfg.PROFILES["CRUDEOIL"], 1, now, [])
+            self.assertFalse(ok2)
+            dec_path = Path(td) / f"decisions_{now.date().isoformat()}.jsonl"
+            rows = [json.loads(ln) for ln in dec_path.read_text().splitlines() if ln.strip()]
+            self.assertTrue(any(r["reason_code"] == "REJECTED_EXECUTION" for r in rows))
+
+    def test_savant_s1_zero_bid_triggers_dead_trade_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = ExpansionDaemon(check_env_exists=False)
+            d.positions = PositionManager(reports_dir=Path(td))
+            c = m.Contract(
+                "CRUDEOIL", "MCX_FO", "MCX_FO|C3", "CRUDEOIL6000CE",
+                m.Side.CE, 6000.0, date(2026, 12, 31), 100, 0.10,
+            )
+            t0 = datetime(2026, 12, 18, 18, 0, tzinfo=clock.IST)
+            pos = m.Position(
+                trade_id="T_S1", lane=m.Lane.MCX_CRUDE, profile_key="CRUDEOIL",
+                symbol="CRUDEOIL", contract=c, lots=1, entry_ts=t0, entry_fill=100.0,
+                initial_opt_sl=90.0, current_opt_sl=90.0, opt_risk_pts=10.0,
+                underlying_entry=6000.0, underlying_sl=5960.0, peak_bid=100.0,
+                last_live_bid=100.0, bars_held=cfg.PROFILES["CRUDEOIL"].dead_trade_max_bars - 1,
+            )
+            d.positions.open_positions[pos.trade_id] = pos
+            t1 = t0 + timedelta(minutes=25)
+            # Fresh quote with zero bid (buyers vanished)
+            d.md.quotes[c.instrument_key] = m.Quote(
+                c.instrument_key, t1, 100.0, bid=0.0, ask=101.0,
+            )
+            d._evaluate_5m_clock_guards(t1)
+            self.assertEqual(d.positions.open_positions["T_S1"].pending_exit_reason, "EXIT_DEAD_TRADE")
+
+    def test_savant_s3_late_bar_emits_telemetry_and_arms(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = ExpansionDaemon(check_env_exists=False)
+            d.strategy.reports_dir = Path(td)
+            d._underlying_map["MCX_FO|FUT"] = ("CRUDEOIL", "CRUDEOIL")
+            bar_ts = datetime(2026, 12, 18, 18, 0, tzinfo=clock.IST)
+            # 25s past 18:05 close (> 10s MAX_FEED_AGE_SEC, <= 120s arm grace)
+            now = datetime(2026, 12, 18, 18, 5, 25, tzinfo=clock.IST)
+            bar = m.Bar("MCX_FO|FUT", 5, bar_ts, 6000.0, 6010.0, 5995.0, 6008.0, 1000.0)
+            with patch.object(d.strategy, "arm_from_closed_bar") as mock_arm:
+                d._handle_closed_underlying_bar(bar, now, [])
+                mock_arm.assert_called_once()
+            dec_path = Path(td) / f"decisions_{now.date().isoformat()}.jsonl"
+            rows = [json.loads(ln) for ln in dec_path.read_text().splitlines() if ln.strip()]
+            self.assertTrue(any(r["reason_code"] == "BAR_CLOSE_LATE" for r in rows))
+
+    def test_savant_q4_q5_q6_q1_and_breakeven_analytics(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # Q4: tick_trail persists across restart
+            pm = PositionManager(reports_dir=Path(td))
+            c = m.Contract(
+                "CRUDEOIL", "MCX_FO", "MCX_FO|C4", "CRUDEOIL6000CE",
+                m.Side.CE, 6000.0, date(2026, 12, 31), 100, 0.10,
+            )
+            now = datetime(2026, 12, 18, 18, 0, tzinfo=clock.IST)
+            pos = m.Position(
+                trade_id="T_Q4", lane=m.Lane.MCX_CRUDE, profile_key="CRUDEOIL",
+                symbol="CRUDEOIL", contract=c, lots=1, entry_ts=now, entry_fill=100.0,
+                initial_opt_sl=90.0, current_opt_sl=90.0, opt_risk_pts=10.0,
+                underlying_entry=6000.0, underlying_sl=5960.0, peak_bid=100.0,
+                last_live_bid=100.0, entry_telemetry={"structural_risk_pts": 5.0},
+            )
+            pos.tick_trail.append((now.isoformat(), 101.0, 6005.0))
+            pm.open_positions[pos.trade_id] = pos
+            pm.persist_open_positions()
+
+            pm2 = PositionManager(reports_dir=Path(td))
+            pm2.load_open_positions()
+            self.assertTrue(pm2.open_positions["T_Q4"].tick_trail_complete)
+            self.assertEqual(len(pm2.open_positions["T_Q4"].tick_trail), 1)
+
+            # Q1: structural_risk_pts helper & structural_net_r on close
+            self.assertAlmostEqual(compute_structural_risk_pts(0.10, 0.50, 10.0), 5.0, places=2)
+            fill = m.FillEvent(
+                "O1", "TAG", m.Lane.MCX_CRUDE, "CRUDEOIL", c, m.OrderSide.SELL,
+                1, 105.0, 30.0, now + timedelta(minutes=5), is_exit=True, exit_reason="EXIT_MANUAL",
+            )
+            closed = pm2.close_position("T_Q4", fill)
+            self.assertIn("structural_net_r", closed.entry_telemetry)
+
+            # Q5: stale option quote in on_underlying_tick defers via pending_exit_reason
+            lab = ShadowStrategyLab(reports_dir=Path(td))
+            md = MarketDataStore()
+            sp = ShadowPosition(
+                shadow_id="SHD_Q5", category="GHOST", tag="GHOST:TEST",
+                lane=m.Lane.MCX_CRUDE, profile_key="CRUDEOIL", symbol="CRUDEOIL",
+                contract=c, entry_ts=now, entry_fill=100.0, entry_charges_inr=30.0,
+                peak_bid=100.0, last_live_bid=99.0, opt_risk_pts=10.0,
+                initial_opt_sl=90.0, current_opt_sl=90.0,
+                underlying_entry=6000.0, underlying_sl=5960.0,
+            )
+            lab.open_shadows[sp.shadow_id] = sp
+            # Catastrophic underlying breach with NO fresh option quote -> defer, do not close stale
+            closed_sh = lab.on_underlying_tick("CRUDEOIL", 5850.0, md, now + timedelta(seconds=30))
+            self.assertEqual(closed_sh, [])
+            self.assertEqual(lab.open_shadows["SHD_Q5"].pending_exit_reason, "EXIT_UNDERLYING_SL")
+
+            # Q6: default delta fallback is 0.52 (not 0.55)
+            md.quotes[c.instrument_key] = m.Quote(
+                c.instrument_key, now, 100.0, bid=99.8, ask=100.0,
+                bid_depth=(m.DepthLevel(99.8, 5),), ask_depth=(m.DepthLevel(100.0, 5),),
+            )
+            sp_q6 = lab.spawn_blocked_ghost(
+                "TEST_Q6", "CRUDEOIL", "CRUDEOIL", m.Side.CE, now, 6000.0, 20.0,
+                c, md.quotes[c.instrument_key], now,
+            )
+            self.assertIsNotNone(sp_q6)
+            expected_r = compute_opt_risk_pts(cfg.PROFILES["CRUDEOIL"], 0.10, 100.2, 0.52, 28.0)
+            self.assertAlmostEqual(sp_q6.opt_risk_pts, expected_r, places=2)
+
+            # S4-1: net_pnl_inr == 0.0 is breakeven, not a loss
+            kpis = _compute_group_kpis([
+                {"net_pnl_inr": 100.0, "gross_pnl_inr": 120.0, "charges_inr": 20.0, "net_r": 0.5, "mfe_r": 0.6},
+                {"net_pnl_inr": 0.0, "gross_pnl_inr": 20.0, "charges_inr": 20.0, "net_r": 0.0, "mfe_r": 0.1},
+                {"net_pnl_inr": -100.0, "gross_pnl_inr": -80.0, "charges_inr": 20.0, "net_r": -0.5, "mfe_r": 0.0},
+            ])
+            self.assertEqual(kpis["wins"], 1)
+            self.assertEqual(kpis["losses"], 1)
+            self.assertAlmostEqual(kpis["avg_loss_r"], -0.5, places=3)
 
 
 if __name__ == "__main__":

@@ -125,6 +125,16 @@ def shadow_entry_price(
     return book_price(quote, contract, m.OrderSide.BUY, 1)
 
 
+def compute_structural_risk_pts(
+    tick_size: float,
+    delta_used: float,
+    u_sl_dist: float,
+) -> float:
+    """Unclamped structural option risk points (delta * underlying SL distance)."""
+    raw_struct = max(tick_size, abs(float(delta_used)) * max(0.0, float(u_sl_dist)))
+    return round_to_tick(raw_struct, tick_size)
+
+
 def compute_opt_risk_pts(
     profile: cfg.AssetProfile,
     tick_size: float,

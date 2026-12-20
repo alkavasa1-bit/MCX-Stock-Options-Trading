@@ -31,3 +31,7 @@ cache/
 reports/
 checkpoints/
 CODEBASE_AUDIT_*.md
+
+# Ephemeral audit & tool clutter
+.kilo/
+full_trading_bundle.txt

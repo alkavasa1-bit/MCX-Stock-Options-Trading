@@ -207,6 +207,7 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
                 bt = t_end - timedelta(minutes=5 * (25 - i))
                 if i < 25:
                     px = 1650.0 - i * 1.5
+                    lo = 1608.0 if i == 20 else px - 2.0
                     bars.append(
                         m.Bar(
                             "NSE_EQ|BHARTI",
@@ -214,7 +215,7 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
                             bt,
                             px + 1.0,
                             px + 2.0,
-                            px - 2.0,
+                            lo,
                             px,
                             100_000,
                         )
@@ -1949,10 +1950,10 @@ class TestClockGuardsAndTelemetry(unittest.TestCase):
                     )
                 )
 
-            # Direct price_ago verification + zero fabrication when missing
-            self.assertEqual(md.price_ago(opt_key, 60.0, now=t0), 220.0)
-            self.assertEqual(md.price_ago(opt_key, 180.0, now=t0), 210.0)
-            self.assertEqual(md.price_ago(opt_key, 300.0, now=t0), 200.0)
+            # Direct price_ago verification (mid-price) + zero fabrication when missing
+            self.assertEqual(md.price_ago(opt_key, 60.0, now=t0), 219.75)
+            self.assertEqual(md.price_ago(opt_key, 180.0, now=t0), 209.75)
+            self.assertEqual(md.price_ago(opt_key, 300.0, now=t0), 199.75)
             self.assertIsNone(md.price_ago("MCX_FO|UNKNOWN_KEY", 60.0, now=t0))
 
             q_now = md.latest_quote(opt_key)
@@ -1971,10 +1972,10 @@ class TestClockGuardsAndTelemetry(unittest.TestCase):
                 atr14=20.0,
                 opt_risk_pts=20.0,
             )
-            self.assertEqual(telem["opt_px_1m_ago"], 220.0)
-            self.assertEqual(telem["opt_px_3m_ago"], 210.0)
-            self.assertEqual(telem["opt_px_5m_ago"], 200.0)
-            self.assertEqual(telem["opt_drift_5m_pct"], 15.0)
+            self.assertEqual(telem["opt_px_1m_ago"], 219.75)
+            self.assertEqual(telem["opt_px_3m_ago"], 209.75)
+            self.assertEqual(telem["opt_px_5m_ago"], 199.75)
+            self.assertEqual(telem["opt_drift_5m_pct"], 15.02)
             self.assertEqual(telem["opt_drift_5m_r"], 1.5)
             self.assertEqual(telem["u_drift_1m_atr"], 0.5)
             self.assertEqual(telem["u_drift_3m_atr"], 1.0)

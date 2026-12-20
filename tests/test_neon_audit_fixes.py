@@ -1100,5 +1100,431 @@ class TestPhase1CriticalFixes(unittest.TestCase):
                 self.assertAlmostEqual(pos.current_opt_sl, 102.5, places=2)
 
 
+class TestPhase2EntryAndFilterFixes(unittest.TestCase):
+    def test_pdhl_and_donchian_reject_red_dump_shooting_star_and_low_adx(self) -> None:
+        """1) Red gap-and-dump & shooting-star bars above PDH/Donchian are rejected.
+        2) Clean green PDHL breakout in dead chop (adx < adx_min) flags low_adx_breakout.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            md = MarketDataStore()
+            res = InstrumentResolver(cache_dir=Path(td))
+            strat = StrategyEngine(md, res, RiskManager(), reports_dir=Path(td))
+            t0 = datetime(2026, 12, 16, 10, 30, tzinfo=clock.IST)
+            ukey = "NSE_EQ|REL_P2"
+            ref_prev = m.Bar(ukey, 5, t0 - timedelta(minutes=5), 1400.0, 1404.0, 1398.0, 1403.0, 100_000)
+            snap_hi_adx = md.snapshot(ukey, 5)
+            snap_hi_adx = replace(
+                snap_hi_adx,
+                pdh=1405.0,
+                pdl=1380.0,
+                vwap=1400.0,
+                ema_fast=1404.0,
+                ema_slow=1401.0,
+                adx14=24.0,
+                atr14=6.0,
+            )
+            # Red gap-and-dump bar closing 0.2 pt above PDH
+            red_dump = m.Bar(ukey, 5, t0, 1414.0, 1415.0, 1405.0, 1405.2, 200_000)
+            self.assertIsNone(strat._detect_pdhl(red_dump, ref_prev, snap_hi_adx))
+            self.assertIsNone(strat._detect_donchian(red_dump, snap_hi_adx, 1405.0, 1390.0))
+
+            # Green shooting-star bar closing in bottom 30% of range
+            shooting_star = m.Bar(ukey, 5, t0, 1405.0, 1415.0, 1404.0, 1407.0, 200_000)
+            self.assertIsNone(strat._detect_pdhl(shooting_star, ref_prev, snap_hi_adx))
+            self.assertIsNone(strat._detect_donchian(shooting_star, snap_hi_adx, 1405.0, 1390.0))
+
+            # Clean green PDHL breakout with ADX=8.18 (< adx_min=15) -> low_adx_breakout=True
+            clean_bar = m.Bar(ukey, 5, t0, 1404.5, 1411.0, 1404.0, 1410.2, 200_000)
+            snap_low_adx = replace(snap_hi_adx, adx14=8.18)
+            side, setup, low_adx, _ = strat._detect_eligible_setup(
+                cfg.PROFILES["NSE_STOCK"],
+                "RELIANCE",
+                clean_bar,
+                ref_prev,
+                snap_low_adx,
+                1412.0,
+                1390.0,
+                adx_min=15.0,
+            )
+            self.assertIsNone(side)
+            self.assertEqual(setup, "")
+            self.assertTrue(low_adx)
+
+    def test_failed_bo_rev_detects_2bar_liquidity_sweep(self) -> None:
+        """When ref_prev makes the sweep low below the prior 6-bar low and bar reclaims,
+        donchian_levels(..., skip_latest=2) exposes the true pre-sweep level so
+        FAILED_BO_REV fires Side.CE.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            md = MarketDataStore()
+            res = InstrumentResolver(cache_dir=Path(td))
+            strat = StrategyEngine(md, res, RiskManager(), reports_dir=Path(td))
+            ukey = "NSE_EQ|ICICI_SWEEP"
+            t0 = datetime(2026, 12, 16, 10, 0, tzinfo=clock.IST)
+            bars = []
+            # 24 trend/base bars with 6-bar low = 1403.90
+            for i in range(24):
+                bt = t0 + timedelta(minutes=5 * i)
+                px = 1420.0 - i * 0.5
+                lo = 1403.90 if i >= 18 else px - 1.5
+                bars.append(m.Bar(ukey, 5, bt, px + 0.5, px + 1.5, lo, px, 100_000))
+            # Bar 24 (ref_prev): liquidity sweep down to 1400.0 (< 1403.90)
+            ref_prev = m.Bar(
+                ukey, 5, t0 + timedelta(minutes=5 * 24), 1406.0, 1406.5, 1400.0, 1402.0, 120_000
+            )
+            # Bar 25 (bar): strong reclaim above 1403.90, ref_prev.high, and VWAP
+            bar = m.Bar(
+                ukey, 5, t0 + timedelta(minutes=5 * 25), 1402.5, 1418.0, 1402.0, 1417.0, 260_000
+            )
+            bars.extend([ref_prev, bar])
+            md.seed_bars(ukey, 5, bars)
+            prof = cfg.PROFILES["NSE_STOCK"]
+            snap = md.snapshot(ukey, 5)
+            dh, dl = md.donchian_levels(ukey, 5, prof.breakout_lookback, include_latest=False)
+            sweep_dh, sweep_dl = md.donchian_levels(
+                ukey, 5, prof.breakout_lookback, skip_latest=2
+            )
+            # Old include_latest=False dl includes ref_prev (1400.0); skip_latest=2 gives 1403.90
+            self.assertAlmostEqual(dl, 1400.0, places=2)
+            self.assertAlmostEqual(sweep_dl, 1403.90, places=2)
+            side, setup, _, _ = strat._detect_eligible_setup(
+                prof,
+                "ICICIBANK",
+                bar,
+                ref_prev,
+                replace(snap, vwap=1401.0, prev_vwap=1401.0, er_13=0.40, prev_er_13=0.45, vol_ratio=2.0),
+                dh,
+                dl,
+                sweep_dh=sweep_dh,
+                sweep_dl=sweep_dl,
+            )
+            self.assertEqual(side, m.Side.CE)
+            self.assertEqual(setup, "FAILED_BO_REV")
+
+    def test_sustained_dead_chop_blocks_reversal_even_with_lagging_adx(self) -> None:
+        """Sustained chop (er_13 < 0.22 and prev_er_13 < 0.25) blocks reversals even
+        when lagging adx14 = 38.25, while a clean 1-bar V-reversal (prev_er_13 = 0.85)
+        is preserved.
+        """
+        prof = cfg.PROFILES["NSE_STOCK"]
+        t0 = datetime(2026, 12, 16, 11, 0, tzinfo=clock.IST)
+        ukey = "NSE_EQ|CHOP_P2"
+        ref_prev = m.Bar(ukey, 5, t0 - timedelta(minutes=5), 100.5, 100.8, 99.2, 99.5, 100_000)
+        bar = m.Bar(ukey, 5, t0, 99.6, 102.0, 99.5, 101.8, 250_000)
+        base_snap = MarketDataStore().snapshot(ukey, 5)
+
+        chop_snap = replace(
+            base_snap,
+            vwap=100.0,
+            prev_vwap=100.0,
+            adx14=38.25,
+            er_13=0.203,
+            prev_er_13=0.21,
+            vol_ratio=1.8,
+        )
+        self.assertIsNone(StrategyEngine._detect_vwap_reclaim(prof, bar, ref_prev, chop_snap))
+        self.assertIsNone(
+            StrategyEngine._detect_failed_breakout(prof, bar, ref_prev, chop_snap, 101.5, 99.8)
+        )
+
+        # Clean 1-bar V-reversal off a trend (prev_er_13=0.85) still fires
+        v_rev_snap = replace(chop_snap, er_13=0.16, prev_er_13=0.85)
+        self.assertEqual(
+            StrategyEngine._detect_vwap_reclaim(prof, bar, ref_prev, v_rev_snap),
+            m.Side.CE,
+        )
+
+    def test_opt_drift_5m_r_mid_vs_mid_zero_on_unchanged_wide_book(self) -> None:
+        """An unchanged wide-spread book (bid=39.20, ask=40.80, ltp=39.20) must report
+        opt_drift_5m_r == 0.0 instead of +0.533R false exhaustion.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            md = MarketDataStore()
+            c = _make_contract()
+            res = _StubResolver(c, Path(td))
+            strat = StrategyEngine(md, res, RiskManager(), reports_dir=Path(td))
+            t0 = datetime(2026, 12, 16, 11, 0, tzinfo=clock.IST)
+            for dt in (t0 - timedelta(minutes=5), t0):
+                md.on_tick(
+                    m.Quote(
+                        c.instrument_key,
+                        dt,
+                        ltp=39.20,
+                        bid=39.20,
+                        ask=40.80,
+                        vtt=50_000,
+                        delta=0.50,
+                        bid_depth=(m.DepthLevel(39.20, 2000),),
+                        ask_depth=(m.DepthLevel(40.80, 2000),),
+                    )
+                )
+            q_now = md.latest_quote(c.instrument_key)
+            assert q_now is not None
+            tel = strat._build_entry_telemetry(
+                profile_key="NSE_STOCK",
+                symbol="RELIANCE",
+                side=m.Side.CE,
+                underlying_key="NSE_EQ|REL",
+                fut_key=None,
+                expiry=c.expiry,
+                underlying_ltp=1400.0,
+                chosen_contract=c,
+                chosen_quote=q_now,
+                now=t0,
+                atr14=10.0,
+                opt_risk_pts=3.0,
+            )
+            self.assertEqual(tel["opt_px_5m_ago"], 40.0)
+            self.assertEqual(tel["opt_drift_5m_r"], 0.0)
+            self.assertEqual(tel["opt_drift_5m_pct"], 0.0)
+
+    def test_quality_scored_contract_selection_prefers_tight_deep_itm1_over_poor_atm(
+        self,
+    ) -> None:
+        """_select_candidate_contract compares all passing candidates and selects a
+        tight, deep, 0.62-delta ITM-1 over a wide, thin, 0.29-delta ATM.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            md = MarketDataStore()
+            atm = _make_contract(strike=1400.0, lot_size=500)
+            itm1 = _make_contract(strike=1380.0, lot_size=500)
+            res = _StubResolver(atm, Path(td))
+            strat = StrategyEngine(md, res, RiskManager(), reports_dir=Path(td))
+            prof = cfg.PROFILES["NSE_STOCK"]
+            now = datetime(2026, 12, 16, 11, 0, tzinfo=clock.IST)
+            bar = m.Bar("NSE_EQ|REL", 5, now - timedelta(minutes=5), 1400.0, 1410.0, 1399.0, 1409.0, 200_000)
+
+            # ATM: 4.76% spread, delta=0.29, bare-minimum 2-lot depth
+            md.on_tick(
+                m.Quote(
+                    atm.instrument_key,
+                    now,
+                    ltp=21.0,
+                    bid=20.0,
+                    ask=21.0,
+                    vtt=50_000,
+                    atp=20.5,
+                    delta=0.29,
+                    bid_depth=(m.DepthLevel(20.0, 1500),),
+                    ask_depth=(m.DepthLevel(21.0, 1500),),
+                )
+            )
+            # ITM-1: 0.60% spread, delta=0.62, 10x depth
+            md.on_tick(
+                m.Quote(
+                    itm1.instrument_key,
+                    now,
+                    ltp=33.2,
+                    bid=33.1,
+                    ask=33.3,
+                    vtt=80_000,
+                    atp=32.8,
+                    delta=0.62,
+                    bid_depth=(m.DepthLevel(33.1, 15_000),),
+                    ask_depth=(m.DepthLevel(33.3, 15_000),),
+                )
+            )
+            chosen, _, _, _, _ = strat._select_candidate_contract(
+                [atm, itm1], prof, "NSE_STOCK", bar, now, []
+            )
+            self.assertIsNotNone(chosen)
+            assert chosen is not None
+            self.assertEqual(chosen.instrument_key, itm1.instrument_key)
+
+    def test_exhaustion_extended_allows_zero_chase_trend_pullback_blocks_chase(
+        self,
+    ) -> None:
+        """Steady trend-day pullback at vwap_atr=2.56, range_pos=0.986 with near-zero
+        option chase (opt_drift_5m_r=0.07R) passes, while active chase (0.45R) blocks.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            c = _make_contract(symbol="ICICIBANK", strike=1400.0, lot_size=500)
+            res = _StubResolver(c, rdir)
+            t0 = datetime(2026, 12, 16, 11, 0, tzinfo=clock.IST)
+            ukey = "NSE_EQ|ICICI_TREND"
+
+            def _run(opt_5m_mid: float) -> tuple[m.DecisionEvent | None, m.Signal | None]:
+                md = MarketDataStore()
+                strat = StrategyEngine(md, res, RiskManager(), reports_dir=rdir)
+                # Underlying quote with session range [1360, 1400.5] -> range_pos ~ 0.988
+                md.on_tick(
+                    m.Quote(
+                        ukey,
+                        t0,
+                        ltp=1400.0,
+                        bid=1399.9,
+                        ask=1400.1,
+                        session_low=1360.0,
+                        session_high=1400.5,
+                    )
+                )
+                # Option quote at t-5m and t0 (1R ~ 4.35 pts -> +0.30 pts = +0.07R vs +2.0 pts = +0.46R)
+                md.on_tick(
+                    m.Quote(
+                        c.instrument_key,
+                        t0 - timedelta(minutes=5),
+                        ltp=opt_5m_mid,
+                        bid=opt_5m_mid - 0.05,
+                        ask=opt_5m_mid + 0.05,
+                        vtt=40_000,
+                        atp=30.0,
+                        delta=0.52,
+                        bid_depth=(m.DepthLevel(opt_5m_mid - 0.05, 5000),),
+                        ask_depth=(m.DepthLevel(opt_5m_mid + 0.05, 5000),),
+                    )
+                )
+                md.on_tick(
+                    m.Quote(
+                        c.instrument_key,
+                        t0,
+                        ltp=31.0,
+                        bid=30.95,
+                        ask=31.05,
+                        vtt=50_000,
+                        atp=30.5,
+                        delta=0.52,
+                        bid_depth=(m.DepthLevel(30.95, 5000),),
+                        ask_depth=(m.DepthLevel(31.05, 5000),),
+                    )
+                )
+                bar = m.Bar(ukey, 5, t0 - timedelta(minutes=5), 1396.0, 1400.5, 1395.5, 1400.0, 200_000)
+                snap = replace(
+                    md.snapshot(ukey, 5),
+                    vwap=1384.64,  # (1400 - 1384.64) / 6.0 = 2.56 ATR
+                    atr14=6.0,
+                    adx14=28.0,
+                )
+                ev, sig, _ = strat._finalize_entry(
+                    "NSE_STOCK",
+                    "ICICIBANK",
+                    m.Side.CE,
+                    bar,
+                    snap,
+                    "EMA_PULLBACK",
+                    f"SIG_TREND_{opt_5m_mid}",
+                    [],
+                    {},
+                    t0,
+                    underlying_key=ukey,
+                    u_drift_5m_atr=0.50,
+                )
+                return ev, sig
+
+            ev_ok, sig_ok = _run(30.70)  # +0.30 pts / ~4.35 = +0.07R -> allowed!
+            self.assertIsNotNone(sig_ok, ev_ok)
+
+            ev_chase, sig_chase = _run(29.00)  # +2.00 pts / ~4.35 = +0.46R -> blocked!
+            self.assertIsNone(sig_chase)
+            self.assertIsNotNone(ev_chase)
+            assert ev_chase is not None
+            self.assertEqual(ev_chase.reason_code, "EXHAUSTION_EXTENDED")
+
+    def test_iv_spike_pre5m_noise_floor_and_ce_pe_symmetry(self) -> None:
+        """1) Low-IV solver noise (+0.25 vpt on 14% IV = +1.79%) is ignored for both CE & PE.
+        2) Real IV spike (+0.60 vpt on 20% IV = +3.0%) with negative skew blocks both CE & PE symmetrically.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            t0 = datetime(2026, 12, 16, 11, 0, tzinfo=clock.IST)
+            ukey = "NSE_EQ|HDFC_IV"
+
+            def _eval_side(side: m.Side, iv_prev: float, iv_now: float) -> str:
+                c = _make_contract(symbol="HDFCBANK", side=side, strike=1700.0, lot_size=500)
+                md = MarketDataStore()
+                res = _StubResolver(c, rdir)
+                strat = StrategyEngine(md, res, RiskManager(), reports_dir=rdir)
+                md.on_tick(
+                    m.Quote(
+                        c.instrument_key,
+                        t0 - timedelta(seconds=65),
+                        ltp=30.0,
+                        bid=29.95,
+                        ask=30.05,
+                        vtt=40_000,
+                        atp=29.8,
+                        delta=0.52 if side == m.Side.CE else -0.52,
+                        iv=iv_prev,
+                        bid_depth=(m.DepthLevel(29.95, 1500),),
+                        ask_depth=(m.DepthLevel(30.05, 2500),),
+                    )
+                )
+                md.on_tick(
+                    m.Quote(
+                        c.instrument_key,
+                        t0,
+                        ltp=30.5,
+                        bid=30.45,
+                        ask=30.55,
+                        vtt=50_000,
+                        atp=30.0,
+                        delta=0.52 if side == m.Side.CE else -0.52,
+                        iv=iv_now,
+                        bid_depth=(m.DepthLevel(30.45, 1500),),
+                        ask_depth=(m.DepthLevel(30.55, 2500),),
+                    )
+                )
+                bar = m.Bar(ukey, 5, t0 - timedelta(minutes=5), 1698.0, 1705.0, 1697.0, 1704.0, 200_000)
+                snap = replace(md.snapshot(ukey, 5), vwap=1700.0, atr14=6.0, adx14=25.0)
+                ev, _, _ = strat._finalize_entry(
+                    "NSE_STOCK",
+                    "HDFCBANK",
+                    side,
+                    bar,
+                    snap,
+                    "PDHL_5M",
+                    f"SIG_IV_{side.value}_{iv_prev}",
+                    [],
+                    {},
+                    t0,
+                    underlying_key=ukey,
+                    u_drift_5m_atr=0.50,
+                )
+                assert ev is not None
+                return ev.reason_code
+
+            # Low-IV +0.25 vpt noise passes for both CE and PE
+            self.assertEqual(_eval_side(m.Side.CE, 14.00, 14.25), "ALL_GATES_PASSED")
+            self.assertEqual(_eval_side(m.Side.PE, 14.00, 14.25), "ALL_GATES_PASSED")
+            # Real +0.60 vpt spike blocks both CE and PE symmetrically
+            self.assertEqual(_eval_side(m.Side.CE, 20.00, 20.60), "IV_SPIKE_PRE5M")
+            self.assertEqual(_eval_side(m.Side.PE, 20.00, 20.60), "IV_SPIKE_PRE5M")
+
+    def test_additive_friction_cap_blocks_combined_spread_plus_fee_over_42pct(self) -> None:
+        """Spread=34% (<=35%) + fee=12% (<=20%) = 46% (>42% cap) -> FRICTION_TOTAL_HIGH."""
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            md = MarketDataStore()
+            c = _make_contract(symbol="RELIANCE", strike=1400.0, lot_size=250)
+            res = _StubResolver(c, rdir)
+            strat = StrategyEngine(md, res, RiskManager(), reports_dir=rdir)
+            prof = replace(cfg.PROFILES["NSE_STOCK"], min_trade_risk_rs=400.0, max_lots_cap=1)
+            now = datetime(2026, 12, 16, 11, 0, tzinfo=clock.IST)
+            bar = m.Bar("NSE_EQ|REL", 5, now - timedelta(minutes=5), 1400.0, 1410.0, 1399.0, 1409.0, 200_000)
+            snap = md.snapshot("NSE_EQ|REL", 5)
+
+            # 1R = 2.00 pts (Rs 500/lot); spread = 0.68 pts (34% <= 35%);
+            # charges on ask=40 * 250 ~ Rs 75 (~15% <= 20%); combined = 49% > 42%
+            q = m.Quote(
+                c.instrument_key,
+                now,
+                ltp=40.0,
+                bid=39.32,
+                ask=40.00,
+                bid_depth=(m.DepthLevel(39.32, 2000),),
+                ask_depth=(m.DepthLevel(40.00, 2000),),
+            )
+            md.quotes[c.instrument_key] = q
+            sig = _make_signal(c, now, signal_ask=40.0, opt_risk_pts=2.0)
+            ev, s_out, _ = strat._evaluate_risk_and_chase(
+                sig, prof, "NSE_STOCK", m.Lane.NSE_STOCKS, "RELIANCE",
+                m.Side.CE, bar, snap, "SIG_ADD_FRIC", c, q, [], {}, now, False,
+            )
+            self.assertIsNotNone(ev)
+            assert ev is not None
+            self.assertEqual(ev.reason_code, "FRICTION_TOTAL_HIGH")
+            self.assertIsNone(s_out)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -228,12 +228,17 @@ class _MicroTracker:
             self.last_oi = q.oi
             self._oi_win.append((ts_s, q.oi))
             self._oi_win_15m.append((ts_s, q.oi))
-        if q.ltp > 0 and (
+        ref_px = (
+            (q.bid + q.ask) * 0.5
+            if (q.bid > 0 and q.ask > 0 and q.ask >= q.bid)
+            else q.ltp
+        )
+        if ref_px > 0 and (
             not self._px_win_15m
             or trade_ts_s > self._px_win_15m[-1][0]
-            or q.ltp != self._px_win_15m[-1][1]
+            or ref_px != self._px_win_15m[-1][1]
         ):
-            self._px_win_15m.append((trade_ts_s, q.ltp))
+            self._px_win_15m.append((trade_ts_s, ref_px))
         if q.iv is not None and q.iv > 0:
             self.last_iv = q.iv
             self._iv_win.append((ts_s, q.iv))
@@ -356,6 +361,7 @@ class IndicatorSnapshot:
     atr14: float = 0.0
     adx14: float = 0.0
     er_13: float = 0.5
+    prev_er_13: float = 0.5
     vol_ratio: float = 0.0
     pdh: float = 0.0
     pdl: float = 0.0
@@ -540,6 +546,10 @@ class _BarSeries:
     @property
     def er_13(self) -> float:
         return self._er_hist[-1] if self._er_hist else 0.5
+
+    @property
+    def prev_er_13(self) -> float:
+        return self._er_hist[-2] if len(self._er_hist) >= 2 else 0.5
 
     @property
     def vwap(self) -> float:
@@ -844,6 +854,7 @@ class MarketDataStore:
             atr14=s.atr14,
             adx14=s.adx14,
             er_13=round(s.er_13, 4),
+            prev_er_13=round(s.prev_er_13, 4),
             vol_ratio=s.vol_ratio,
             pdh=pdh,
             pdl=pdl,
@@ -860,16 +871,19 @@ class MarketDataStore:
         lookback: int,
         *,
         include_latest: bool = False,
+        skip_latest: Optional[int] = None,
     ) -> Tuple[float, float]:
         s = self._series.get((instrument_key, tf_min))
-        required = lookback if include_latest else lookback + 1
+        skip = (
+            (0 if include_latest else 1)
+            if skip_latest is None
+            else max(0, int(skip_latest))
+        )
+        required = lookback + skip
         if s is None or lookback <= 0 or len(s.bars) < required:
             return 0.0, 0.0
-        window = (
-            list(s.bars)[-lookback:]
-            if include_latest
-            else list(s.bars)[-(lookback + 1) : -1]
-        )
+        bars = list(s.bars)
+        window = bars[-lookback:] if skip == 0 else bars[-(lookback + skip) : -skip]
         return max(b.high for b in window), min(b.low for b in window)
 
     def session_open_price(self, instrument_key: str, tf_min: int = 15) -> float:

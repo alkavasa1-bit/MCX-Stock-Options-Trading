@@ -349,7 +349,10 @@ class TestPhase2OIAndBrokerAPI(unittest.TestCase):
             bars = []
             for i in range(24):
                 bt = base_t + timedelta(minutes=5 * i)
-                bars.append(m.Bar(ukey, 5, bt, 2986.0, 2992.0, 2984.0, 2989.0, 1000.0))
+                px = 2984.0 + 0.4 * i
+                bars.append(
+                    m.Bar(ukey, 5, bt, px - 2.0, px + 5.0, px - 5.0, px + 1.0, 1000.0)
+                )
             breakout_bar = m.Bar(
                 ukey,
                 5,

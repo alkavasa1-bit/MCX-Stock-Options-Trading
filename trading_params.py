@@ -178,7 +178,7 @@ BOOK_EVAPORATING_BID_RATIO = 0.40
 # Filter Governance: LIVE = enforce & log ghost; SHADOW = log tag without blocking; OFF = skip
 MIN_PRE_ENTRY_DRIFT_5M_ATR = 0.35
 MAX_PRE_ENTRY_IV_SPIKE_5M_PCT = 1.5
-# v4.3 Live Paper Upgrades: Exhaustion Cap (LIVE on NSE @ 3.5 ATR, SHADOW on MCX) & Two-Stage Intrabar (<= 3.5 ATR)
+# v4.3 Live Paper Upgrades: Exhaustion Cap (LIVE across NSE & MCX @ 3.5 ATR; zero-chase trend continuations preserved) & Two-Stage Intrabar (<= 3.5 ATR)
 MAX_ENTRY_VWAP_DIST_ATR = 3.50
 MAX_ENTRY_DAY_RANGE_POS = 0.85
 MAX_ENTRY_OPT_DRIFT_5M_R = 0.50
@@ -194,9 +194,9 @@ FILTER_ACTION: Dict[str, str] = {
     # Blocks dead/choppy closed-bar entries with signed 5m underlying drift
     # < MIN_PRE_ENTRY_DRIFT_5M_ATR (demoted to SHADOW for data gathering)
     "LOW_PRE_ENTRY_DRIFT": "SHADOW",
-    # Blocks extreme late-move chases (VWAP extension or day-range extreme + 5m opt spike)
-    # (demoted to SHADOW after choking 8/8 trending MCX signals on Dec 17)
-    "EXHAUSTION_EXTENDED": "SHADOW",
+    # Blocks extreme late-move blow-off chases (VWAP extension or day-range extreme + active 5m opt spike;
+    # zero-chase trend-day continuations pass after Phase 2 chase-gated fix)
+    "EXHAUSTION_EXTENDED": "LIVE",
     # Tags entries where pre-entry 5m option IV surged >=
     # MAX_PRE_ENTRY_IV_SPIKE_5M_PCT (non-blocking SHADOW)
     "IV_SPIKE_PRE5M":        "SHADOW",
@@ -208,13 +208,13 @@ FILTER_ACTION_BY_PROFILE: Dict[str, Dict[str, str]] = {
     "CRUDEOIL":   {
         "EVAPORATING_BID": "LIVE",
         "OPT_BELOW_ATP": "OFF",
-        "EXHAUSTION_EXTENDED": "SHADOW",
+        "EXHAUSTION_EXTENDED": "LIVE",
         "IV_SPIKE_PRE5M": "SHADOW",
     },
     "NATGASMINI": {
         "EVAPORATING_BID": "OFF",
         "OPT_BELOW_ATP": "OFF",
-        "EXHAUSTION_EXTENDED": "SHADOW",
+        "EXHAUSTION_EXTENDED": "LIVE",
         "IV_SPIKE_PRE5M": "SHADOW",
     },
     "NSE_STOCK":  {
@@ -271,7 +271,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "paper_only": True,
         "capital_rs": 110_000.0,
         "min_trade_risk_rs": 100.0,
-        "max_trade_risk_rs": 4_000.0,
+        "max_trade_risk_rs": 5_000.0,
         # Real per-lane cap (prevents cross-lane bleed)
         "max_daily_loss_rs": 6_000.0,
         "day_lock_start_rs": 4_500.0,
@@ -306,7 +306,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "max_trades_per_symbol_day": 12,
         "min_body_ratio": 0.30,
         "min_vol_ratio": 0.70,
-        "min_premium": 5.0,
+        "min_premium": 8.5,
         "max_rel_spread": 0.05,
         "max_abs_spread": 1.50,
         "min_depth_lots_mult": 1,
@@ -328,7 +328,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "capital_rs": 50_000.0,
         # Kills 20% brokerage fee drag on tiny-premium strikes
         "min_trade_risk_rs": 650.0,
-        "max_trade_risk_rs": 2_500.0,
+        "max_trade_risk_rs": 3_200.0,
         "max_daily_loss_rs": 4_000.0,                      # Real per-lane cap
         "day_lock_start_rs": 3_000.0,
         "day_lock_keep_pct": 0.65,
@@ -391,7 +391,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "paper_only": True,
         "capital_rs": 120_000.0,
         "min_trade_risk_rs": 100.0,
-        "max_trade_risk_rs": 2_800.0,
+        "max_trade_risk_rs": 3_500.0,
         # Real per-lane cap (NSE cannot shut down evening MCX)
         "max_daily_loss_rs": 7_500.0,
         "day_lock_start_rs": 5_000.0,

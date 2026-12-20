@@ -9,6 +9,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 import logging
+import statistics
 import time
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
@@ -561,11 +562,34 @@ class _BarSeries:
     def vol_ratio(self) -> float:
         if len(self.bars) < 2:
             return 1.0
-        prior = list(self.bars)[-21:-1]
-        avg_v = sum(b.volume for b in prior) / len(prior)
-        if avg_v <= 0:
+        bars_list = list(self.bars)
+        cur = bars_list[-1]
+        prior = bars_list[:-1]
+        cur_date = cur.ts.date()
+        cur_mod = cur.ts.hour * 60 + cur.ts.minute
+        # Seasonality-aware baseline: prefer same-time-of-day (+/-15m) bars from
+        # prior sessions when >= 2 positive-volume matches exist in the rolling buffer.
+        tod_vols = [
+            b.volume
+            for b in prior
+            if b.volume > 0
+            and b.ts.date() != cur_date
+            and abs((b.ts.hour * 60 + b.ts.minute) - cur_mod) <= 15
+        ]
+        if len(tod_vols) >= 2:
+            base_v = float(statistics.median(tod_vols))
+        else:
+            # Intraday fallback: median of recent 6-bar local regime (~30m on 5m)
+            # so morning opening spikes do not starve midday breakouts.
+            local_vols = [b.volume for b in prior[-6:] if b.volume > 0]
+            if local_vols:
+                base_v = float(statistics.median(local_vols))
+            else:
+                recent_20 = [b.volume for b in prior[-20:] if b.volume > 0]
+                base_v = (sum(recent_20) / len(recent_20)) if recent_20 else 0.0
+        if base_v <= 0:
             return 1.0
-        return self.bars[-1].volume / avg_v
+        return cur.volume / base_v
 
 
 class MarketDataStore:

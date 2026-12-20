@@ -1817,7 +1817,7 @@ class TestPhase3ShadowRiskAndSyncFixes(unittest.TestCase):
             )
             res = _StubResolver(atm, Path(td))
             strat = StrategyEngine(md, res, RiskManager(), reports_dir=Path(td))
-            prof = cfg.PROFILES["CRUDEOIL"]  # max_trade_risk_rs=4000, max_opt_risk_pct=0.28
+            prof = cfg.PROFILES["CRUDEOIL"]  # max_trade_risk_rs=5000, max_opt_risk_pct=0.28
             now = datetime(2026, 12, 16, 18, 0, tzinfo=clock.IST)
             bar = m.Bar("MCX_FO|CRUDE", 5, now - timedelta(minutes=5), 5990.0, 6010.0, 5985.0, 6005.0, 5000)
 
@@ -1836,23 +1836,23 @@ class TestPhase3ShadowRiskAndSyncFixes(unittest.TestCase):
                     ask_depth=(m.DepthLevel(120.0, 5),),
                 )
             )
-            # ITM-1: ask=180, delta=0.72 -> 1-lot risk = 0.28*180*100 = Rs 5,040 > 4,000 (RISK_TOO_WIDE!)
+            # ITM-1: ask=200, delta=0.72 -> 1-lot risk = 1.40*55*0.72*100 = Rs 5,544 > 5,000 (RISK_TOO_WIDE!)
             md.on_tick(
                 m.Quote(
                     itm1.instrument_key,
                     now,
-                    ltp=180.0,
-                    bid=179.9,
-                    ask=180.0,
+                    ltp=200.0,
+                    bid=199.9,
+                    ask=200.0,
                     vtt=1000,
-                    atp=179.5,
+                    atp=199.5,
                     delta=0.72,
-                    bid_depth=(m.DepthLevel(179.9, 20),),
-                    ask_depth=(m.DepthLevel(180.0, 20),),
+                    bid_depth=(m.DepthLevel(199.9, 20),),
+                    ask_depth=(m.DepthLevel(200.0, 20),),
                 )
             )
             chosen, _, _, _, _ = strat._select_candidate_contract(
-                [atm, itm1], prof, "CRUDEOIL", bar, now, [], atr14=45.0
+                [atm, itm1], prof, "CRUDEOIL", bar, now, [], atr14=55.0
             )
             self.assertIsNotNone(chosen)
             assert chosen is not None
@@ -1925,6 +1925,131 @@ class TestPhase3ShadowRiskAndSyncFixes(unittest.TestCase):
             # V2 paired against V1 = 1600 - 1800 = -₹200 (not +₹646 vs V0)
             self.assertIn("`V2_CRUDE_TIGHT_3RUNG`", out_md)
             self.assertIn("-₹200", out_md)
+
+    def test_vol_ratio_intraday_seasonality_tod_and_local_regime(self) -> None:
+        """1) Single-session midday bar (300k) after heavy morning bars (500k)
+        uses local 6-bar regime median (not stale 20-bar mean) so midday
+        breakouts are not starved, while a dead 100k midday bar stays < 0.70.
+        2) Multi-day history matches same-time-of-day (+/-15m) prior-session bars
+        so MCX US-open transitions compare against prior US-open liquidity.
+        """
+        md = MarketDataStore()
+        ukey = "NSE_EQ|SEASON_1"
+        t0 = datetime(2026, 12, 16, 9, 15, tzinfo=clock.IST)
+        bars = []
+        # 14 heavy morning bars (500k) + 6 midday bars (300k) + current midday breakout (300k)
+        for i in range(14):
+            bars.append(m.Bar(ukey, 5, t0 + timedelta(minutes=5 * i), 100.0, 101.0, 99.5, 100.5, 500_000))
+        for i in range(14, 20):
+            bars.append(m.Bar(ukey, 5, t0 + timedelta(minutes=5 * i), 100.5, 101.0, 100.0, 100.6, 300_000))
+        bars.append(m.Bar(ukey, 5, t0 + timedelta(minutes=5 * 20), 100.6, 101.8, 100.5, 101.7, 300_000))
+        md.seed_bars(ukey, 5, bars)
+        # Local median = 300k -> vol_ratio = 1.00 (>= 0.70, not starved at 0.68!)
+        self.assertAlmostEqual(md.snapshot(ukey, 5).vol_ratio, 1.0, places=4)
+
+        # Dead midday bar (100k) still scores 0.33 < 0.70
+        md._series[(ukey, 5)].ingest_closed_bar(
+            m.Bar(ukey, 5, t0 + timedelta(minutes=5 * 21), 101.7, 101.9, 101.5, 101.6, 100_000)
+        )
+        self.assertLess(md.snapshot(ukey, 5).vol_ratio, 0.70)
+
+        # Multi-day same-TOD matching: prior day 17:30-17:45 US open had 2000 vol,
+        # today Asia 17:00-17:25 had 200 vol -> today 17:30 dead bar (800 vol)
+        # compares against prior US-open TOD median (2000) -> 0.40 < 0.70
+        md2 = MarketDataStore()
+        ukey2 = "MCX_FO|CRUDE_TOD"
+        day1 = datetime(2026, 12, 15, 17, 20, tzinfo=clock.IST)
+        day2 = datetime(2026, 12, 16, 17, 0, tzinfo=clock.IST)
+        bars2 = [
+            m.Bar(ukey2, 5, day1 + timedelta(minutes=5 * i), 6000.0, 6010.0, 5995.0, 6005.0, 2000)
+            for i in range(6)  # 17:20..17:45 on day 1
+        ] + [
+            m.Bar(ukey2, 5, day2 + timedelta(minutes=5 * i), 6000.0, 6004.0, 5998.0, 6001.0, 200)
+            for i in range(6)  # 17:00..17:25 quiet Asia on day 2
+        ] + [
+            m.Bar(ukey2, 5, datetime(2026, 12, 16, 17, 30, tzinfo=clock.IST), 6001.0, 6008.0, 6000.0, 6006.0, 800)
+        ]
+        md2.seed_bars(ukey2, 5, bars2)
+        self.assertAlmostEqual(md2.snapshot(ukey2, 5).vol_ratio, 0.40, places=4)
+
+    def test_mcx_exhaustion_extended_live_blocks_blowoff_chase(self) -> None:
+        """EXHAUSTION_EXTENDED is LIVE on CRUDEOIL and NATGASMINI and blocks
+        a 5-ATR blow-off chase bar (vwap_dist_atr > 3.5, opt_drift_5m_r > 0.50).
+        """
+        self.assertEqual(cfg.FILTER_ACTION["EXHAUSTION_EXTENDED"], "LIVE")
+        self.assertEqual(cfg.FILTER_ACTION_BY_PROFILE["CRUDEOIL"]["EXHAUSTION_EXTENDED"], "LIVE")
+        self.assertEqual(cfg.FILTER_ACTION_BY_PROFILE["NATGASMINI"]["EXHAUSTION_EXTENDED"], "LIVE")
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            md = MarketDataStore()
+            c = _make_contract(
+                symbol="CRUDEOIL", exchange="MCX_FO", strike=6100.0, lot_size=100, tick_size=0.10
+            )
+            res = _StubResolver(c, rdir)
+            strat = StrategyEngine(md, res, RiskManager(), reports_dir=rdir)
+            t0 = datetime(2026, 12, 16, 18, 0, tzinfo=clock.IST)
+            ukey = "MCX_FO|CRUDE_EXH"
+            md.on_tick(
+                m.Quote(
+                    ukey, t0, ltp=6100.0, bid=6099.5, ask=6100.5,
+                    session_low=6010.0, session_high=6101.0,
+                )
+            )
+            # Option jumped from 90.0 -> 125.0 in 5m (+35 pts vs ~10pt 1R = +3.5R chase)
+            md.on_tick(
+                m.Quote(
+                    c.instrument_key, t0 - timedelta(minutes=5),
+                    ltp=90.0, bid=89.9, ask=90.1, vtt=200, atp=90.0, delta=0.55,
+                    bid_depth=(m.DepthLevel(89.9, 10),), ask_depth=(m.DepthLevel(90.1, 10),),
+                )
+            )
+            md.on_tick(
+                m.Quote(
+                    c.instrument_key, t0,
+                    ltp=125.0, bid=124.9, ask=125.1, vtt=500, atp=110.0, delta=0.55,
+                    bid_depth=(m.DepthLevel(124.9, 10),), ask_depth=(m.DepthLevel(125.1, 10),),
+                )
+            )
+            bar = m.Bar(ukey, 5, t0 - timedelta(minutes=5), 6085.0, 6101.0, 6084.0, 6100.0, 5000)
+            snap = replace(md.snapshot(ukey, 5), vwap=6035.0, atr14=15.0, adx14=32.0)
+            ev, sig, _ = strat._finalize_entry(
+                "CRUDEOIL", "CRUDEOIL", m.Side.CE, bar, snap, "DONCHIAN_5M",
+                "SIG_MCX_BLOWOFF", [], {}, t0, underlying_key=ukey, u_drift_5m_atr=1.0,
+            )
+            self.assertIsNone(sig)
+            self.assertIsNotNone(ev)
+            assert ev is not None
+            self.assertEqual(ev.reason_code, "EXHAUSTION_EXTENDED")
+
+    def test_high_vol_max_trade_risk_caps_and_natgas_min_premium_alignment(self) -> None:
+        """1) Calibrated max_trade_risk_rs (Crude 5k, NatGas 3.2k, NSE 3.5k) accepts
+        high-vol sessions without RISK_TOO_WIDE while staying <= max_daily_loss_rs.
+        2) NATGASMINI min_premium (8.5) aligns with min_trade_risk_rs=650 floor.
+        """
+        rm = RiskManager()
+        now = datetime(2026, 12, 16, 18, 0, tzinfo=clock.IST)
+        for key, ask, lot, tick, r_pct, exch, lane in (
+            ("CRUDEOIL", 150.0, 100, 0.10, 0.28, "MCX_FO", m.Lane.MCX_CRUDE),
+            ("NATGASMINI", 35.0, 250, 0.05, 0.32, "MCX_FO", m.Lane.MCX_NATGAS),
+            ("NSE_STOCK", 22.0, 500, 0.05, 0.28, "NSE_FO", m.Lane.NSE_STOCKS),
+        ):
+            prof = cfg.PROFILES[key]
+            self.assertLessEqual(prof.max_trade_risk_rs, prof.max_daily_loss_rs)
+            c = _make_contract(
+                symbol=key if exch == "MCX_FO" else "RELIANCE",
+                exchange=exch, strike=1000.0, lot_size=lot, tick_size=tick,
+            )
+            sig = _make_signal(
+                c, now, profile_key=key, lane=lane,
+                signal_ask=ask, opt_risk_pts=round(ask * r_pct, 2),
+            )
+            verdict = rm.evaluate(sig, prof, {}, 80.0, now)
+            self.assertTrue(verdict.approved, f"{key} blocked: {verdict.reason_code}")
+            self.assertGreaterEqual(verdict.lots, 1)
+
+        # NATGASMINI min_premium >= effective min_trade_risk_rs / (250 * 0.32) = 8.125
+        ng = cfg.PROFILES["NATGASMINI"]
+        self.assertGreaterEqual(ng.min_premium, ng.min_trade_risk_rs / (250 * ng.max_opt_risk_pct))
 
 
 if __name__ == "__main__":

@@ -1858,6 +1858,74 @@ class TestPhase3ShadowRiskAndSyncFixes(unittest.TestCase):
             assert chosen is not None
             self.assertEqual(chosen.instrument_key, atm.instrument_key)
 
+    def test_nightly_quant_brief_pillar_c_parity_and_censor_exclusion(self) -> None:
+        """generate_daily_quant_brief excludes censored/tracking shadow rows and
+        computes paired V2/V3 deltas against V1_CLASSIC_3RUNG (matching dashboard).
+        """
+        import json
+        from dashboard.analytics import generate_daily_quant_brief
+
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            day = "2026-12-16"
+            trade_row = {
+                "trade_id": "T_BRF1",
+                "lane": "MCX_CRUDE",
+                "profile_key": "CRUDEOIL",
+                "symbol": "CRUDEOIL",
+                "setup_reason": "DONCHIAN_5M",
+                "exit_reason": "EXIT_OFI_PROFIT_LOCK",
+                "entry_ts": f"{day}T18:00:00+05:30",
+                "exit_ts": f"{day}T18:10:00+05:30",
+                "lots": 1,
+                "lot_size": 100,
+                "initial_opt_risk_pts": 10.0,
+                "gross_pnl_inr": 1000.0,
+                "charges_inr": 46.0,
+                "net_pnl_inr": 954.0,
+                "net_r": 0.954,
+                "mfe_r": 1.1,
+                "mae_r": -0.1,
+            }
+            (rdir / "trades.jsonl").write_text(
+                json.dumps(trade_row) + "\n", encoding="utf-8"
+            )
+            sh_rows = [
+                {
+                    "trade_id": "T_BRF1",
+                    "lane": "MCX_CRUDE",
+                    "entry_time": f"{day}T18:00:00+05:30",
+                    "exit_time": f"{day}T18:10:00+05:30",
+                    "variants": {
+                        "V0_BASELINE": {
+                            "exit_reason": "EXIT_OFI_PROFIT_LOCK",
+                            "net_pnl_inr": 954.0,
+                        },
+                        "V1_CLASSIC_3RUNG": {
+                            "exit_reason": "EXIT_RUNG3_TARGET",
+                            "net_pnl_inr": 1800.0,
+                        },
+                        "V2_CRUDE_TIGHT_3RUNG": {
+                            "exit_reason": "EXIT_RUNG3_TARGET",
+                            "net_pnl_inr": 1600.0,
+                        },
+                        "V3_RUNG15_LOCK": {
+                            "exit_reason": "NO_TICK_TRAIL",
+                            "net_pnl_inr": 954.0,
+                        },
+                    },
+                }
+            ]
+            (rdir / "shadow_trades.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in sh_rows) + "\n", encoding="utf-8"
+            )
+            out_md = generate_daily_quant_brief(rdir, day).read_text(encoding="utf-8")
+            # Censored NO_TICK_TRAIL variant must be excluded
+            self.assertNotIn("`V3_RUNG15_LOCK`", out_md)
+            # V2 paired against V1 = 1600 - 1800 = -₹200 (not +₹646 vs V0)
+            self.assertIn("`V2_CRUDE_TIGHT_3RUNG`", out_md)
+            self.assertIn("-₹200", out_md)
+
 
 if __name__ == "__main__":
     unittest.main()

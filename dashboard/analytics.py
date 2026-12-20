@@ -1445,26 +1445,64 @@ def generate_daily_quant_brief(
             if str(r.get("exit_time") or r.get("entry_time") or "")[:10] == day
         ]
         if sh_trades:
+            _invalid_reasons = (
+                "MARK_AT_BASE_EXIT",
+                "NO_TICK_TRAIL",
+                "TRACKING_POST_EXIT",
+                None,
+            )
             var_totals: Dict[str, float] = defaultdict(float)
+            var_paired_base: Dict[str, float] = defaultdict(float)
             var_cnt: Dict[str, int] = defaultdict(int)
             for st in sh_trades:
                 variants = st.get("variants") or {}
-                if isinstance(variants, dict):
-                    for vid, vrec in variants.items():
-                        if isinstance(vrec, dict):
-                            var_totals[vid] += float(vrec.get("net_pnl_inr", 0.0) or 0.0)
-                            var_cnt[vid] += 1
+                if not isinstance(variants, dict):
+                    continue
+                base_v = variants.get("V0_BASELINE") or {}
+                base_valid = (
+                    isinstance(base_v, dict)
+                    and base_v.get("exit_reason") not in _invalid_reasons
+                )
+                base_net = (
+                    float(base_v.get("net_pnl_inr", 0.0) or 0.0) if base_valid else 0.0
+                )
+                v1_v = variants.get("V1_CLASSIC_3RUNG") or {}
+                v1_valid = (
+                    isinstance(v1_v, dict)
+                    and v1_v.get("exit_reason") not in _invalid_reasons
+                )
+                v1_net = (
+                    float(v1_v.get("net_pnl_inr", 0.0) or 0.0)
+                    if v1_valid
+                    else base_net
+                )
+                for vid, vrec in variants.items():
+                    if not isinstance(vrec, dict):
+                        continue
+                    if vrec.get("exit_reason") in _invalid_reasons:
+                        continue
+                    paired_ref = (
+                        base_net
+                        if vid in ("V0_BASELINE", "V1_CLASSIC_3RUNG")
+                        else v1_net
+                    )
+                    var_totals[vid] += float(vrec.get("net_pnl_inr", 0.0) or 0.0)
+                    var_paired_base[vid] += paired_ref
+                    var_cnt[vid] += 1
             if "V0_BASELINE" in var_totals and len(var_totals) > 1:
-                base_net = var_totals["V0_BASELINE"]
                 lines.extend(
                     [
                         "",
-                        "| Shadow Exit Variant | Replays | Net P&L | Delta vs. `V0` |",
+                        "| Shadow Exit Variant | Replays | Net P&L | Paired Delta |",
                         "| :--- | ---: | ---: | ---: |",
                     ]
                 )
                 for vid in sorted(var_totals.keys()):
-                    delta = var_totals[vid] - base_net
+                    delta = (
+                        0.0
+                        if vid == "V0_BASELINE"
+                        else (var_totals[vid] - var_paired_base[vid])
+                    )
                     label = _VARIANT_LABELS.get(vid, vid)
                     lines.append(
                         f"| `{vid}` ({label}) | {var_cnt[vid]} | "

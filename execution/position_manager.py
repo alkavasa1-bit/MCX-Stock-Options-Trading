@@ -49,7 +49,8 @@ def evaluate_three_rung_management(
         cur_sl=pos.current_opt_sl,
         active_rung=pos.active_rung,
     )
-    if pos.exit_stage != "STAGE2_OFI_LOCK" or r3_exit:
+    ofi_stages = ("STAGE1_OFI_SHIELD", "STAGE1_OFI_TRAIL", "STAGE2_OFI_LOCK")
+    if pos.exit_stage not in ofi_stages or new_rung > pos.active_rung or r3_exit:
         pos.exit_stage = stage
     if new_sl > pos.current_opt_sl:
         pos.current_opt_sl = new_sl
@@ -142,6 +143,7 @@ def load_open_positions_from_disk(reports_dir: Path) -> Dict[str, m.Position]:
                 else peak_bid_v,
                 exit_stage=str(d.get("exit_stage", "OPEN_RISK")),
                 active_rung=int(d.get("active_rung", 0)),
+                ofi_shield_armed=bool(d.get("ofi_shield_armed", False)),
                 bars_held=int(d.get("bars_held", 0)),
                 bars_since_peak=int(d.get("bars_since_peak", 0)),
                 mfe_r=float(d.get("mfe_r", 0.0)),
@@ -378,19 +380,17 @@ class PositionManager:
         prev_rung = pos.active_rung
         prev_sl = pos.current_opt_sl
         prev_peak = pos.peak_bid
+        prev_shield = pos.ofi_shield_armed
         r3_exit = evaluate_three_rung_management(pos, eval_bid, profile, be_buf_pts)
         if pos.peak_bid > prev_peak:
             pos.entry_telemetry["peak_ts"] = now.isoformat()
             pos.entry_telemetry["time_to_mfe_sec"] = round(
                 max(0.0, (now - pos.entry_ts).total_seconds()), 1
             )
-        if r3_exit is not None:
+        if r3_exit is not None and (executable_bid is None or executable_bid > 0):
             return r3_exit
 
-        if opt_micro is not None and (
-            (pos.active_rung >= 2 and pos.mfe_r >= profile.rung2_arm_r)
-            or (pos.active_rung == 0 and pos.mfe_r >= 0.45)
-        ):
+        if opt_micro is not None and (pos.active_rung >= 1 or pos.mfe_r >= 0.45):
             dyn_stage = exits.apply_dynamic_ofi_floor_to_pos(
                 pos, opt_micro, be_buf_pts, replay_bid
             )
@@ -398,7 +398,11 @@ class PositionManager:
                 pos.underlying_sl_active = False
                 pos.state = m.PositionState.OPEN_LOCKED
 
-        if pos.active_rung != prev_rung or pos.current_opt_sl > prev_sl:
+        if (
+            pos.active_rung != prev_rung
+            or pos.current_opt_sl > prev_sl
+            or pos.ofi_shield_armed != prev_shield
+        ):
             self.persist_open_positions()
 
         return self._evaluate_tick_stops(
@@ -411,7 +415,13 @@ class PositionManager:
         )
 
     def on_5m_bar_close(
-        self, trade_id: str, live_bid: float, *, live_iv: Optional[float] = None
+        self,
+        trade_id: str,
+        live_bid: float,
+        *,
+        live_iv: Optional[float] = None,
+        holding_trend: bool = False,
+        u_ofi_z: Optional[float] = None,
     ) -> Optional[str]:
         """Handles Dead-Trade Guard, dynamic IV-Crush stall guard, and stagnation
         tighten.
@@ -444,7 +454,13 @@ class PositionManager:
             if iv_exit is not None:
                 return iv_exit
 
-        exits.apply_stagnation_tighten_to_pos(pos, live_bid, profile)
+        exits.apply_stagnation_tighten_to_pos(
+            pos,
+            live_bid,
+            profile,
+            holding_trend=holding_trend,
+            u_ofi_z=u_ofi_z,
+        )
         self.persist_open_positions()
         return None
 
@@ -596,6 +612,7 @@ class PositionManager:
                 "last_live_bid": p.last_live_bid,
                 "exit_stage": p.exit_stage,
                 "active_rung": p.active_rung,
+                "ofi_shield_armed": p.ofi_shield_armed,
                 "bars_held": p.bars_held,
                 "bars_since_peak": p.bars_since_peak,
                 "mfe_r": p.mfe_r,

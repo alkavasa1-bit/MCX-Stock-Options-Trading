@@ -1878,7 +1878,8 @@ class StrategyEngine:
             if (
                 snap.ema_fast > snap.ema_slow
                 and bar.low <= max(snap.ema_fast, snap.vwap) + 0.15 * snap.atr14
-                and bar.close >= snap.vwap - 0.15 * snap.atr14
+                and bar.close >= snap.vwap
+                and (bar.high + break_buf) > max(snap.ema_fast, snap.vwap)
                 and ((bar.high - snap.vwap) / snap.atr14) <= max_vwap_atr
             ):
                 armed_side = m.Side.CE
@@ -1887,7 +1888,8 @@ class StrategyEngine:
             elif (
                 snap.ema_fast < snap.ema_slow
                 and bar.high >= min(snap.ema_fast, snap.vwap) - 0.15 * snap.atr14
-                and bar.close <= snap.vwap + 0.15 * snap.atr14
+                and bar.close <= snap.vwap
+                and (bar.low - break_buf) < min(snap.ema_fast, snap.vwap)
                 and ((snap.vwap - bar.low) / snap.atr14) <= max_vwap_atr
             ):
                 armed_side = m.Side.PE
@@ -1907,6 +1909,8 @@ class StrategyEngine:
             if (
                 snap.ema_fast > snap.ema_slow
                 and dh > 0
+                and bar.close >= snap.vwap
+                and dh > snap.vwap
                 and bar.close <= dh
                 and (dh - bar.close) <= 0.60 * snap.atr14
                 and ((dh - snap.vwap) / snap.atr14) <= max_vwap_atr
@@ -1917,6 +1921,8 @@ class StrategyEngine:
             elif (
                 snap.ema_fast < snap.ema_slow
                 and dl > 0
+                and bar.close <= snap.vwap
+                and dl < snap.vwap
                 and bar.close >= dl
                 and (bar.close - dl) <= 0.60 * snap.atr14
                 and ((snap.vwap - dl) / snap.atr14) <= max_vwap_atr
@@ -1935,7 +1941,7 @@ class StrategyEngine:
             "setup_reason": armed_setup,
             "trigger_px": round(trigger_px, 4),
             "bar_ts": bar.ts,
-            "expires_ts": bar.ts + timedelta(minutes=tf),
+            "expires_ts": bar.ts + timedelta(minutes=2 * tf),
             "atr14": snap.atr14,
             "ref_close": bar.close,
             "snap": snap,
@@ -1996,20 +2002,35 @@ class StrategyEngine:
             return None, None, None
 
         u_ms = self.md.microstructure(underlying_key)
-        if u_ms.ticks_seen >= 2 and u_ms.tape_delta_60s != 0.0:
-            if side == m.Side.CE and u_ms.tape_delta_60s < 0.0:
-                return None, None, None
-            if side == m.Side.PE and u_ms.tape_delta_60s > 0.0:
-                return None, None, None
-        has_trade_activity = quote.ltq > 0 or (
-            u_ms.ticks_seen >= 2
-            and (
-                (side == m.Side.CE and u_ms.tape_delta_60s > 0.0)
-                or (side == m.Side.PE and u_ms.tape_delta_60s < 0.0)
-            )
+        trade_age_sec = (
+            (now - quote.trade_ts).total_seconds() if quote.ltt_ms > 0 else 0.0
         )
+        fresh_ltt_trade = quote.ltq > 0 and (quote.ltt_ms == 0 or trade_age_sec <= 5.0)
+        if u_ms.ticks_seen >= 2:
+            has_trade_activity = (
+                u_ms.last_trade_qty > 0
+                or (fresh_ltt_trade and u_ms.tape_delta_15s != 0.0)
+            )
+        else:
+            has_trade_activity = fresh_ltt_trade
         if not has_trade_activity:
             return None, None, None
+
+        if u_ms.ticks_seen >= 2:
+            # Allow early coil ignition when 15s tape or OFI confirms breakout direction;
+            # only block when both short-window (15s) and 60s tape oppose the breakout.
+            if side == m.Side.CE:
+                short_ok = u_ms.tape_delta_15s > 0.0 or u_ms.ofi_z >= 0.5
+                if not short_ok and u_ms.tape_delta_60s < 0.0:
+                    return None, None, None
+                if u_ms.ticks_seen >= 5 and u_ms.ofi_z <= -1.0:
+                    return None, None, None
+            else:
+                short_ok = u_ms.tape_delta_15s < 0.0 or u_ms.ofi_z <= -0.5
+                if not short_ok and u_ms.tape_delta_60s > 0.0:
+                    return None, None, None
+                if u_ms.ticks_seen >= 5 and u_ms.ofi_z >= 1.0:
+                    return None, None, None
 
         tf = max(1, profile.signal_timeframe_min)
         bucket_ts = now.replace(
@@ -2036,6 +2057,11 @@ class StrategyEngine:
             if (live_snap is not None and live_snap.atr14 > 0 and live_snap.vwap > 0)
             else armed["snap"]
         )
+        if snap.vwap > 0:
+            if side == m.Side.CE and quote.ltp <= snap.vwap:
+                return None, None, None
+            if side == m.Side.PE and quote.ltp >= snap.vwap:
+                return None, None, None
         intrabar_shadow_tags: List[str] = []
         if profile.exchange == "NSE_FO":
             rs_ev = self._check_nse_relative_strength(

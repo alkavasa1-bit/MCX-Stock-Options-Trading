@@ -1449,10 +1449,11 @@ class ExpansionDaemon:
         if pos is None:
             return
         q = self.md.latest_quote(pos.contract.instrument_key)
-        if not pos.pending_exit_reason:
+        is_target_exit = exit_reason == "EXIT_RUNG3_TARGET" and not pos.pending_exit_reason
+        if not pos.pending_exit_reason and not is_target_exit:
             pos.pending_exit_reason = exit_reason
             self.positions.persist_open_positions()
-        exit_reason = pos.pending_exit_reason
+        eff_reason = pos.pending_exit_reason or exit_reason
         profile = cfg.PROFILES[pos.profile_key]
         if q is None or not q.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
             if not force_mark:
@@ -1480,7 +1481,7 @@ class ExpansionDaemon:
             quote=q,
             now=now,
             is_exit=True,
-            exit_reason=exit_reason,
+            exit_reason=eff_reason,
         )
         if not fill.filled_lots:
             return
@@ -1518,6 +1519,30 @@ class ExpansionDaemon:
             closed.net_r,
         )
 
+    def _underlying_trend_context(
+        self, symbol: str, profile_key: str, side: m.Side, now: datetime
+    ) -> Tuple[bool, Optional[float]]:
+        u_key = self._symbol_to_ukey.get(symbol, "")
+        if not u_key:
+            return False, None
+        prof = cfg.PROFILES[profile_key]
+        u_snap = self.md.snapshot(u_key, prof.signal_timeframe_min)
+        u_q = self.md.latest_quote(u_key)
+        u_ltp = (
+            u_q.ltp
+            if (u_q is not None and u_q.is_fresh(now, cfg.MAX_FEED_AGE_SEC) and u_q.ltp > 0)
+            else (u_snap.last_bar.close if u_snap.last_bar is not None else 0.0)
+        )
+        holding_trend = False
+        if u_ltp > 0 and u_snap.vwap > 0 and u_snap.ema_fast > 0 and u_snap.ema_slow > 0:
+            if side == m.Side.CE:
+                holding_trend = u_snap.ema_fast > u_snap.ema_slow and u_ltp > u_snap.vwap
+            else:
+                holding_trend = u_snap.ema_fast < u_snap.ema_slow and u_ltp < u_snap.vwap
+        u_ms = self.md.microstructure(u_key)
+        u_ofi_z = u_ms.ofi_z if u_ms.ticks_seen >= 2 else None
+        return holding_trend, u_ofi_z
+
     def _evaluate_5m_clock_guards(self, now: datetime) -> None:
         """Phase 4 fix #1: Drives PositionManager & ShadowLab on_5m_bar_close on the 5m
         clock so illiquid options with zero prints cannot bypass EXIT_DEAD_TRADE,
@@ -1542,7 +1567,16 @@ class ExpansionDaemon:
             else:
                 live_bid = pos.last_live_bid if (pos.last_live_bid or 0.0) > 0 else 0.0
             live_iv = self.md.microstructure(pos.contract.instrument_key).iv
-            rsn = self.positions.on_5m_bar_close(tid, live_bid, live_iv=live_iv)
+            holding_trend, u_ofi_z = self._underlying_trend_context(
+                pos.symbol, pos.profile_key, pos.contract.side, now
+            )
+            rsn = self.positions.on_5m_bar_close(
+                tid,
+                live_bid,
+                live_iv=live_iv,
+                holding_trend=holding_trend,
+                u_ofi_z=u_ofi_z,
+            )
             if rsn:
                 self._execute_exit(tid, rsn, now)
 
@@ -1566,8 +1600,17 @@ class ExpansionDaemon:
             else:
                 s_bid = sp.last_live_bid if (sp.last_live_bid or 0.0) > 0 else 0.0
             live_iv = self.md.microstructure(sp.contract.instrument_key).iv
+            holding_trend, u_ofi_z = self._underlying_trend_context(
+                sp.symbol, sp.profile_key, sp.contract.side, now
+            )
             closed_sh = self.shadow_lab.on_5m_bar_close(
-                sp.contract.instrument_key, s_bid, now, live_iv=live_iv, shadow_id=sid
+                sp.contract.instrument_key,
+                s_bid,
+                now,
+                live_iv=live_iv,
+                shadow_id=sid,
+                holding_trend=holding_trend,
+                u_ofi_z=u_ofi_z,
             )
             for rec in closed_sh:
                 self._last_5m_eval_bucket.pop(rec.get("shadow_id", ""), None)

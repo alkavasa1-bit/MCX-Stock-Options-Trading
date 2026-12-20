@@ -19,7 +19,7 @@ from execution import exits
 from execution.position_manager import PositionManager
 from execution.risk_manager import RiskManager
 from feed.instrument_resolver import InstrumentResolver
-from feed.market_data import MarketDataStore
+from feed.market_data import MarketDataStore, MicrostructureSnapshot
 from shadow.shadow_lab import ShadowStrategyLab
 from strategy.strategy_engine import StrategyEngine
 
@@ -709,10 +709,10 @@ class TestNeonStrategyAndExecutionFixes(unittest.TestCase):
             )
             self.assertIsNotNone(armed)
             assert armed is not None
-            self.assertEqual(armed["expires_ts"], t_end + timedelta(minutes=5))
+            self.assertEqual(armed["expires_ts"], t_end + timedelta(minutes=10))
 
             # Zero-activity tick (ltq=0, no tape delta) must NOT fire
-            t_fire = now + timedelta(seconds=10)
+            t_fire = t_end + timedelta(minutes=5, seconds=10)
             q_dead = m.Quote(
                 ukey2,
                 t_fire,
@@ -766,6 +766,338 @@ class TestNeonStrategyAndExecutionFixes(unittest.TestCase):
                 )
                 self.assertFalse(filled)
                 self.assertEqual(len(desk.positions.open_positions), 0)
+
+
+class TestPhase1CriticalFixes(unittest.TestCase):
+    def test_intrabar_real_clock_expiry_vwap_and_stale_ltt_guards(self) -> None:
+        """1) Bar closing at bar.ts+5m stays armed until bar.ts+10m (real clock).
+        2) INTRABAR_DONCHIAN refuses arming CE below VWAP.
+        3) Stage 2 rejects stale ltt_ms (>5s) even when quote.ltq > 0.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            md = MarketDataStore()
+            c = _make_contract(
+                symbol="CRUDEOIL",
+                exchange="MCX_FO",
+                strike=6000.0,
+                lot_size=100,
+                tick_size=0.10,
+            )
+            res = _StubResolver(c, rdir)
+            strat = StrategyEngine(md, res, RiskManager(), reports_dir=rdir)
+            ukey = "MCX_FO|CRUDE_IB"
+            t_open = datetime(2026, 12, 16, 18, 55, tzinfo=clock.IST)
+            # Build bars where VWAP is high (~6070) and latest bars sit around 6010
+            bars = []
+            for i in range(26):
+                bt = t_open - timedelta(minutes=5 * (25 - i))
+                if i < 15:
+                    bars.append(m.Bar(ukey, 5, bt, 6080.0, 6090.0, 6075.0, 6085.0, 5000))
+                else:
+                    bars.append(m.Bar(ukey, 5, bt, 6008.0, 6013.0, 6005.0, 6011.0, 200))
+            md.seed_bars(ukey, 5, bars)
+            t_close = t_open + timedelta(minutes=5, seconds=1)
+            # CE Donchian below VWAP must NOT arm CE
+            armed_vwap = strat.arm_from_closed_bar(
+                "CRUDEOIL", "CRUDEOIL", ukey, bars[-1], t_close, True, t_close
+            )
+            if armed_vwap is not None:
+                self.assertNotEqual(armed_vwap["side"], m.Side.CE)
+
+            # Valid uptrend pullback on NSE_STOCK stays armed at bar.ts + 5m + 1s
+            md2 = MarketDataStore()
+            ukey2 = "NSE_EQ|ICICI_REALCLK"
+            c2 = _make_contract(symbol="ICICIBANK")
+            res2 = _StubResolver(c2, rdir)
+            strat2 = StrategyEngine(md2, res2, RiskManager(), reports_dir=rdir)
+            t_bar = datetime(2026, 12, 16, 10, 55, tzinfo=clock.IST)
+            bars2 = []
+            for i in range(26):
+                bt = t_bar - timedelta(minutes=5 * (25 - i))
+                px = 1380.0 + i * 0.20
+                if i < 25:
+                    bars2.append(m.Bar(ukey2, 5, bt, px - 0.5, px + 1.5, px - 1.5, px, 100_000))
+                else:
+                    bars2.append(m.Bar(ukey2, 5, bt, 1385.0, 1385.8, 1383.5, 1384.6, 95_000))
+            md2.seed_bars(ukey2, 5, bars2)
+            t_real_close = t_bar + timedelta(minutes=5, seconds=1)
+            armed2 = strat2.arm_from_closed_bar(
+                "NSE_STOCK", "ICICIBANK", ukey2, bars2[-1], t_real_close, True, t_real_close
+            )
+            self.assertIsNotNone(armed2)
+            assert armed2 is not None
+            self.assertEqual(armed2["expires_ts"], t_bar + timedelta(minutes=10))
+
+            # Stale ltt_ms (15s old) with persisted ltq=500 must NOT trigger Stage 2
+            t_stale = t_bar + timedelta(minutes=5, seconds=20)
+            q_stale_ltt = m.Quote(
+                ukey2,
+                t_stale,
+                armed2["trigger_px"] + 0.5,
+                armed2["trigger_px"] + 0.4,
+                armed2["trigger_px"] + 0.6,
+                ltq=500,
+                ltt_ms=int((t_stale - timedelta(seconds=15)).timestamp() * 1000),
+                vtt=200_000,
+            )
+            ev_s, sig_s, _ = strat2.evaluate_armed_intrabar_trigger(
+                "NSE_STOCK", "ICICIBANK", ukey2, q_stale_ltt, t_stale, True, t_stale, {}
+            )
+            self.assertIsNone(ev_s)
+            self.assertIsNone(sig_s)
+            # Still armed (not evicted early!)
+            self.assertIn(ukey2, strat2._armed_setups)
+
+            # Expires after bar.ts + 10m
+            t_exp = t_bar + timedelta(minutes=10, seconds=1)
+            q_exp = replace(q_stale_ltt, ts=t_exp)
+            strat2.evaluate_armed_intrabar_trigger(
+                "NSE_STOCK", "ICICIBANK", ukey2, q_exp, t_exp, True, t_exp, {}
+            )
+            self.assertNotIn(ukey2, strat2._armed_setups)
+
+    def test_ofi_shield_no_rung1_lockout_stage1_trail_and_stage2_bid_cap(self) -> None:
+        """1) STAGE1_OFI_SHIELD sets ofi_shield_armed=True WITHOUT setting active_rung=1,
+        so subsequent rally to +0.85R still upgrades cleanly to RUNG_1 (+0.25R).
+        2) active_rung == 1 at +1.20R activates STAGE1_OFI_TRAIL (closes dead zone).
+        3) STAGE2_OFI_LOCK caps SL <= executable_bid - tick_size (no instant dump).
+        4) Zero-trade book widens keep ofi_z == 0.0.
+        """
+        # 4) Zero-trade book widen keeps ofi_z == 0.0
+        md = MarketDataStore()
+        now = datetime(2026, 12, 16, 18, 0, tzinfo=clock.IST)
+        for i in range(15):
+            md.on_tick(
+                m.Quote(
+                    "MCX_FO|OPT_ZT",
+                    now + timedelta(seconds=i),
+                    ltp=100.0,
+                    bid=99.9 - (0.1 if i >= 10 else 0.0),
+                    ask=100.1,
+                    ltq=0,
+                    vtt=1000,
+                    bid_depth=(m.DepthLevel(99.9, 500 - i * 20),),
+                    ask_depth=(m.DepthLevel(100.1, 500 + i * 20),),
+                )
+            )
+        self.assertEqual(md.microstructure("MCX_FO|OPT_ZT").ofi_z, 0.0)
+
+        # 1) STAGE1_OFI_SHIELD does not lock out RUNG_1 upgrade
+        with tempfile.TemporaryDirectory() as td:
+            pm = PositionManager(reports_dir=Path(td))
+            c = _make_contract(
+                symbol="CRUDEOIL",
+                exchange="MCX_FO",
+                strike=6000.0,
+                lot_size=100,
+                tick_size=0.10,
+            )
+            sig = _make_signal(
+                c,
+                now,
+                profile_key="CRUDEOIL",
+                lane=m.Lane.MCX_CRUDE,
+                underlying_price=6000.0,
+                signal_ask=100.0,
+                opt_risk_pts=10.0,
+                underlying_sl=5975.0,
+            )
+            fill = m.FillEvent(
+                "O_OFI1",
+                "TAG_OFI1",
+                m.Lane.MCX_CRUDE,
+                "CRUDEOIL",
+                c,
+                m.OrderSide.BUY,
+                1,
+                100.0,
+                40.0,
+                now,
+            )
+            pos = pm.open_position(sig, fill)
+            bad_micro = MicrostructureSnapshot(
+                c.instrument_key, ofi_z=-2.8, top3_flow_ratio=0.18, ticks_seen=15
+            )
+            # Push to +0.55R (105.5) with bad OFI -> arms STAGE1_OFI_SHIELD
+            pm.on_tick(
+                pos.trade_id, 105.5, 6015.0, now + timedelta(seconds=2),
+                require_2tick_peak=False, opt_micro=bad_micro, executable_bid=105.5,
+            )
+            self.assertEqual(pos.exit_stage, "STAGE1_OFI_SHIELD")
+            self.assertTrue(pos.ofi_shield_armed)
+            self.assertEqual(pos.active_rung, 0)
+            shield_sl = pos.current_opt_sl
+            self.assertLess(shield_sl, 105.5)
+
+            # Rally to +0.85R (108.5) -> upgrades cleanly to RUNG_1 (+0.25R = 102.50)
+            good_micro = MicrostructureSnapshot(
+                c.instrument_key, ofi_z=1.2, top3_flow_ratio=0.72, ticks_seen=20
+            )
+            pm.on_tick(
+                pos.trade_id, 108.5, 6025.0, now + timedelta(seconds=4),
+                require_2tick_peak=False, opt_micro=good_micro, executable_bid=108.5,
+            )
+            self.assertEqual(pos.active_rung, 1)
+            self.assertEqual(pos.exit_stage, "RUNG_1")
+            self.assertGreaterEqual(pos.current_opt_sl, 102.5)
+
+            # 2) At +1.20R (112.0, active_rung==1), bad OFI triggers STAGE1_OFI_TRAIL
+            pm.on_tick(
+                pos.trade_id, 112.0, 6035.0, now + timedelta(seconds=6),
+                require_2tick_peak=False, opt_micro=good_micro, executable_bid=112.0,
+            )
+            pm.on_tick(
+                pos.trade_id, 111.5, 6034.0, now + timedelta(seconds=8),
+                require_2tick_peak=False, opt_micro=bad_micro, executable_bid=111.5,
+            )
+            self.assertEqual(pos.exit_stage, "STAGE1_OFI_TRAIL")
+            self.assertGreater(pos.current_opt_sl, 102.5)
+            self.assertLessEqual(pos.current_opt_sl, 111.4)
+
+            # 3) At STAGE2_OFI_LOCK with pulled-back live_bid, SL never exceeds live_bid - tick
+            stage2, sl2 = exits.compute_dynamic_microstructure_floor(
+                entry_fill=100.0,
+                confirmed_peak_bid=116.0,
+                be_buf_pts=1.0,
+                tick_size=0.10,
+                active_rung=2,
+                prev_floor=105.0,
+                ofi_z=-3.0,
+                top3_flow_ratio=0.15,
+                micro_skew_avg=-0.30,
+                executable_bid=110.5,
+                opt_risk_pts=10.0,
+            )
+            self.assertEqual(stage2, "STAGE2_OFI_LOCK")
+            self.assertIsNotNone(sl2)
+            assert sl2 is not None
+            self.assertLessEqual(sl2, 110.4)
+
+    def test_thin_book_does_not_fire_rung3_target_or_strand_pending_exit(self) -> None:
+        """On a 2-lot position with only 1 lot of bid depth (book_price=None ->
+        executable_bid=0.0), EXIT_RUNG3_TARGET must NOT fire or strand pending_exit_reason.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            with patch.object(cfg, "REPORTS_DIR", rdir):
+                desk = dmod.ExpansionDaemon(check_env_exists=False)
+                now = datetime(2026, 12, 16, 18, 0, tzinfo=clock.IST)
+                prof = cfg.PROFILES["CRUDEOIL"]
+                c = _make_contract(
+                    symbol="CRUDEOIL",
+                    exchange="MCX_FO",
+                    strike=6000.0,
+                    lot_size=100,
+                    tick_size=0.10,
+                )
+                sig = _make_signal(
+                    c,
+                    now,
+                    profile_key="CRUDEOIL",
+                    lane=m.Lane.MCX_CRUDE,
+                    underlying_price=6000.0,
+                    signal_ask=100.0,
+                    opt_risk_pts=10.0,
+                    underlying_sl=5975.0,
+                )
+                fill = m.FillEvent(
+                    "O_THIN",
+                    "TAG_THIN",
+                    m.Lane.MCX_CRUDE,
+                    "CRUDEOIL",
+                    c,
+                    m.OrderSide.BUY,
+                    2,
+                    100.0,
+                    60.0,
+                    now,
+                )
+                pos = desk.positions.open_position(sig, fill)
+                # 2 ticks at +2.0R (120.0) with only 1 lot of bid depth (< 2 lots)
+                for i in range(1, 3):
+                    q_thin = m.Quote(
+                        c.instrument_key,
+                        now + timedelta(seconds=i),
+                        ltp=120.0,
+                        bid=120.0,
+                        ask=120.5,
+                        bid_depth=(m.DepthLevel(120.0, 1),),  # MCX depth qty is in lots (only 1 lot < 2 lots)
+                        ask_depth=(m.DepthLevel(120.5, 500),),
+                    )
+                    desk.md.quotes[c.instrument_key] = q_thin
+                    desk._manage_open_positions_on_tick(q_thin, now + timedelta(seconds=i))
+                self.assertIn(pos.trade_id, desk.positions.open_positions)
+                self.assertEqual(pos.pending_exit_reason, "")
+
+    def test_daemon_5m_clock_guard_wires_holding_trend_to_pause_stagnation(self) -> None:
+        """Daemon _evaluate_5m_clock_guards computes holding_trend from underlying
+        EMA/VWAP and passes it to PositionManager so stagnation tighten pauses.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            with patch.object(cfg, "REPORTS_DIR", rdir):
+                desk = dmod.ExpansionDaemon(check_env_exists=False)
+                now = datetime(2026, 12, 16, 18, 0, tzinfo=clock.IST)
+                ukey = "MCX_FO|CRUDE_TREND"
+                desk._symbol_to_ukey["CRUDEOIL"] = ukey
+                # Uptrending bars: EMA9 > EMA21 and price > VWAP
+                bars = [
+                    m.Bar(
+                        ukey,
+                        5,
+                        now - timedelta(minutes=5 * (25 - i)),
+                        5980.0 + i * 2.0,
+                        5983.0 + i * 2.0,
+                        5979.0 + i * 2.0,
+                        5982.0 + i * 2.0,
+                        1000,
+                    )
+                    for i in range(26)
+                ]
+                desk.md.seed_bars(ukey, 5, bars)
+                c = _make_contract(
+                    symbol="CRUDEOIL",
+                    exchange="MCX_FO",
+                    strike=6000.0,
+                    lot_size=100,
+                    tick_size=0.10,
+                )
+                sig = _make_signal(
+                    c,
+                    now,
+                    profile_key="CRUDEOIL",
+                    lane=m.Lane.MCX_CRUDE,
+                    underlying_price=6030.0,
+                    signal_ask=100.0,
+                    opt_risk_pts=10.0,
+                    underlying_sl=6000.0,
+                )
+                fill = m.FillEvent(
+                    "O_TREND",
+                    "TAG_TREND",
+                    m.Lane.MCX_CRUDE,
+                    "CRUDEOIL",
+                    c,
+                    m.OrderSide.BUY,
+                    1,
+                    100.0,
+                    40.0,
+                    now,
+                )
+                pos = desk.positions.open_position(sig, fill)
+                pos.active_rung = 1
+                pos.current_opt_sl = 102.5
+                pos.peak_bid = 112.0
+                pos.bars_since_peak = 5
+                t_eval = now + timedelta(minutes=5)
+                desk.md.quotes[c.instrument_key] = m.Quote(
+                    c.instrument_key, t_eval, 111.0, 111.0, 111.5
+                )
+                desk.md.quotes[ukey] = m.Quote(ukey, t_eval, 6040.0, 6039.5, 6040.5)
+                desk._evaluate_5m_clock_guards(t_eval)
+                # Because underlying trend holds, SL stays at 102.5 instead of tightening
+                self.assertAlmostEqual(pos.current_opt_sl, 102.5, places=2)
 
 
 if __name__ == "__main__":

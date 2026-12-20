@@ -71,6 +71,7 @@ class ShadowPosition:
     underlying_sl: float
     session_bucket: str = "US"
     active_rung: int = 0
+    ofi_shield_armed: bool = False
     exit_stage: str = "OPEN_RISK"
     mfe_r: float = 0.0
     mae_r: float = 0.0
@@ -131,6 +132,7 @@ class ShadowStrategyLab:
                 rec["entry_ts"] = datetime.fromisoformat(rec["entry_ts"])
                 rec["lane"] = m.Lane(rec["lane"])
                 rec.setdefault("entry_iv", None)
+                rec.setdefault("ofi_shield_armed", False)
                 rec.setdefault("bars_since_peak", 0)
                 rec.setdefault("last_5m_eval_bucket_iso", "")
                 sp = ShadowPosition(**rec)
@@ -373,8 +375,10 @@ class ShadowStrategyLab:
             pos.current_opt_sl,
             pos.active_rung,
         )
-        if new_rng >= pos.active_rung and (
-            pos.exit_stage != "STAGE2_OFI_LOCK" or new_rng > pos.active_rung
+        if (
+            pos.exit_stage not in ("STAGE2_OFI_LOCK", "STAGE1_OFI_TRAIL", "STAGE1_OFI_SHIELD")
+            or new_rng > pos.active_rung
+            or r3_exit
         ):
             pos.exit_stage = stg
         pos.current_opt_sl = max(pos.current_opt_sl, new_sl)
@@ -478,10 +482,7 @@ class ShadowStrategyLab:
         floor_exit = self._update_shadow_floor(pos, profile, eval_bid, be_buf)
         if floor_exit is not None:
             return self._close_shadow(sid, live_bid, floor_exit, now)
-        if opt_micro is not None and (
-            (pos.active_rung >= 2 and pos.mfe_r >= profile.rung2_arm_r)
-            or (pos.active_rung == 0 and pos.mfe_r >= 0.45)
-        ):
+        if opt_micro is not None and (pos.active_rung >= 1 or pos.mfe_r >= 0.45):
             exits.apply_dynamic_ofi_floor_to_pos(pos, opt_micro, be_buf, live_bid)
         stop_exit = self._check_shadow_stop_breach(
             pos,
@@ -625,6 +626,8 @@ class ShadowStrategyLab:
         *,
         live_iv: Optional[float] = None,
         shadow_id: Optional[str] = None,
+        holding_trend: bool = False,
+        u_ofi_z: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         closed_recs: List[Dict[str, Any]] = []
         if live_bid < 0:
@@ -645,7 +648,9 @@ class ShadowStrategyLab:
                     self.persist_state()
                 continue
             if live_bid > 0:
-                exits.apply_stagnation_tighten_to_pos(pos, live_bid, profile)
+                exits.apply_stagnation_tighten_to_pos(
+                    pos, live_bid, profile, holding_trend=holding_trend, u_ofi_z=u_ofi_z
+                )
             if sid in self.open_shadows:
                 self.persist_state()
         return closed_recs

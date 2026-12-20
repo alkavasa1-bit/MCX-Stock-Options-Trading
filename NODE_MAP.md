@@ -34,7 +34,7 @@ Updated: 2026-12-20 IST | Active Python modules: 38 (29 production + 9 tests) | 
   1. **Config, Clock & Pricing (`trading_params.py` → `core/config.py`, `core/clock.py`, `core/models.py`, `core/io_utils.py`, `core/pricing.py`)**: `core/config.py` dynamically proxies every constant from `trading_params.py` via `__getattr__` and resolves `DATA_DIR` / `CACHE_DIR` / `REPORTS_DIR` / `CHECKPOINTS_DIR` / `LOCK_FILE`; `core/pricing.py` holds pure tick rounding, 2026 statutory charge math, depth pricing, and shadow entry price helpers.
   2. **Feed & Market State (`feed/v3_feed.py`, `feed/candle_fetcher.py`, `feed/instrument_resolver.py`, `feed/upstox_broker_api.py` → `feed/market_data.py`)**: WS ticks + REST candle seeding (`fetch_v3_candles`) + BOD contract/ban/holiday resolution feed `MarketDataStore` (bars, VWAP/`prev_vwap`/EMA/ATR/ADX/ER, bar-series `session_high_low` fallback, OFI/tape/OI microstructure).
   3. **Signal & Risk (`strategy/strategy_engine.py` → `execution/risk_manager.py`)**: Closed-bar & hardened 2-stage armed-intrabar setups (dead-chop reversal guard, zombie `ltt_ms` filter, buyer-flow ATP bypass, CE/PE IV-spike asymmetry, spread/fee friction & multi-lot book-VWAP impact checks, FLOOR dual-SL sync) + filter governance (`FILTER_ACTION`, `FILTER_ACTION_BY_PROFILE`) emit `Signal` + `DecisionEvent` (`decisions_*.jsonl`) and check `RiskManager` lot sizing (with `stepdown_active` lot cap & `>= 0.20R` win-streak reset), capital pool, daily loss/profit halts.
-  4. **Execution, Positions & Exits (`execution/execution_engine.py`, `execution/position_manager.py`, `execution/exits.py`)**: `ExecutionEngine` computes paper fills (`orders_*.jsonl`) with daemon depth-downsize fee-drag re-checks; `PositionManager` tracks `open_positions.json`, evaluates `execution/exits.py` (3-rung trail with Rung-1 cushion, stale-underlying micro-stub guard, post-lock underlying SL gate & closed IV-expansion bypass, `0.45R` `STAGE1_OFI_SHIELD`, `rung2_arm_r`-anchored `STAGE2_OFI_LOCK`, slow-bleed dead-trade guard, vega-scaled `IV_CRUSH_STALL`, `0.30R`-buffered stagnation tighten, EIA/EOD exits), and writes `trades.jsonl`.
+  4. **Execution, Positions & Exits (`execution/execution_engine.py`, `execution/position_manager.py`, `execution/exits.py`)**: `ExecutionEngine` computes paper fills (`orders_*.jsonl`) with daemon depth-downsize fee-drag re-checks; `PositionManager` tracks `open_positions.json`, evaluates `execution/exits.py` (3-rung trail with Rung-1 cushion, stale-underlying micro-stub guard, post-lock underlying SL gate & closed IV-expansion bypass, `0.45R` `STAGE1_OFI_SHIELD` via `ofi_shield_armed` without Rung-1 lockout, `1.05R` `STAGE1_OFI_TRAIL`, `rung2_arm_r`-anchored `STAGE2_OFI_LOCK` capped below `executable_bid`, thin-book Rung-3 target guard, slow-bleed dead-trade guard, vega-scaled `IV_CRUSH_STALL`, `0.30R`-buffered stagnation tighten with daemon `holding_trend`/`u_ofi_z` pause, EIA/EOD exits), and writes `trades.jsonl`.
   5. **Shadow Lab (`shadow/shadow_evaluator.py`, `shadow/shadow_lab.py`)**: Runs Pillar B blocked-filter ghosts (`open_shadows.json`, `shadow_ghosts.jsonl`) and Pillar C exit variants (`pending_exit_variants.json`, `shadow_trades.jsonl`) using full `execution/exits.py` & `PositionManager` parity.
   6. **Dashboard & Governance (`dashboard/analytics.py`, `dashboard/filter_governance.py`, `dashboard/paper_dashboard.py` → `mcx_dashboard.html`, `mcx_helpers.js`, `mcx_dashboard.js`, `mcx_dashboard.css`)**: Read-only SSE/JSON APIs + CSRF/freeze-protected mutation routes (`/api/params/*`, `/api/experiments/graduate`, `/api/checkpoints/rollback`, `/api/lane/pause`, `/api/position/flatten`, `/api/restart`).
 
@@ -99,7 +99,7 @@ Whenever you edit a file on the left, **always check and update all correlated f
 - **`ops/install_launchagent.sh`** — validates & bootstraps LaunchAgent
 - **`ops/start_detached.sh`** — detached POSIX fallback launcher / LaunchAgent kickstarter
 
-### Test Modules (9 — 189 `unittest` Cases)
+### Test Modules (9 — 193 `unittest` Cases)
 - `tests/test_config_and_ops.py` (25t)
 - `tests/test_dashboard_and_api.py` (30t)
 - `tests/test_execution_and_risk.py` (44t)
@@ -108,4 +108,4 @@ Whenever you edit a file on the left, **always check and update all correlated f
 - `tests/test_strategy_and_exits.py` (25t)
 - `tests/test_f1_f27_hardening.py` (16t)
 - `tests/test_audit_baseline.py` (6t)
-- `tests/test_neon_audit_fixes.py` (12t)
+- `tests/test_neon_audit_fixes.py` (16t)

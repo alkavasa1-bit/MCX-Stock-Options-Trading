@@ -249,13 +249,15 @@ def compute_dynamic_microstructure_floor(
     top3_flow_ratio: float,
     mfe_r: float = 0.0,
     executable_bid: Optional[float] = None,
+    opt_risk_pts: float = 0.0,
 ) -> Tuple[Optional[str], float]:
     """Dynamic Microstructure-Aware Profit Lock:
-    - Stage 2 runners (active_rung >= 1): tightens stop floor to OFI_EXIT_TIGHT_KEEP
-      (85%) on OFI exhaustion.
     - Mid-zone G2R Shield (active_rung == 0 and mfe_r >= 0.45): arms cost-aware
-      breakeven floor ONLY when executable_bid >= entry_fill + be_buf_pts so thin-bid
-      books cannot lock in net red exits.
+      breakeven floor with min_cushion and executable_bid guard.
+    - Rung-1 runner trail (active_rung == 1 and mfe_r >= 1.05): locks 65% of gain
+      strictly below executable_bid so Rung-1->Rung-2 dead zone cannot give back 0.95R.
+    - Stage 2 runners (active_rung >= 2): tightens stop floor to OFI_EXIT_TIGHT_KEEP
+      (85%) strictly below executable_bid so it never triggers an instant 1-tick dump.
     """
     if confirmed_peak_bid <= entry_fill:
         return None, prev_floor
@@ -267,20 +269,38 @@ def compute_dynamic_microstructure_floor(
     gain = confirmed_peak_bid - entry_fill
     if active_rung < 1:
         shield_px = round_to_tick(entry_fill + be_buf_pts, tick_size)
-        if mfe_r < 0.45 or gain < be_buf_pts:
+        min_cushion = (
+            max(2.0 * tick_size, 0.15 * opt_risk_pts)
+            if opt_risk_pts > 0
+            else 2.0 * tick_size
+        )
+        if mfe_r < 0.45 or confirmed_peak_bid < entry_fill + be_buf_pts + min_cushion:
             return None, prev_floor
         if executable_bid is not None and (
-            executable_bid <= 0 or executable_bid < shield_px
+            executable_bid <= 0 or executable_bid < shield_px + tick_size
         ):
             return None, prev_floor
         if shield_px > prev_floor:
             return "STAGE1_OFI_SHIELD", shield_px
         return None, prev_floor
+    if active_rung == 1:
+        if mfe_r < 1.05:
+            return None, prev_floor
+        keep_frac = min(0.65, cfg.OFI_EXIT_TIGHT_KEEP)
+        stage_name = "STAGE1_OFI_TRAIL"
+    else:
+        keep_frac = cfg.OFI_EXIT_TIGHT_KEEP
+        stage_name = "STAGE2_OFI_LOCK"
     tight_px = round_to_tick(
-        entry_fill + max(be_buf_pts, cfg.OFI_EXIT_TIGHT_KEEP * gain), tick_size
+        entry_fill + max(be_buf_pts, keep_frac * gain), tick_size
     )
+    if executable_bid is not None:
+        if executable_bid <= 0:
+            return None, prev_floor
+        max_safe_sl = round_to_tick(executable_bid - tick_size, tick_size)
+        tight_px = min(tight_px, max_safe_sl)
     if tight_px > prev_floor:
-        return "STAGE2_OFI_LOCK", tight_px
+        return stage_name, tight_px
     return None, prev_floor
 
 
@@ -389,7 +409,8 @@ def apply_dynamic_ofi_floor_to_pos(
     executable_bid: Optional[float],
 ) -> Optional[str]:
     """Shared dynamic OFI floor update for both live Position and ShadowPosition
-    objects.
+    objects. STAGE1_OFI_SHIELD sets ofi_shield_armed without incrementing active_rung
+    so evaluate_classic_three_rung can still upgrade to rung1_floor_r (+0.25R).
     """
     dyn_stage, dyn_sl = compute_dynamic_microstructure_floor(
         entry_fill=float(getattr(pos, "entry_fill", 0.0)),
@@ -403,12 +424,13 @@ def apply_dynamic_ofi_floor_to_pos(
         top3_flow_ratio=float(getattr(opt_micro, "top3_flow_ratio", 1.0)),
         mfe_r=float(getattr(pos, "mfe_r", 0.0)),
         executable_bid=executable_bid,
+        opt_risk_pts=float(getattr(pos, "opt_risk_pts", 0.0)),
     )
     if dyn_stage is not None and dyn_sl > float(getattr(pos, "current_opt_sl", 0.0)):
         pos.exit_stage = dyn_stage
         pos.current_opt_sl = dyn_sl
         if dyn_stage == "STAGE1_OFI_SHIELD":
-            pos.active_rung = max(int(getattr(pos, "active_rung", 0)), 1)
+            pos.ofi_shield_armed = True
         return dyn_stage
     return None
 
@@ -427,10 +449,12 @@ def check_sl_breach_tick(
     """
     cur_ticks = int(getattr(pos, "sl_breach_ticks", 0)) + 1
     pos.sl_breach_ticks = cur_ticks
-    active_rung = int(getattr(pos, "active_rung", 0))
+    is_locked = int(getattr(pos, "active_rung", 0)) >= 1 or bool(
+        getattr(pos, "ofi_shield_armed", False)
+    )
     req_ticks = (
         int(getattr(cfg, "PROFIT_LOCK_CONFIRM_TICKS", 1))
-        if active_rung >= 1
+        if is_locked
         else profile.opt_stop_confirm_ticks
     )
     deep_breach = is_deep_sl_breach(
@@ -482,8 +506,10 @@ def apply_stagnation_tighten_to_pos(
 def resolve_sl_exit_reason(pos: Any, profile: cfg.AssetProfile) -> str:
     """Shared stop-loss exit reason classifier for live and shadow positions."""
     if pos.active_rung == 0:
+        if bool(getattr(pos, "ofi_shield_armed", False)):
+            return "EXIT_OFI_SHIELD"
         return "EXIT_OPT_SL"
-    if pos.exit_stage == "STAGE2_OFI_LOCK":
+    if pos.exit_stage in ("STAGE2_OFI_LOCK", "STAGE1_OFI_TRAIL"):
         return "EXIT_OFI_PROFIT_LOCK"
     return f"EXIT_RUNG{pos.active_rung}_FLOOR"
 

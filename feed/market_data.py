@@ -99,7 +99,9 @@ class MicrostructureSnapshot:
     ticks_seen: int = 0
     ofi_60s: float = 0.0
     ofi_z: float = 0.0
+    tape_delta_15s: float = 0.0
     tape_delta_60s: float = 0.0
+    last_trade_qty: int = 0
     cvd: float = 0.0
     micro_price: float = 0.0
     micro_skew_avg: float = 0.0
@@ -135,12 +137,14 @@ class _MicroTracker:
         self.last_micro_px: float = 0.0
         self.last_tbq_tsq: float = 1.0
         self.last_top3_flow: float = 1.0
+        self.last_trade_qty: int = 0
         self.last_oi: int = 0
         self.last_iv: Optional[float] = None
         self._ofi_win: Deque[Tuple[float, float]] = deque()
         self._ofi_hist: Deque[float] = deque(maxlen=120)
         self._tape_win: Deque[Tuple[float, float]] = deque()
         self._skew_win: Deque[float] = deque(maxlen=10)
+        self._top3_flow_win: Deque[float] = deque(maxlen=5)
         self._oi_win: Deque[Tuple[float, int]] = deque()
         self._oi_win_15m: Deque[Tuple[float, int]] = deque()
         self._px_win_15m: Deque[Tuple[float, float]] = deque()
@@ -202,6 +206,7 @@ class _MicroTracker:
 
     def on_tick(self, q: m.Quote, trade_qty: int) -> None:
         self.ticks_seen += 1
+        self.last_trade_qty = int(max(0, trade_qty))
         ts_s = q.ts.timestamp()
         if q.atp > 0:
             self.last_atp = q.atp
@@ -209,7 +214,9 @@ class _MicroTracker:
         if q.bid_depth and q.ask_depth:
             self._skew_win.append(q.micro_skew)
             t3a = q.top3_ask_qty
-            self.last_top3_flow = (q.top3_bid_qty / float(t3a)) if t3a > 0 else 1.0
+            t3_val = (q.top3_bid_qty / float(t3a)) if t3a > 0 else 1.0
+            self.last_top3_flow = t3_val
+            self._top3_flow_win.append(t3_val)
         if q.tbq > 0 and q.tsq > 0:
             self.last_tbq_tsq = q.tbq / float(q.tsq)
 
@@ -268,17 +275,24 @@ class _MicroTracker:
     def snapshot(self) -> MicrostructureSnapshot:
         ofi_60 = sum(v for _, v in self._ofi_win)
         tape_60 = sum(v for _, v in self._tape_win)
+        tape_cutoff_15 = (
+            self._tape_win[-1][0] - 15.0 if self._tape_win else 0.0
+        )
+        tape_15 = sum(v for t_s, v in self._tape_win if t_s >= tape_cutoff_15)
         ofi_z = 0.0
-        if len(self._ofi_hist) >= 5 and self._ofi_win:
+        if len(self._ofi_hist) >= 5 and self._ofi_win and self._tape_win:
             vals = list(self._ofi_hist)
             rms_v = (sum(x * x for x in vals) / len(vals)) ** 0.5
             if rms_v > 1e-6:
                 n_w = max(1, len(self._ofi_win))
                 ofi_z = ofi_60 / (rms_v * (n_w**0.5))
-            elif ofi_60 != 0.0:
-                ofi_z = 2.5 if ofi_60 > 0 else -2.5
         skew_avg = (
             (sum(self._skew_win) / len(self._skew_win)) if self._skew_win else 0.0
+        )
+        t3_avg = (
+            (sum(self._top3_flow_win) / len(self._top3_flow_win))
+            if self._top3_flow_win
+            else self.last_top3_flow
         )
         oi_d5 = (
             int(self._oi_win[-1][1] - self._oi_win[0][1])
@@ -309,13 +323,15 @@ class _MicroTracker:
             ticks_seen=self.ticks_seen,
             ofi_60s=round(ofi_60, 2),
             ofi_z=round(ofi_z, 2),
+            tape_delta_15s=round(tape_15, 2),
             tape_delta_60s=round(tape_60, 2),
+            last_trade_qty=self.last_trade_qty,
             cvd=round(self.cvd, 2),
             micro_price=round(self.last_micro_px, 4),
             micro_skew_avg=round(skew_avg, 3),
             atp=round(self.last_atp, 2),
             tbq_tsq_ratio=round(self.last_tbq_tsq, 3),
-            top3_flow_ratio=round(self.last_top3_flow, 3),
+            top3_flow_ratio=round(t3_avg, 3),
             oi=self.last_oi,
             oi_delta_5m=oi_d5,
             oi_delta_15m=oi_d15,

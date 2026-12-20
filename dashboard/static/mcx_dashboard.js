@@ -5051,15 +5051,90 @@
   // =========================================================================
   // GLOBAL CONTROLS & SSE STREAM (v3.8 HARDENED LIFECYCLE)
   // =========================================================================
+  let restartInProgress = false;
+
+  function setRestartButtonsBusy(busy) {
+    const btnMain = $("btnRestart");
+    const btnBanner = $("btnBannerRestart");
+    if (btnMain) {
+      btnMain.disabled = busy;
+      btnMain.textContent = busy ? "Restarting…" : "Restart";
+    }
+    if (btnBanner) {
+      btnBanner.disabled = busy;
+      btnBanner.textContent = busy ? "Restarting…" : "Restart Now";
+    }
+  }
+
+  async function waitForDaemonRestart(prevBootTs, prevPid = null) {
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    await sleep(650);
+    let sawDisconnect = false;
+    const maxAttempts = 60;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 2000) : null;
+      try {
+        const resp = await fetch(`/health?_=${Date.now()}`, {
+          cache: "no-store",
+          credentials: "same-origin",
+          signal: controller ? controller.signal : undefined,
+        });
+        if (timer) clearTimeout(timer);
+        if (resp.ok) {
+          const health = await resp.json().catch(() => null);
+          const nextBoot = parseBootTs(health && health.boot_ts);
+          const nextPid = Number(health && health.pid) || null;
+          const bootChanged = prevBootTs !== null && nextBoot !== null && nextBoot !== prevBootTs;
+          const pidChanged = prevPid !== null && nextPid !== null && nextPid !== prevPid;
+          const reconnectedAfterDrop = sawDisconnect && Boolean(health && health.ok);
+          if (bootChanged || pidChanged || reconnectedAfterDrop) {
+            const banner = $("codeChangedBanner");
+            if (banner) banner.classList.add("hidden");
+            if (nextBoot !== null) knownBootTs = nextBoot;
+            reloadingForBoot = true;
+            showToast("Daemon restarted — refreshing dashboard…");
+            window.location.reload();
+            return true;
+          }
+        } else {
+          sawDisconnect = true;
+        }
+      } catch (_) {
+        if (timer) clearTimeout(timer);
+        sawDisconnect = true;
+      }
+      await sleep(500);
+    }
+    return false;
+  }
+
   async function triggerRestart() {
+    if (restartInProgress) return;
     if (!confirm("Restart the background paper trading daemon?")) return;
+    const fallbackBootTs = knownBootTs !== null ? knownBootTs : parseBootTs(state && state.boot_ts);
+    const fallbackPid = Number(state && state.pid) || null;
+    restartInProgress = true;
+    setRestartButtonsBusy(true);
     try {
-      await apiJson("/api/restart", {
+      const res = await apiJson("/api/restart", {
         method: "POST",
         headers: { "X-Titanium-Action": "restart" },
       });
-      showToast("Daemon restarting — UI will reconnect automatically.");
+      const prevBootTs = parseBootTs(res && res.boot_ts) ?? fallbackBootTs;
+      const prevPid = Number(res && res.pid) || fallbackPid;
+      showToast("Daemon restarting — waiting for new instance…");
+      stopLiveStream();
+      const restarted = await waitForDaemonRestart(prevBootTs, prevPid);
+      if (!restarted) {
+        restartInProgress = false;
+        setRestartButtonsBusy(false);
+        showToast("Restart check timed out — refreshing state.");
+        await refreshOnce();
+      }
     } catch (err) {
+      restartInProgress = false;
+      setRestartButtonsBusy(false);
       showToast(err.message);
     }
   }

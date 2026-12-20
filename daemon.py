@@ -1540,7 +1540,7 @@ class ExpansionDaemon:
             if q is not None and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
                 live_bid = q.bid if q.bid > 0 else 0.0
             else:
-                live_bid = pos.last_live_bid or pos.entry_fill
+                live_bid = pos.last_live_bid if (pos.last_live_bid or 0.0) > 0 else 0.0
             live_iv = self.md.microstructure(pos.contract.instrument_key).iv
             rsn = self.positions.on_5m_bar_close(tid, live_bid, live_iv=live_iv)
             if rsn:
@@ -1564,7 +1564,7 @@ class ExpansionDaemon:
                     else (book_price(q, sp.contract, m.OrderSide.SELL, 1) or 0.0)
                 )
             else:
-                s_bid = sp.last_live_bid or sp.entry_fill
+                s_bid = sp.last_live_bid if (sp.last_live_bid or 0.0) > 0 else 0.0
             live_iv = self.md.microstructure(sp.contract.instrument_key).iv
             closed_sh = self.shadow_lab.on_5m_bar_close(
                 sp.contract.instrument_key, s_bid, now, live_iv=live_iv, shadow_id=sid
@@ -1575,22 +1575,18 @@ class ExpansionDaemon:
     def _manage_underlying_sl_tick(
         self, tid: str, pos: m.Position, quote: m.Quote, now: datetime
     ) -> None:
+        if not (pos.underlying_sl_active and pos.active_rung == 0):
+            return
         if exits.is_catastrophic_underlying_breach(
             pos.contract.side, quote.ltp, pos.underlying_entry, pos.underlying_sl
         ):
             self._execute_exit(tid, "EXIT_UNDERLYING_SL", now)
             return
-        if not (pos.underlying_sl_active and pos.active_rung == 0):
-            return
         u_breached = (
             pos.contract.side == m.Side.CE and quote.ltp <= pos.underlying_sl
         ) or (pos.contract.side == m.Side.PE and quote.ltp >= pos.underlying_sl)
-        opt_q = self.md.latest_quote(pos.contract.instrument_key)
-        ref_bid = (
-            opt_q.bid if (opt_q and opt_q.bid > 0) else pos.last_live_bid
-        ) or pos.entry_fill
         prev_u_breach = pos.u_sl_breach_ticks
-        if u_breached and ref_bid < pos.entry_fill:
+        if u_breached:
             pos.u_sl_breach_ticks += 1
             if pos.u_sl_breach_ticks >= 2:
                 self._execute_exit(tid, "EXIT_UNDERLYING_SL", now)
@@ -1769,6 +1765,34 @@ class ExpansionDaemon:
                 and book_price(q, sig.contract, m.OrderSide.BUY, eff_lots) is None
             ):
                 eff_lots -= 1
+        if eff_lots < lots:
+            eff_units = eff_lots * sig.contract.lot_size
+            eff_risk_rs = sig.opt_risk_pts * eff_units
+            est_px = q.ask if q.ask > 0 else sig.signal_ask
+            eff_rt_chg = (
+                compute_order_charges(prof.exchange, "BUY", eff_units, est_px)["total"]
+                + compute_order_charges(prof.exchange, "SELL", eff_units, est_px)["total"]
+            )
+            if eff_risk_rs < prof.min_trade_risk_rs or (
+                eff_risk_rs > 0 and eff_rt_chg > 0.20 * eff_risk_rs
+            ):
+                self.strategy._emit(
+                    m.DecisionEvent(
+                        now,
+                        sig.lane,
+                        sig.symbol,
+                        sig.bar_ts,
+                        m.DecisionStatus.INVALIDATED_PRE_EXEC,
+                        "DOWNSIZE_FEE_DRAG",
+                        detail=(
+                            f"{sig.contract.trading_symbol} {lots}->{eff_lots} " 
+                            f"risk={eff_risk_rs:.0f} chg={eff_rt_chg:.0f}"
+                        ),
+                        signal_id=sig.signal_id,
+                        shadow_tags=sig.shadow_tags,
+                    )
+                )
+                return False
         ok_margin, broker_telemetry = self.check_pre_trade_margin_and_greeks(
             sig, prof, eff_lots, now=now
         )

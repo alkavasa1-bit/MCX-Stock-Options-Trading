@@ -2809,7 +2809,7 @@ def _route_index(ctx: _DashboardCtx):
 
 def _route_health(ctx: _DashboardCtx):
     st = ctx.state_provider()
-    return jsonify(
+    resp = jsonify(
         {
             "ok": True,
             "pid": os.getpid(),
@@ -2825,6 +2825,8 @@ def _route_health(ctx: _DashboardCtx):
             "parse_errors": get_parse_errors(),
         }
     )
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    return resp
 
 
 def _route_api_state(ctx: _DashboardCtx):
@@ -2907,7 +2909,9 @@ def _route_api_restart(
     threading.Thread(
         target=_delayed, name="expansion_restart_trigger", daemon=True
     ).start()
-    return jsonify({"ok": True, "restarting": True})
+    return jsonify(
+        {"ok": True, "restarting": True, "boot_ts": ctx.boot_ts, "pid": os.getpid()}
+    )
 
 
 def _route_api_lane_pause(
@@ -3574,6 +3578,7 @@ def create_app(
         template_folder=str(DASH_DIR / "templates"),
         static_folder=str(DASH_DIR / "static"),
     )
+    app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 
     @app.after_request
     def _set_security_headers(resp: Response) -> Response:
@@ -3584,6 +3589,10 @@ def create_app(
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
             "object-src 'none'",
         )
+        if request.path.startswith("/static/"):
+            resp.headers["Cache-Control"] = (
+                "no-store, no-cache, must-revalidate, max-age=0"
+            )
         return resp
 
     ctx = _DashboardCtx(

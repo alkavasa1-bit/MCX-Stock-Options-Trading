@@ -935,10 +935,10 @@ class TestTradeFlowAuditFixes(unittest.TestCase):
         self.assertGreater(snap.adx14, 0.0)
 
     def test_dynamic_ofi_shield_protects_mid_zone_g2r(self) -> None:
-        # Below 0.70R or with executable_bid below BE must NOT trigger red exit
+        # Below 0.45R or with executable_bid below BE must NOT trigger red exit
         stage_low, _ = exits.compute_dynamic_microstructure_floor(
             entry_fill=100.0,
-            confirmed_peak_bid=106.0,
+            confirmed_peak_bid=104.0,
             be_buf_pts=0.50,
             tick_size=0.05,
             active_rung=0,
@@ -946,13 +946,13 @@ class TestTradeFlowAuditFixes(unittest.TestCase):
             ofi_z=-2.1,
             micro_skew_avg=-0.20,
             top3_flow_ratio=0.45,
-            mfe_r=0.60,
+            mfe_r=0.40,
             executable_bid=102.0,
         )
         self.assertIsNone(stage_low)
         stage_thin, _ = exits.compute_dynamic_microstructure_floor(
             entry_fill=100.0,
-            confirmed_peak_bid=107.5,
+            confirmed_peak_bid=105.5,
             be_buf_pts=0.50,
             tick_size=0.05,
             active_rung=0,
@@ -960,13 +960,13 @@ class TestTradeFlowAuditFixes(unittest.TestCase):
             ofi_z=-2.1,
             micro_skew_avg=-0.20,
             top3_flow_ratio=0.45,
-            mfe_r=0.75,
+            mfe_r=0.55,
             executable_bid=99.0,
         )
         self.assertIsNone(stage_thin)
         stage, floor = exits.compute_dynamic_microstructure_floor(
             entry_fill=100.0,
-            confirmed_peak_bid=107.5,
+            confirmed_peak_bid=105.5,
             be_buf_pts=0.50,
             tick_size=0.05,
             active_rung=0,
@@ -974,7 +974,7 @@ class TestTradeFlowAuditFixes(unittest.TestCase):
             ofi_z=-2.1,
             micro_skew_avg=-0.20,
             top3_flow_ratio=0.45,
-            mfe_r=0.75,
+            mfe_r=0.55,
             executable_bid=101.0,
         )
         self.assertEqual(stage, "STAGE1_OFI_SHIELD")

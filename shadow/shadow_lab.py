@@ -396,26 +396,42 @@ class ShadowStrategyLab:
             or (pos.contract.side == m.Side.PE and underlying_ltp >= pos.underlying_sl)
         )
         u_healthy = (underlying_ltp > 0) and (not u_breached)
-        if underlying_ltp > 0 and exits.is_catastrophic_underlying_breach(
-            pos.contract.side, underlying_ltp, pos.underlying_entry, pos.underlying_sl
+        u_stale = underlying_ltp <= 0
+        if (
+            pos.active_rung == 0
+            and underlying_ltp > 0
+            and exits.is_catastrophic_underlying_breach(
+                pos.contract.side, underlying_ltp, pos.underlying_entry, pos.underlying_sl
+            )
         ):
             return "EXIT_UNDERLYING_SL"
-        repeated_stub = exits.is_micro_stub_glitch(prev_bid, pos.entry_fill, u_healthy)
+        repeated_stub = exits.is_micro_stub_glitch(
+            prev_bid, pos.entry_fill, u_healthy, underlying_stale=u_stale
+        )
         if exits.is_catastrophic_opt_breach(
-            live_bid, pos.entry_fill, pos.opt_risk_pts, u_healthy and not repeated_stub
+            live_bid,
+            pos.entry_fill,
+            pos.opt_risk_pts,
+            u_healthy and not repeated_stub,
+            underlying_stale=u_stale and not repeated_stub,
         ):
             return "EXIT_OPT_SL"
         if live_bid <= pos.current_opt_sl and not exits.is_micro_stub_glitch(
-            live_bid, pos.entry_fill, u_healthy
+            live_bid, pos.entry_fill, u_healthy, underlying_stale=u_stale
         ):
             if exits.check_sl_breach_tick(
-                pos, live_bid, profile, u_healthy, repeated_stub
+                pos,
+                live_bid,
+                profile,
+                u_healthy,
+                repeated_stub,
+                underlying_stale=u_stale,
             ):
                 return exits.resolve_sl_exit_reason(pos, profile)
         else:
             pos.sl_breach_ticks = max(0, pos.sl_breach_ticks - 1)
         if count_underlying_breach:
-            if pos.active_rung == 0 and u_breached and live_bid < pos.entry_fill:
+            if pos.active_rung == 0 and u_breached:
                 pos.u_sl_breach_ticks += 1
                 if pos.u_sl_breach_ticks >= 2:
                     return "EXIT_UNDERLYING_SL"
@@ -463,8 +479,8 @@ class ShadowStrategyLab:
         if floor_exit is not None:
             return self._close_shadow(sid, live_bid, floor_exit, now)
         if opt_micro is not None and (
-            (pos.active_rung >= 2 and pos.mfe_r >= 1.50)
-            or (pos.active_rung == 0 and pos.mfe_r >= 0.70)
+            (pos.active_rung >= 2 and pos.mfe_r >= profile.rung2_arm_r)
+            or (pos.active_rung == 0 and pos.mfe_r >= 0.45)
         ):
             exits.apply_dynamic_ofi_floor_to_pos(pos, opt_micro, be_buf, live_bid)
         stop_exit = self._check_shadow_stop_breach(
@@ -541,7 +557,7 @@ class ShadowStrategyLab:
             ref_bid = fresh_px if fresh_px is not None else (pos.last_live_bid or pos.entry_fill)
             if ref_bid <= 0:
                 continue
-            if exits.is_catastrophic_underlying_breach(
+            if pos.active_rung == 0 and exits.is_catastrophic_underlying_breach(
                 pos.contract.side, underlying_ltp, pos.underlying_entry, pos.underlying_sl
             ):
                 if fresh_px is not None:
@@ -557,7 +573,7 @@ class ShadowStrategyLab:
             ) or (
                 pos.contract.side == m.Side.PE and underlying_ltp >= pos.underlying_sl
             )
-            if pos.active_rung == 0 and u_breached and ref_bid < pos.entry_fill:
+            if pos.active_rung == 0 and u_breached:
                 pos.u_sl_breach_ticks += 1
                 if pos.u_sl_breach_ticks >= 2:
                     if fresh_px is not None:
@@ -591,7 +607,11 @@ class ShadowStrategyLab:
         if dt_rsn:
             return dt_rsn
         iv_rsn = exits.check_iv_crush_stall(
-            pos.bars_held, pos.mfe_r, pos.entry_iv, live_iv
+            pos.bars_held,
+            pos.mfe_r,
+            pos.entry_iv,
+            live_iv,
+            opt_risk_pts=pos.opt_risk_pts,
         )
         if iv_rsn:
             return iv_rsn

@@ -145,7 +145,7 @@ class RiskManager:
                     )
             cd_bars = profile.post_loss_cooldown_bars
         else:
-            if trade.net_pnl_inr > cfg.MIN_WIN_RESET_INR:
+            if trade.net_pnl_inr > cfg.MIN_WIN_RESET_INR and trade.net_r >= 0.20:
                 self._lane_consec_losses[lane_key] = 0
             cd_bars = profile.post_win_cooldown_bars
 
@@ -544,8 +544,16 @@ class RiskManager:
             if risk_budget >= total_risk_1lot
             else 0
         )
+        day_r = self._lane_day_r.get(lane_key, 0.0)
+        consec = self._lane_consec_losses.get(lane_key, 0)
+        stepdown = (day_r <= cfg.INTRADAY_R_STEPDOWN_THRESH) or (
+            consec >= cfg.INTRADAY_CONSEC_LOSS_STEPDOWN
+        )
+        eff_max_lots = (
+            max(1, profile.max_lots_cap // 2) if stepdown else profile.max_lots_cap
+        )
         lots, cap_err = self._apply_lot_caps(
-            min(profile.max_lots_cap, max(1, raw_lots)),
+            min(eff_max_lots, max(1, raw_lots)),
             signal,
             profile,
             lane_open,

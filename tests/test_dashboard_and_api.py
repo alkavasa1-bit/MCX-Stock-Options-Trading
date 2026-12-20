@@ -505,8 +505,56 @@ class TestDashboardSecurityAndControlRoutes(unittest.TestCase):
 
             r_rst = client.post("/api/restart", json={}, headers=headers)
             self.assertEqual(r_rst.status_code, 200)
-            self.assertTrue(r_rst.get_json().get("restarting"))
+            rst_body = r_rst.get_json()
+            self.assertTrue(rst_body.get("restarting"))
+            self.assertGreater(float(rst_body.get("boot_ts", 0)), 0.0)
+            self.assertGreater(int(rst_body.get("pid", 0)), 0)
             self.assertTrue(restarted.wait(timeout=2.0))
+
+    def test_restart_health_no_store_boot_ts_transition_and_js_auto_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app_before = pdash.create_app(lambda: {"market_closed": True}, reports_dir=Path(td))
+            c_before = app_before.test_client()
+            idx = c_before.get("/")
+            self.assertEqual(idx.status_code, 200)
+            idx_html = idx.get_data(as_text=True)
+            self.assertIn("mcx_dashboard.js?v=", idx_html)
+
+            with c_before.get("/static/mcx_dashboard.js") as js_resp:
+                self.assertEqual(js_resp.status_code, 200)
+                self.assertIn("no-store", js_resp.headers.get("Cache-Control", ""))
+
+            h1 = c_before.get("/health")
+            self.assertEqual(h1.status_code, 200)
+            self.assertIn("no-store", h1.headers.get("Cache-Control", ""))
+            boot1 = float(h1.get_json()["boot_ts"])
+            self.assertGreater(boot1, 0.0)
+
+            time.sleep(0.01)
+            app_after = pdash.create_app(lambda: {"market_closed": True}, reports_dir=Path(td))
+            c_after = app_after.test_client()
+            h2 = c_after.get("/health")
+            self.assertEqual(h2.status_code, 200)
+            self.assertIn("no-store", h2.headers.get("Cache-Control", ""))
+            boot2 = float(h2.get_json()["boot_ts"])
+            self.assertNotEqual(boot1, boot2)
+
+            st_after = c_after.get("/api/state").get_json()
+            self.assertFalse(st_after.get("code_changed"))
+            self.assertEqual(st_after.get("changed_files"), [])
+
+        js_src = (
+            Path(__file__).resolve().parents[1]
+            / "dashboard"
+            / "static"
+            / "mcx_dashboard.js"
+        ).read_text(encoding="utf-8")
+        self.assertIn("async function waitForDaemonRestart(prevBootTs, prevPid = null)", js_src)
+        self.assertIn('fetch(`/health?_=${Date.now()}`', js_src)
+        self.assertIn("if (bootChanged || pidChanged || reconnectedAfterDrop)", js_src)
+        self.assertIn('banner.classList.add("hidden")', js_src)
+        self.assertIn("await waitForDaemonRestart(prevBootTs, prevPid)", js_src)
+        self.assertIn("window.location.reload()", js_src)
 
 
 

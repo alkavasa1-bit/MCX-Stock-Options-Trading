@@ -334,6 +334,7 @@ class IndicatorSnapshot:
     last_bar: Optional[m.Bar] = None
     prev_bar: Optional[m.Bar] = None
     vwap: float = 0.0
+    prev_vwap: float = 0.0
     ema_fast: float = 0.0
     ema_slow: float = 0.0
     atr14: float = 0.0
@@ -378,6 +379,7 @@ class _BarSeries:
     sess_pv: float = 0.0
     sess_vol: float = 0.0
     sess_bar_count: int = 0
+    prev_vwap: float = 0.0
     ema_fast: float = 0.0
     ema_slow: float = 0.0
     atr14: float = 0.0
@@ -414,6 +416,9 @@ class _BarSeries:
             self.sess_pv = 0.0
             self.sess_vol = 0.0
             self.sess_bar_count = 0
+            self.prev_vwap = 0.0
+        else:
+            self.prev_vwap = self.vwap if self.sess_vol > 0 else 0.0
 
         tp = (bar.high + bar.low + bar.close) / 3.0
         vol = max(0.0, float(bar.volume))
@@ -817,6 +822,7 @@ class MarketDataStore:
             last_bar=last_bar,
             prev_bar=prev_bar,
             vwap=live_atp if live_atp > 0 else s.vwap,
+            prev_vwap=s.prev_vwap,
             ema_fast=s.ema_fast,
             ema_slow=s.ema_slow,
             atr14=s.atr14,
@@ -864,6 +870,28 @@ class MarketDataStore:
             if b.ts.date() == cur_day:
                 return b.open
         return 0.0
+
+    def session_high_low(
+        self, instrument_key: str, tf_min: int = 5
+    ) -> Tuple[float, float]:
+        quote = self.latest_quote(instrument_key)
+        if quote is not None and quote.session_high > quote.session_low > 0:
+            return float(quote.session_high), float(quote.session_low)
+        s = self._series.get((instrument_key, tf_min)) or self._series.get(
+            (instrument_key, 15)
+        )
+        if s is None or not s.bars:
+            return 0.0, 0.0
+        cur_day = quote.ts.date() if quote is not None else s.bars[-1].ts.date()
+        day_bars = [b for b in s.bars if b.ts.date() == cur_day]
+        if not day_bars:
+            return 0.0, 0.0
+        hi = max(b.high for b in day_bars)
+        lo = min(b.low for b in day_bars)
+        if quote is not None and quote.ltp > 0:
+            hi = max(hi, quote.ltp)
+            lo = min(lo, quote.ltp)
+        return (hi, lo) if hi > lo > 0 else (0.0, 0.0)
 
     def intraday_change_pct(
         self, instrument_key: str, tf_min: int = 15

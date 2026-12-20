@@ -244,16 +244,25 @@ class PositionManager:
                 pos.contract.side == m.Side.PE and underlying_ltp >= pos.underlying_sl
             )
         underlying_healthy = (underlying_ltp > 0) and (not u_breached)
+        underlying_stale = underlying_ltp <= 0
 
-        if underlying_ltp > 0 and exits.is_catastrophic_underlying_breach(
-            pos.contract.side, underlying_ltp, pos.underlying_entry, pos.underlying_sl
+        if (
+            pos.underlying_sl_active
+            and pos.active_rung == 0
+            and underlying_ltp > 0
+            and exits.is_catastrophic_underlying_breach(
+                pos.contract.side, underlying_ltp, pos.underlying_entry, pos.underlying_sl
+            )
         ):
             return "EXIT_UNDERLYING_SL"
 
         repeated_stub = bool(
             previous_bid
             and exits.is_micro_stub_glitch(
-                previous_bid, pos.entry_fill, underlying_healthy
+                previous_bid,
+                pos.entry_fill,
+                underlying_healthy,
+                underlying_stale=underlying_stale,
             )
         )
         if exits.is_catastrophic_opt_breach(
@@ -261,16 +270,25 @@ class PositionManager:
             pos.entry_fill,
             pos.opt_risk_pts,
             underlying_healthy and not repeated_stub,
+            underlying_stale=underlying_stale and not repeated_stub,
         ):
             return "EXIT_OPT_SL"
 
         prev_breach = (pos.sl_breach_ticks, pos.u_sl_breach_ticks)
         if live_bid <= pos.current_opt_sl:
             if not exits.is_micro_stub_glitch(
-                live_bid, pos.entry_fill, underlying_healthy
+                live_bid,
+                pos.entry_fill,
+                underlying_healthy,
+                underlying_stale=underlying_stale,
             ):
                 if exits.check_sl_breach_tick(
-                    pos, live_bid, profile, underlying_healthy, repeated_stub
+                    pos,
+                    live_bid,
+                    profile,
+                    underlying_healthy,
+                    repeated_stub,
+                    underlying_stale=underlying_stale,
                 ):
                     return exits.resolve_sl_exit_reason(pos, profile)
         else:
@@ -293,6 +311,7 @@ class PositionManager:
         u_breached: bool,
         count_underlying_breach: bool,
     ) -> bool:
+        del live_bid
         if not (
             count_underlying_breach
             and pos.underlying_sl_active
@@ -300,7 +319,7 @@ class PositionManager:
             and underlying_ltp > 0
         ):
             return False
-        if u_breached and live_bid < pos.entry_fill:
+        if u_breached:
             pos.u_sl_breach_ticks += 1
             return pos.u_sl_breach_ticks >= 2
         pos.u_sl_breach_ticks = 0
@@ -369,8 +388,8 @@ class PositionManager:
             return r3_exit
 
         if opt_micro is not None and (
-            (pos.active_rung >= 2 and pos.mfe_r >= 1.50)
-            or (pos.active_rung == 0 and pos.mfe_r >= 0.70)
+            (pos.active_rung >= 2 and pos.mfe_r >= profile.rung2_arm_r)
+            or (pos.active_rung == 0 and pos.mfe_r >= 0.45)
         ):
             dyn_stage = exits.apply_dynamic_ofi_floor_to_pos(
                 pos, opt_micro, be_buf_pts, replay_bid
@@ -415,7 +434,12 @@ class PositionManager:
             if dt_exit is not None:
                 return dt_exit
             iv_exit = exits.check_iv_crush_stall(
-                pos.bars_held, pos.mfe_r, pos.entry_iv, live_iv
+                pos.bars_held,
+                pos.mfe_r,
+                pos.entry_iv,
+                live_iv,
+                vega=pos.entry_telemetry.get("opt_vega"),
+                opt_risk_pts=pos.opt_risk_pts,
             )
             if iv_exit is not None:
                 return iv_exit

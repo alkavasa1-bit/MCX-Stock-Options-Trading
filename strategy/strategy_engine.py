@@ -14,6 +14,7 @@ from core import config as cfg
 from core.io_utils import append_jsonl_locked
 from core import models as m
 from core.pricing import (
+    book_price,
     compute_opt_risk_pts,
     compute_order_charges,
     compute_structural_risk_pts,
@@ -374,19 +375,24 @@ class StrategyEngine:
     ) -> Optional[m.Side]:
         rev_body_min = max(0.40, profile.min_body_ratio)
         rev_vol_min = max(1.15, profile.min_vol_ratio)
-        if bar.body_ratio < rev_body_min or snap.vol_ratio < rev_vol_min:
+        if (
+            bar.body_ratio < rev_body_min
+            or snap.vol_ratio < rev_vol_min
+            or (snap.er_13 < 0.25 and snap.adx14 < 18.0)
+        ):
             return None
         if snap.vwap <= 0:
             return None
+        prev_vwap = snap.prev_vwap if snap.prev_vwap > 0 else snap.vwap
         if (
-            ref_prev.close <= snap.vwap
+            ref_prev.close <= prev_vwap
             and bar.close > snap.vwap
             and bar.close > bar.open
             and bar.close > ref_prev.high
         ):
             return m.Side.CE
         if (
-            ref_prev.close >= snap.vwap
+            ref_prev.close >= prev_vwap
             and bar.close < snap.vwap
             and bar.close < bar.open
             and bar.close < ref_prev.low
@@ -405,7 +411,11 @@ class StrategyEngine:
     ) -> Optional[m.Side]:
         rev_body_min = max(0.40, profile.min_body_ratio)
         rev_vol_min = max(1.15, profile.min_vol_ratio)
-        if bar.body_ratio < rev_body_min or snap.vol_ratio < rev_vol_min:
+        if (
+            bar.body_ratio < rev_body_min
+            or snap.vol_ratio < rev_vol_min
+            or (snap.er_13 < 0.25 and snap.adx14 < 18.0)
+        ):
             return None
         sweep_low = (
             snap.pdl
@@ -420,6 +430,7 @@ class StrategyEngine:
         if (
             sweep_low > 0
             and bar.close > sweep_low
+            and (snap.vwap <= 0 or bar.close > snap.vwap)
             and bar.close > bar.open
             and bar.close > ref_prev.high
         ):
@@ -427,6 +438,7 @@ class StrategyEngine:
         if (
             sweep_high > 0
             and bar.close < sweep_high
+            and (snap.vwap <= 0 or bar.close < snap.vwap)
             and bar.close < bar.open
             and bar.close < ref_prev.low
         ):
@@ -953,11 +965,16 @@ class StrategyEngine:
         )
         u_q = self.md.latest_quote(underlying_key) if underlying_key else None
         u_ms = self.md.microstructure(underlying_key) if underlying_key else None
-        u_day_range_pos = (
-            _range_pos(underlying_ltp, u_q.session_low, u_q.session_high)
-            if u_q is not None
-            else None
+        u_sess_hi, u_sess_lo = (
+            (u_q.session_high, u_q.session_low)
+            if (u_q is not None and u_q.session_high > u_q.session_low > 0)
+            else (
+                self.md.session_high_low(underlying_key, profile.signal_timeframe_min)
+                if underlying_key
+                else (0.0, 0.0)
+            )
         )
+        u_day_range_pos = _range_pos(underlying_ltp, u_sess_lo, u_sess_hi)
         u_vwap_dist_atr: Optional[float] = None
         if snap is not None and snap.vwap > 0 and atr14 > 0 and underlying_ltp > 0:
             signed_vwap = (
@@ -1085,6 +1102,10 @@ class StrategyEngine:
         """
         if q is None or not q.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
             return "OPT_QUOTE_STALE", False
+        if q.ltt_ms > 0:
+            max_trade_age = 90.0 if profile.exchange == "MCX_FO" else 60.0
+            if (now - q.trade_ts).total_seconds() > max_trade_age:
+                return "OPT_QUOTE_STALE", False
         if q.ask < profile.min_premium:
             return "LOW_PREM", False
         if (
@@ -1161,15 +1182,22 @@ class StrategyEngine:
         bar: m.Bar,
         cand_tags: List[str],
     ) -> Tuple[Optional[str], bool]:
-        del cand, bar
+        del bar
         flow = analyze_orderbook(q, evap_ratio=profile.evaporating_bid_ratio)
         if flow.has_depth and self._apply_filter(
             "EVAPORATING_BID", profile_key, flow.is_evaporating_bid, cand_tags
         ):
             return "EVAPORATING_BID", True
+        opt_ms = self.md.microstructure(cand.instrument_key)
+        active_buyer_flow = (
+            opt_ms.ticks_seen >= 2
+            and opt_ms.ofi_z > 0.0
+            and opt_ms.tape_delta_60s > 0.0
+        )
         if (
             q.atp > 0
             and q.ltp > 0
+            and not active_buyer_flow
             and self._apply_filter(
                 "OPT_BELOW_ATP", profile_key, q.ltp < q.atp * 0.98, cand_tags
             )
@@ -1350,6 +1378,13 @@ class StrategyEngine:
             if raw_struct < min_opt_risk
             else ("CAP" if raw_struct > max_opt_risk else "STRUCTURAL")
         )
+        if risk_clamp_mode == "FLOOR" and delta_used > 0:
+            u_sl_dist = max(u_sl_dist, opt_risk_pts / max(0.25, delta_used))
+            u_sl = (
+                (bar.close - u_sl_dist)
+                if side == m.Side.CE
+                else (bar.close + u_sl_dist)
+            )
 
         entry_telemetry = self._build_entry_telemetry(
             profile_key=profile_key,
@@ -1390,15 +1425,26 @@ class StrategyEngine:
             or (
                 opt_drift_r is None
                 and u_drift_5m_atr is not None
-                and float(u_drift_5m_atr) >= 1.5 * profile.sl_atr_mult
+                and float(u_drift_5m_atr) >= 1.0 * profile.sl_atr_mult
             )
         )
-        range_extreme = (
-            u_range_pos is not None
-            and drift_extreme
-            and (
-                (side == m.Side.CE and float(u_range_pos) >= max_range_pos)
-                or (side == m.Side.PE and float(u_range_pos) <= (1.0 - max_range_pos))
+        side_range_pos = (
+            (float(u_range_pos) if side == m.Side.CE else (1.0 - float(u_range_pos)))
+            if u_range_pos is not None
+            else None
+        )
+        slow_grind_extreme = (
+            side_range_pos is not None
+            and side_range_pos >= 0.90
+            and u_vwap_dist is not None
+            and float(u_vwap_dist) >= 2.5
+        )
+        range_extreme = bool(
+            slow_grind_extreme
+            or (
+                side_range_pos is not None
+                and drift_extreme
+                and side_range_pos >= max_range_pos
             )
         )
         if self._apply_filter(
@@ -1464,15 +1510,21 @@ class StrategyEngine:
 
         max_iv_spike_pct = float(cfg.MAX_PRE_ENTRY_IV_SPIKE_5M_PCT)
         opt_micro_skew = entry_telemetry.get("opt_micro_skew")
-        iv_blowoff_triggered = (
-            iv_pre5m_chg_pct is not None
-            and iv_pre5m_chg_pct >= max_iv_spike_pct
-            and (
-                profile_key != "NSE_STOCK"
-                or opt_micro_skew is None
-                or float(opt_micro_skew) < 0.0
-            )
+        skew_confirms_blowoff = (
+            profile_key != "NSE_STOCK"
+            or opt_micro_skew is None
+            or float(opt_micro_skew) < 0.0
         )
+        if side == m.Side.PE:
+            iv_blowoff_triggered = iv_pre5m_chg_pct is not None and (
+                iv_pre5m_chg_pct >= 2.0 * max_iv_spike_pct
+                or (iv_pre5m_chg_pct >= 1.5 * max_iv_spike_pct and skew_confirms_blowoff)
+            )
+        else:
+            iv_blowoff_triggered = iv_pre5m_chg_pct is not None and (
+                iv_pre5m_chg_pct >= 2.5 * max_iv_spike_pct
+                or (iv_pre5m_chg_pct >= max_iv_spike_pct and skew_confirms_blowoff)
+            )
         if iv_blowoff_triggered and self._apply_filter(
             "IV_SPIKE_PRE5M",
             profile_key,
@@ -1614,12 +1666,80 @@ class StrategyEngine:
                 verdict,
             )
 
-        live_q = self.md.latest_quote(chosen_contract.instrument_key)
         if (
-            live_q is None
-            or live_q.ask
-            > sig.signal_ask + cfg.MAX_CHASE_TICKS * chosen_contract.tick_size
+            sig.opt_risk_pts > 0
+            and chosen_quote.abs_spread > 0
+            and (chosen_quote.abs_spread / sig.opt_risk_pts) > 0.35
         ):
+            if not self._should_emit_reject(
+                sig_id, "FRICTION_SPREAD_HIGH", dedupe_rejects
+            ):
+                return None, None, verdict
+            return (
+                self._emit(
+                    m.DecisionEvent(
+                        now,
+                        lane,
+                        symbol,
+                        bar.ts,
+                        m.DecisionStatus.REJECTED_RISK,
+                        "FRICTION_SPREAD_HIGH",
+                        detail=(
+                            f"spread={chosen_quote.abs_spread:.2f} > 35% of "
+                            f"1R={sig.opt_risk_pts:.2f}"
+                        ),
+                        signal_id=sig_id,
+                        shadow_tags=tuple(chosen_shadow_tags),
+                    )
+                ),
+                None,
+                verdict,
+            )
+        total_1r_inr = sig.opt_risk_pts * verdict.lots * chosen_contract.lot_size
+        if total_1r_inr > 0 and (verdict.est_charges_rs / total_1r_inr) > 0.20:
+            if not self._should_emit_reject(
+                sig_id, "FRICTION_FEE_HIGH", dedupe_rejects
+            ):
+                return None, None, verdict
+            return (
+                self._emit(
+                    m.DecisionEvent(
+                        now,
+                        lane,
+                        symbol,
+                        bar.ts,
+                        m.DecisionStatus.REJECTED_RISK,
+                        "FRICTION_FEE_HIGH",
+                        detail=(
+                            f"charges={verdict.est_charges_rs:.2f} > 20% of "
+                            f"1R={total_1r_inr:.2f}"
+                        ),
+                        signal_id=sig_id,
+                        shadow_tags=tuple(chosen_shadow_tags),
+                    )
+                ),
+                None,
+                verdict,
+            )
+
+        live_q = self.md.latest_quote(chosen_contract.instrument_key)
+        max_chase_px = sig.signal_ask + cfg.MAX_CHASE_TICKS * chosen_contract.tick_size
+        price_ran_away = live_q is None or live_q.ask > max_chase_px
+        if not price_ran_away and live_q is not None and live_q.ask_depth:
+            fill_vwap = book_price(
+                live_q, chosen_contract, m.OrderSide.BUY, verdict.lots
+            )
+            if (
+                fill_vwap is None
+                or fill_vwap > max_chase_px
+                or (
+                    live_q.bid > 0
+                    and sig.opt_risk_pts > 0
+                    and (fill_vwap - live_q.bid) > 0.40 * sig.opt_risk_pts
+                )
+            ):
+                price_ran_away = True
+        if price_ran_away:
             if not self._should_emit_reject(sig_id, "PRICE_RAN_AWAY", dedupe_rejects):
                 return None, None, verdict
             self._maybe_spawn_ghost(
@@ -1720,12 +1840,17 @@ class StrategyEngine:
         trigger_px = 0.0
 
         pdhl_name = f"PDHL_{tf}M"
-        if (not allowed or pdhl_name in allowed) and pdhl_name not in blocked_for_sym:
+        if (
+            (not allowed or pdhl_name in allowed)
+            and pdhl_name not in blocked_for_sym
+            and snap.adx14 >= eff_adx_min
+        ):
             if (
                 snap.pdh > 0
+                and snap.ema_fast > snap.ema_slow
                 and bar.close <= snap.pdh
                 and (snap.pdh - bar.close) <= 0.60 * snap.atr14
-                and bar.close >= snap.vwap - 0.25 * snap.atr14
+                and bar.close >= snap.vwap
                 and ((snap.pdh - snap.vwap) / snap.atr14) <= max_vwap_atr
             ):
                 armed_side = m.Side.CE
@@ -1733,9 +1858,10 @@ class StrategyEngine:
                 trigger_px = snap.pdh + break_buf
             elif (
                 snap.pdl > 0
+                and snap.ema_fast < snap.ema_slow
                 and bar.close >= snap.pdl
                 and (bar.close - snap.pdl) <= 0.60 * snap.atr14
-                and bar.close <= snap.vwap + 0.25 * snap.atr14
+                and bar.close <= snap.vwap
                 and ((snap.vwap - snap.pdl) / snap.atr14) <= max_vwap_atr
             ):
                 armed_side = m.Side.PE
@@ -1747,6 +1873,7 @@ class StrategyEngine:
             and (not allowed or "EMA_PULLBACK" in allowed)
             and "EMA_PULLBACK" not in blocked_for_sym
             and snap.adx14 >= eff_adx_min
+            and bar.bar_range <= 1.8 * snap.atr14
         ):
             if (
                 snap.ema_fast > snap.ema_slow
@@ -1808,7 +1935,7 @@ class StrategyEngine:
             "setup_reason": armed_setup,
             "trigger_px": round(trigger_px, 4),
             "bar_ts": bar.ts,
-            "expires_ts": bar.ts + timedelta(minutes=2 * tf),
+            "expires_ts": bar.ts + timedelta(minutes=tf),
             "atr14": snap.atr14,
             "ref_close": bar.close,
             "snap": snap,
@@ -1833,7 +1960,7 @@ class StrategyEngine:
     ) -> Tuple[Optional[m.DecisionEvent], Optional[m.Signal], Optional[m.RiskVerdict]]:
         """Stage 2 of Two-Stage ARMED -> FIRING intrabar trigger.
         Fires immediately on live underlying ticks breaking the armed level with
-        non-negative 60s underlying tape delta.
+        active traded volume and non-negative 60s underlying tape delta.
         """
         if not bool(getattr(cfg, "ARMED_INTRABAR_ENABLED", True)):
             return None, None, None
@@ -1874,6 +2001,15 @@ class StrategyEngine:
                 return None, None, None
             if side == m.Side.PE and u_ms.tape_delta_60s > 0.0:
                 return None, None, None
+        has_trade_activity = quote.ltq > 0 or (
+            u_ms.ticks_seen >= 2
+            and (
+                (side == m.Side.CE and u_ms.tape_delta_60s > 0.0)
+                or (side == m.Side.PE and u_ms.tape_delta_60s < 0.0)
+            )
+        )
+        if not has_trade_activity:
+            return None, None, None
 
         tf = max(1, profile.signal_timeframe_min)
         bucket_ts = now.replace(
@@ -1917,17 +2053,35 @@ class StrategyEngine:
                 self._armed_setups.pop(underlying_key, None)
                 return rs_ev, None, None
 
+        ref_prev_bar = m.Bar(
+            instrument_key=underlying_key,
+            timeframe_min=tf,
+            ts=armed["bar_ts"],
+            open=ref_close,
+            high=ref_close,
+            low=ref_close,
+            close=ref_close,
+            volume=0.0,
+        )
+        drift_ev, u_drift_5m_atr = self._check_pre_entry_drift(
+            profile_key,
+            lane,
+            symbol,
+            side,
+            synth_bar,
+            ref_prev_bar,
+            snap,
+            intrabar_shadow_tags,
+            now,
+        )
+        if drift_ev is not None:
+            self._armed_setups.pop(underlying_key, None)
+            return drift_ev, None, None
+
         sig_id = f"{lane.value}:{symbol}:{side.value}:{bucket_ts.isoformat()}"
         if sig_id in self._seen_keys:
             self._armed_setups.pop(underlying_key, None)
             return None, None, None
-
-        signed_drift = (
-            (quote.ltp - ref_close) if side == m.Side.CE else (ref_close - quote.ltp)
-        )
-        u_drift_5m_atr = (
-            round(signed_drift / snap.atr14, 4) if snap.atr14 > 0 else 0.0
-        )
         ev, sig, verdict = self._finalize_entry(
             profile_key,
             symbol,

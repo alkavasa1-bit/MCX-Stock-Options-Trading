@@ -48,14 +48,18 @@ def confirmed_peak(
 
 
 def is_micro_stub_glitch(
-    live_bid: float, entry_fill: float, underlying_healthy: bool
+    live_bid: float,
+    entry_fill: float,
+    underlying_healthy: bool,
+    *,
+    underlying_stale: bool = False,
 ) -> bool:
     """Guards catastrophic option SL against a single-tick micro-stub bid glitch when
-    the
-    underlying has NOT breached its structural stop.
+    the underlying has NOT breached its structural stop, or against an absolute
+    micro-stub (<= MICRO_STUB_ABS_PX, e.g. Rs 0.05) when the underlying quote is stale.
     """
     if not underlying_healthy:
-        return False
+        return bool(underlying_stale and live_bid <= cfg.MICRO_STUB_ABS_PX)
     if live_bid <= cfg.MICRO_STUB_ABS_PX:
         return True
     if entry_fill > 15.0 and live_bid < cfg.MICRO_STUB_ENTRY_FRAC * entry_fill:
@@ -68,16 +72,20 @@ def is_catastrophic_opt_breach(
     entry_fill: float,
     opt_risk_pts: float,
     underlying_healthy: bool,
+    *,
+    underlying_stale: bool = False,
 ) -> bool:
     """Instant exit bypass if option drops >= OPT_STOP_CATASTROPHIC_R (1.35R) below
-    entry,
-    excluding single-tick micro-stub glitches when the underlying is healthy.
+    entry, excluding single-tick micro-stub glitches when the underlying is healthy
+    (or absolute micro-stub when underlying is stale).
     """
     if live_bid <= 0 or opt_risk_pts <= 0:
         return False
     if live_bid > entry_fill - cfg.OPT_STOP_CATASTROPHIC_R * opt_risk_pts:
         return False
-    return not is_micro_stub_glitch(live_bid, entry_fill, underlying_healthy)
+    return not is_micro_stub_glitch(
+        live_bid, entry_fill, underlying_healthy, underlying_stale=underlying_stale
+    )
 
 
 def is_deep_sl_breach(
@@ -86,6 +94,8 @@ def is_deep_sl_breach(
     opt_risk_pts: float,
     entry_fill: float,
     underlying_healthy: bool,
+    *,
+    underlying_stale: bool = False,
 ) -> bool:
     """Instant 1-tick bypass when bid drops >= OPT_STOP_DEEP_BREACH_R (0.15R) below
     current_opt_sl, preventing multi-tick bleed past an active stop while still
@@ -98,7 +108,9 @@ def is_deep_sl_breach(
         return False
     if live_bid > current_opt_sl - deep_r * opt_risk_pts:
         return False
-    return not is_micro_stub_glitch(live_bid, entry_fill, underlying_healthy)
+    return not is_micro_stub_glitch(
+        live_bid, entry_fill, underlying_healthy, underlying_stale=underlying_stale
+    )
 
 
 def is_catastrophic_underlying_breach(
@@ -163,16 +175,14 @@ def evaluate_classic_three_rung(
         if cand > new_sl:
             new_sl = cand
         new_rung = 2
-    elif (
-        mfe_r >= profile.rung1_arm_r
-        and new_rung < 1
-        and peak_bid >= entry_fill + be_buf_pts
-    ):
-        lock_pts = max(be_buf_pts, profile.rung1_floor_r * opt_risk_pts)
-        cand = round_to_tick(entry_fill + lock_pts, tick_size)
-        if cand > new_sl:
-            new_sl = cand
-        new_rung = 1
+    elif mfe_r >= profile.rung1_arm_r and new_rung < 1:
+        min_cushion = max(3.0 * tick_size, 0.20 * opt_risk_pts)
+        if peak_bid >= entry_fill + be_buf_pts + min_cushion:
+            lock_pts = max(be_buf_pts, profile.rung1_floor_r * opt_risk_pts)
+            cand = round_to_tick(entry_fill + lock_pts, tick_size)
+            if cand > new_sl:
+                new_sl = cand
+            new_rung = 1
 
     stage = f"RUNG_{new_rung}" if new_rung > 0 else "OPEN_RISK"
     return stage, new_sl, new_rung, None
@@ -186,14 +196,20 @@ def check_dead_trade_guard(
     opt_risk_pts: float,
     profile: cfg.AssetProfile,
 ) -> Optional[str]:
-    """Unified Dead-Trade Time Guard: exits stagnant losers before theta bleed
-    compounds.
+    """Unified Dead-Trade Time Guard: exits stagnant losers and slow-bleed rot
+    before theta bleed compounds.
     """
     if opt_risk_pts <= 0 or bars_held < profile.dead_trade_max_bars:
         return None
     if (
         mfe_r < cfg.DEAD_TRADE_MAX_PEAK_R
         and live_bid <= entry_fill - cfg.DEAD_TRADE_LOSS_R * opt_risk_pts
+    ):
+        return "EXIT_DEAD_TRADE"
+    if (
+        bars_held >= profile.dead_trade_max_bars + 2
+        and mfe_r < cfg.DEAD_TRADE_MAX_PEAK_R
+        and live_bid < entry_fill + 0.10 * opt_risk_pts
     ):
         return "EXIT_DEAD_TRADE"
     return None
@@ -237,10 +253,9 @@ def compute_dynamic_microstructure_floor(
     """Dynamic Microstructure-Aware Profit Lock:
     - Stage 2 runners (active_rung >= 1): tightens stop floor to OFI_EXIT_TIGHT_KEEP
       (85%) on OFI exhaustion.
-    - Mid-zone G2R Shield (active_rung == 0 and mfe_r >= 0.70): arms cost-aware
-      breakeven floor ONLY when
-      executable_bid >= entry_fill + be_buf_pts so thin-bid books cannot lock in net red
-      exits.
+    - Mid-zone G2R Shield (active_rung == 0 and mfe_r >= 0.45): arms cost-aware
+      breakeven floor ONLY when executable_bid >= entry_fill + be_buf_pts so thin-bid
+      books cannot lock in net red exits.
     """
     if confirmed_peak_bid <= entry_fill:
         return None, prev_floor
@@ -252,7 +267,7 @@ def compute_dynamic_microstructure_floor(
     gain = confirmed_peak_bid - entry_fill
     if active_rung < 1:
         shield_px = round_to_tick(entry_fill + be_buf_pts, tick_size)
-        if mfe_r < 0.70 or gain < be_buf_pts:
+        if mfe_r < 0.45 or gain < be_buf_pts:
             return None, prev_floor
         if executable_bid is not None and (
             executable_bid <= 0 or executable_bid < shield_px
@@ -274,16 +289,29 @@ def check_iv_crush_stall(
     mfe_r: float,
     entry_iv: Optional[float],
     live_iv: Optional[float],
+    *,
+    vega: Optional[float] = None,
+    opt_risk_pts: float = 0.0,
 ) -> Optional[str]:
-    """Exits stagnant pre-Rung-1 trades early when live Implied Volatility collapses >=
-    IV_CRUSH_EXIT_DROP_PCT.
+    """Exits stagnant pre-Rung-1 trades early when live Implied Volatility collapses
+    materially (vega-scaled when available, or percentage + absolute vol-point drop).
     """
     if bars_held < 2 or mfe_r >= 0.35:
         return None
     if entry_iv is None or live_iv is None or entry_iv <= 0 or live_iv <= 0:
         return None
+    if live_iv >= entry_iv:
+        return None
+    scale = 100.0 if entry_iv <= 1.0 else 1.0
+    abs_drop_pts = (entry_iv - live_iv) * scale
+    if vega is not None and vega > 0 and opt_risk_pts > 0:
+        if abs_drop_pts * float(vega) >= 0.25 * opt_risk_pts:
+            return "EXIT_IV_CRUSH_STALL"
+        return None
     drop_pct = ((entry_iv - live_iv) / entry_iv) * 100.0
-    if drop_pct >= cfg.IV_CRUSH_EXIT_DROP_PCT:
+    if (drop_pct >= cfg.IV_CRUSH_EXIT_DROP_PCT and abs_drop_pts >= 2.0) or (
+        abs_drop_pts >= 4.0
+    ):
         return "EXIT_IV_CRUSH_STALL"
     return None
 
@@ -311,7 +339,10 @@ def describe_exit_milestones(
         )["total"]
         return round(gross - (pos.entry_charges_inr + sell_chg), 2)
 
-    s1_trg = round_to_tick(ep + profile.rung1_arm_r * rk, tick)
+    r1_min_cushion = max(3.0 * tick, 0.20 * rk)
+    s1_trg = round_to_tick(
+        max(ep + profile.rung1_arm_r * rk, ep + be_buf_pts + r1_min_cushion), tick
+    )
     s2_trg = round_to_tick(ep + profile.rung2_arm_r * rk, tick)
     tgt_px = round_to_tick(ep + profile.rung3_target_r * rk, tick)
     for key, lbl, trig_r, fl_r in (
@@ -319,7 +350,7 @@ def describe_exit_milestones(
         ("R2", "Rung 2 Floor", profile.rung2_arm_r, profile.rung2_floor_r),
         ("R3", "Rung 3 Target", profile.rung3_target_r, profile.rung3_target_r),
     ):
-        trg = round_to_tick(ep + trig_r * rk, tick)
+        trg = s1_trg if key == "R1" else round_to_tick(ep + trig_r * rk, tick)
         fl = round_to_tick(ep + max(be_buf_pts, fl_r * rk), tick)
         items.append(
             {
@@ -388,6 +419,8 @@ def check_sl_breach_tick(
     profile: cfg.AssetProfile,
     underlying_healthy: bool,
     repeated_stub: bool,
+    *,
+    underlying_stale: bool = False,
 ) -> bool:
     """Increments sl_breach_ticks on non-stub breach and returns True when stop
     triggers.
@@ -406,6 +439,7 @@ def check_sl_breach_tick(
         float(getattr(pos, "opt_risk_pts", 0.0)),
         float(getattr(pos, "entry_fill", 0.0)),
         underlying_healthy and not repeated_stub,
+        underlying_stale=underlying_stale and not repeated_stub,
     )
     return cur_ticks >= req_ticks or deep_breach
 
@@ -414,14 +448,21 @@ def apply_stagnation_tighten_to_pos(
     pos: Any,
     live_bid: float,
     profile: cfg.AssetProfile,
+    *,
+    holding_trend: bool = False,
+    u_ofi_z: Optional[float] = None,
 ) -> bool:
-    """Shared 5m bar-close stagnation SL tighten for live Position and ShadowPosition.
+    """Shared 5m bar-close stagnation SL tighten for live Position and ShadowPosition,
+    preserving >= 0.30R breathing room below live_bid and pausing while trend holds.
     """
     bars_since_peak = int(getattr(pos, "bars_since_peak", 0)) + 1
     pos.bars_since_peak = bars_since_peak
+    if holding_trend and (u_ofi_z is None or u_ofi_z >= 0.0):
+        return False
     active_rung = int(getattr(pos, "active_rung", 0))
     cur_sl = float(getattr(pos, "current_opt_sl", 0.0))
     tick_size = float(getattr(pos, "tick_size", 0.05))
+    opt_risk_pts = float(getattr(pos, "opt_risk_pts", 0.0))
     if (
         profile.stagnation_tighten_bars > 0
         and active_rung >= 1
@@ -429,6 +470,9 @@ def apply_stagnation_tighten_to_pos(
         and live_bid > cur_sl
     ):
         cand_sl = round_to_tick((cur_sl + live_bid) / 2.0, tick_size)
+        if opt_risk_pts > 0:
+            max_allowed = round_to_tick(live_bid - 0.30 * opt_risk_pts, tick_size)
+            cand_sl = min(cand_sl, max_allowed)
         if cand_sl > cur_sl:
             pos.current_opt_sl = cand_sl
             return True

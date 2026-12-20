@@ -348,6 +348,7 @@ class ClosedTrade:
     tick_size: Optional[float] = None
     entry_telemetry: Dict[str, Any] = field(default_factory=dict)
     underlying_sl: float = 0.0
+    underlying_entry: float = 0.0
 
     @classmethod
     def from_record(cls, rec: Dict[str, Any]) -> "ClosedTrade":
@@ -391,4 +392,5 @@ class ClosedTrade:
             tick_size=tick_size,
             entry_telemetry=entry_telemetry,
             underlying_sl=float(rec.get("underlying_sl", 0.0)),
+            underlying_entry=float(rec.get("underlying_entry", 0.0)),
         )

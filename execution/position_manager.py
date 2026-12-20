@@ -19,6 +19,21 @@ from core.pricing import compute_order_charges, round_to_tick
 from execution import exits
 
 log = logging.getLogger("expansion.position_manager")
+_MAX_TICK_TRAIL_LEN = 25_000
+
+
+def _compact_tick_trail(
+    trail: List[tuple[str, float, float]],
+) -> List[tuple[str, float, float]]:
+    """Stride-2 downsampling when tick_trail exceeds _MAX_TICK_TRAIL_LEN, preserving
+    first tick, peak-bid tick, trough-bid tick, and latest tick.
+    """
+    if len(trail) <= _MAX_TICK_TRAIL_LEN:
+        return trail
+    peak_idx = max(range(len(trail)), key=lambda i: trail[i][1])
+    trough_idx = min(range(len(trail)), key=lambda i: trail[i][1])
+    keep = {0, len(trail) - 1, peak_idx, trough_idx}
+    return [t for i, t in enumerate(trail) if (i % 2 == 0) or (i in keep)]
 
 
 def evaluate_three_rung_management(
@@ -348,7 +363,20 @@ class PositionManager:
         profile = cfg.PROFILES[pos.profile_key]
         replay_bid = live_bid if executable_bid is None else executable_bid
         if pos.tick_trail_complete and replay_bid > 0:
-            pos.tick_trail.append((now.isoformat(), replay_bid, underlying_ltp))
+            keep_dup = max(2, int(profile.opt_stop_confirm_ticks))
+            if (
+                len(pos.tick_trail) >= keep_dup
+                and all(
+                    pos.tick_trail[-k][1] == replay_bid
+                    and pos.tick_trail[-k][2] == underlying_ltp
+                    for k in range(1, keep_dup + 1)
+                )
+            ):
+                pos.tick_trail[-1] = (now.isoformat(), replay_bid, underlying_ltp)
+            else:
+                pos.tick_trail.append((now.isoformat(), replay_bid, underlying_ltp))
+                if len(pos.tick_trail) > _MAX_TICK_TRAIL_LEN:
+                    pos.tick_trail = _compact_tick_trail(pos.tick_trail)
         previous_bid = pos.last_live_bid
 
         exits.capture_entry_iv(pos, opt_micro)
@@ -567,6 +595,7 @@ class PositionManager:
             tick_trail=tuple(pos.tick_trail) if pos.tick_trail_complete else (),
             tick_size=pos.tick_size,
             underlying_sl=pos.underlying_sl,
+            underlying_entry=pos.underlying_entry,
         )
         # Write-ahead to durable closed-trade ledger BEFORE removing from open_positions
         self._append_closed_trade(closed)
@@ -624,10 +653,10 @@ class PositionManager:
                 "setup_reason": p.setup_reason,
                 "pending_exit_reason": p.pending_exit_reason,
                 "last_5m_eval_bucket_iso": p.last_5m_eval_bucket_iso,
-                "tick_trail": [list(t) for t in p.tick_trail[-5000:]],
-                "tick_trail_complete": bool(
-                    p.tick_trail_complete and len(p.tick_trail) <= 5000
-                ),
+                "tick_trail": [
+                    list(t) for t in _compact_tick_trail(p.tick_trail)
+                ],
+                "tick_trail_complete": bool(p.tick_trail_complete),
                 "shadow_tags": list(p.shadow_tags),
                 "entry_telemetry": dict(p.entry_telemetry),
             }
@@ -659,6 +688,7 @@ class PositionManager:
             "exit_fill": t.exit_fill,
             "initial_opt_risk_pts": t.initial_opt_risk_pts,
             "underlying_sl": t.underlying_sl,
+            "underlying_entry": t.underlying_entry,
             "tick_size": t.tick_size,
             "exit_reason": t.exit_reason,
             "exit_stage": t.exit_stage,

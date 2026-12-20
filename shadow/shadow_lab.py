@@ -80,6 +80,7 @@ class ShadowPosition:
     sl_breach_ticks: int = 0
     u_sl_breach_ticks: int = 0
     entry_iv: Optional[float] = None
+    entry_vega: Optional[float] = None
     detail: str = ""
     pending_exit_reason: str = ""
     last_5m_eval_bucket_iso: str = ""
@@ -132,6 +133,7 @@ class ShadowStrategyLab:
                 rec["entry_ts"] = datetime.fromisoformat(rec["entry_ts"])
                 rec["lane"] = m.Lane(rec["lane"])
                 rec.setdefault("entry_iv", None)
+                rec.setdefault("entry_vega", None)
                 rec.setdefault("ofi_shield_armed", False)
                 rec.setdefault("bars_since_peak", 0)
                 rec.setdefault("last_5m_eval_bucket_iso", "")
@@ -221,16 +223,24 @@ class ShadowStrategyLab:
             else default_delta
         )
         u_sl_dist = profile.sl_atr_mult * atr_val
-        u_sl = (
-            (underlying_px - u_sl_dist)
-            if side == m.Side.CE
-            else (underlying_px + u_sl_dist)
-        )
         entry_chg = compute_order_charges(
             contract.exchange, "BUY", contract.lot_size, entry_fill
         )["total"]
         opt_risk_pts = compute_opt_risk_pts(
             profile, contract.tick_size, entry_fill, delta_used, u_sl_dist
+        )
+        min_opt_pct = float(getattr(profile, "min_opt_risk_pct", cfg.MIN_OPT_RISK_PCT))
+        min_opt_risk = max(4.0 * contract.tick_size, min_opt_pct * entry_fill)
+        max_opt_risk = profile.max_opt_risk_pct * entry_fill
+        raw_struct = delta_used * u_sl_dist
+        if raw_struct < min_opt_risk and delta_used > 0:
+            u_sl_dist = max(u_sl_dist, opt_risk_pts / max(0.25, delta_used))
+        elif raw_struct > max_opt_risk and delta_used > 0:
+            u_sl_dist = min(u_sl_dist, opt_risk_pts / max(0.25, delta_used))
+        u_sl = (
+            (underlying_px - u_sl_dist)
+            if side == m.Side.CE
+            else (underlying_px + u_sl_dist)
         )
         init_sl = max(
             contract.tick_size,
@@ -258,6 +268,7 @@ class ShadowStrategyLab:
             entry_charges_inr=entry_chg,
             session_bucket=clock.classify_session_bucket(profile.exchange, now),
             entry_iv=float(quote.iv) if quote.iv else None,
+            entry_vega=float(quote.vega) if quote.vega is not None else None,
             detail=detail,
         )
         self.open_shadows[sid] = pos
@@ -612,6 +623,7 @@ class ShadowStrategyLab:
             pos.mfe_r,
             pos.entry_iv,
             live_iv,
+            vega=pos.entry_vega,
             opt_risk_pts=pos.opt_risk_pts,
         )
         if iv_rsn:

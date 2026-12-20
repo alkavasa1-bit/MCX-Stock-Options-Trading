@@ -702,14 +702,13 @@ def _accumulate_shadow_variants(
     active_vids: Optional[set[str]],
     buckets: Dict[str, Dict[str, Any]],
 ) -> None:
+    _invalid_reasons = ("MARK_AT_BASE_EXIT", "NO_TICK_TRAIL", "TRACKING_POST_EXIT", None)
     base_v = variants.get("V0_BASELINE") or {}
-    base_valid = base_v.get("exit_reason") not in (
-        "MARK_AT_BASE_EXIT",
-        "NO_TICK_TRAIL",
-        "TRACKING_POST_EXIT",
-        None,
-    )
+    base_valid = base_v.get("exit_reason") not in _invalid_reasons
     base_net = float(base_v.get("net_pnl_inr", 0.0)) if base_valid else 0.0
+    v1_v = variants.get("V1_CLASSIC_3RUNG") or {}
+    v1_valid = v1_v.get("exit_reason") not in _invalid_reasons
+    v1_net = float(v1_v.get("net_pnl_inr", 0.0)) if v1_valid else base_net
     for vid, vdata in variants.items():
         if active_vids is not None and vid not in active_vids:
             continue
@@ -721,9 +720,12 @@ def _accumulate_shadow_variants(
             buckets["censored"][vid] = buckets["censored"].get(vid, 0) + 1
             continue
         net = float(vdata.get("net_pnl_inr", 0.0))
+        paired_ref = (
+            base_net if vid in ("V0_BASELINE", "V1_CLASSIC_3RUNG") else v1_net
+        )
         buckets["totals"][vid] = buckets["totals"].get(vid, 0.0) + net
         buckets["paired_base_totals"][vid] = (
-            buckets["paired_base_totals"].get(vid, 0.0) + base_net
+            buckets["paired_base_totals"].get(vid, 0.0) + paired_ref
         )
         buckets["counts"][vid] = buckets["counts"].get(vid, 0) + 1
         if net > 0:

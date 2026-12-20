@@ -60,6 +60,8 @@ class _PendingExitVariant:
     tgt_px: float = 0.0
     side: str = ""
     underlying_sl: float = 0.0
+    underlying_entry: float = 0.0
+    u_sl_breach_ticks: int = 0
 
     def _profile(self) -> cfg.AssetProfile:
         return cfg.PROFILES[self.profile_key]
@@ -182,6 +184,30 @@ class _PendingExitVariant:
             else:
                 exit_rsn = f"EXIT_RUNG{self.active_rung}_FLOOR"
             return (exit_px, ts_iso, exit_rsn)
+        if (
+            self.active_rung == 0
+            and underlying_ltp > 0
+            and self.underlying_sl > 0
+            and self.side in ("CE", "PE")
+        ):
+            side_enum = m.Side(self.side)
+            if self.underlying_entry > 0 and exits.is_catastrophic_underlying_breach(
+                side_enum, underlying_ltp, self.underlying_entry, self.underlying_sl
+            ):
+                exit_px = max(tick, round(bid - profile.exit_slip_ticks * tick, 4))
+                return (exit_px, ts_iso, "EXIT_UNDERLYING_SL")
+            u_breached = (
+                self.side == "CE" and underlying_ltp <= self.underlying_sl
+            ) or (self.side == "PE" and underlying_ltp >= self.underlying_sl)
+            if u_breached:
+                self.u_sl_breach_ticks += 1
+                if self.u_sl_breach_ticks >= 2:
+                    exit_px = max(tick, round(bid - profile.exit_slip_ticks * tick, 4))
+                    return (exit_px, ts_iso, "EXIT_UNDERLYING_SL")
+            else:
+                self.u_sl_breach_ticks = 0
+        else:
+            self.u_sl_breach_ticks = 0
         return None
 
     def step_tick(
@@ -303,6 +329,7 @@ class ShadowEvaluator:
             tgt_px=0.0,
             side=trade.side.value,
             underlying_sl=float(trade.underlying_sl or 0.0),
+            underlying_entry=float(trade.underlying_entry or 0.0),
         )
 
     def _replay_variant_with_state(

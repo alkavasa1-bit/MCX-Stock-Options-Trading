@@ -1301,6 +1301,8 @@ class StrategyEngine:
         bar: m.Bar,
         now: datetime,
         shadow_tags: List[str],
+        *,
+        atr14: float = 0.0,
     ) -> Tuple[
         Optional[m.Contract],
         Optional[m.Quote],
@@ -1330,6 +1332,13 @@ class StrategyEngine:
                 score -= 2.0 * abs(d - 0.55)
                 if d < 0.35:
                     score -= 1.5
+            if atr14 > 0 and profile.max_trade_risk_rs > 0:
+                d_est = abs(float(q.delta)) if q.delta is not None else (0.52 if idx == 0 else 0.64)
+                est_r_pts = compute_opt_risk_pts(
+                    profile, cand.tick_size, q.ask, d_est, profile.sl_atr_mult * atr14
+                )
+                if est_r_pts * cand.lot_size > profile.max_trade_risk_rs:
+                    score -= 100.0
             passing.append((score, -idx, cand, q, cand_tags))
         if passing:
             passing.sort(key=lambda item: (item[0], item[1]), reverse=True)
@@ -1416,7 +1425,7 @@ class StrategyEngine:
             last_g7_reason,
             last_g7_blocked,
         ) = self._select_candidate_contract(
-            candidates, profile, profile_key, bar, now, shadow_tags
+            candidates, profile, profile_key, bar, now, shadow_tags, atr14=snap.atr14
         )
         if chosen_contract is None or chosen_quote is None:
             if not self._should_emit_reject(sig_id, last_g7_reason, dedupe_rejects):
@@ -1481,6 +1490,13 @@ class StrategyEngine:
         )
         if risk_clamp_mode == "FLOOR" and delta_used > 0:
             u_sl_dist = max(u_sl_dist, opt_risk_pts / max(0.25, delta_used))
+            u_sl = (
+                (bar.close - u_sl_dist)
+                if side == m.Side.CE
+                else (bar.close + u_sl_dist)
+            )
+        elif risk_clamp_mode == "CAP" and delta_used > 0:
+            u_sl_dist = min(u_sl_dist, opt_risk_pts / max(0.25, delta_used))
             u_sl = (
                 (bar.close - u_sl_dist)
                 if side == m.Side.CE

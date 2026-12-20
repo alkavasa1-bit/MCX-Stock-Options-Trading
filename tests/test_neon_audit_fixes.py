@@ -1526,5 +1526,338 @@ class TestPhase2EntryAndFilterFixes(unittest.TestCase):
             self.assertIsNone(s_out)
 
 
+class TestPhase3ShadowRiskAndSyncFixes(unittest.TestCase):
+    def test_shadow_evaluator_underlying_sl_parity_open_vs_locked(self) -> None:
+        """ShadowEvaluator._step_classic_3rung must fire EXIT_UNDERLYING_SL on a
+        2-tick underlying breach while active_rung == 0, and disable it once
+        active_rung >= 1 (full PositionManager parity).
+        """
+        from shadow.shadow_evaluator import ShadowEvaluator
+
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            ev = ShadowEvaluator(reports_dir=rdir)
+            t0 = datetime(2026, 12, 16, 18, 0, tzinfo=clock.IST)
+            # Case A: Open-risk (active_rung == 0) -> 2-tick underlying breach exits
+            trail_open = (
+                ((t0 + timedelta(seconds=1)).isoformat(), 100.5, 5980.0),
+                ((t0 + timedelta(seconds=2)).isoformat(), 99.0, 5974.0),
+                ((t0 + timedelta(seconds=3)).isoformat(), 98.5, 5973.0),
+            )
+            tr_open = m.ClosedTrade(
+                trade_id="T_SH_USL1",
+                lane=m.Lane.MCX_CRUDE,
+                profile_key="CRUDEOIL",
+                symbol="CRUDEOIL",
+                contract_key="MCX_FO|OPT_CRUDE_6000_CE",
+                trading_symbol="CRUDEOIL6000CE",
+                side=m.Side.CE,
+                lot_size=100,
+                lots=1,
+                entry_ts=t0,
+                exit_ts=t0 + timedelta(seconds=3),
+                entry_fill=100.0,
+                exit_fill=98.4,
+                initial_opt_risk_pts=20.0,
+                exit_reason="EXIT_UNDERLYING_SL",
+                gross_pnl_inr=-160.0,
+                charges_inr=60.0,
+                net_pnl_inr=-220.0,
+                net_r=-0.11,
+                mfe_r=0.02,
+                mae_r=-0.08,
+                bars_held=0,
+                active_rung_reached=0,
+                tick_trail=trail_open,
+                tick_size=0.10,
+                underlying_sl=5975.0,
+                underlying_entry=6000.0,
+            )
+            rec_open = ev.evaluate_closed_trade(tr_open)
+            self.assertEqual(
+                rec_open["variants"]["V1_CLASSIC_3RUNG"]["exit_reason"],
+                "EXIT_UNDERLYING_SL",
+            )
+
+            # Case B: After Rung 1 locks (+0.70R = 114.0), underlying crash must NOT exit
+            trail_locked = (
+                ((t0 + timedelta(seconds=1)).isoformat(), 116.0, 6035.0),
+                ((t0 + timedelta(seconds=2)).isoformat(), 116.5, 6036.0),
+                ((t0 + timedelta(seconds=3)).isoformat(), 112.0, 5920.0),
+                ((t0 + timedelta(seconds=4)).isoformat(), 112.0, 5915.0),
+            )
+            tr_locked = replace(
+                tr_open,
+                trade_id="T_SH_USL2",
+                tick_trail=trail_locked,
+                exit_reason="EXIT_EOD",
+                exit_fill=112.0,
+            )
+            rec_locked = ev.evaluate_closed_trade(tr_locked)
+            self.assertEqual(
+                rec_locked["variants"]["V1_CLASSIC_3RUNG"]["exit_reason"],
+                "EXIT_EOD",
+            )
+
+    def test_pillar_c_summarize_shadow_pairs_v2_v3_against_v1_not_v0(self) -> None:
+        """Pure 3-rung variants (V2, V3) must compute delta_vs_baseline against
+        V1_CLASSIC_3RUNG (not live V0_BASELINE), preventing fake deltas when V0
+        exited early on live-only EXIT_OFI_PROFIT_LOCK.
+        """
+        import json
+        from dashboard.paper_dashboard import _summarize_shadow
+
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "shadow_trades.jsonl"
+            row = {
+                "trade_id": "T_PAIR1",
+                "lane": "MCX_CRUDE",
+                "entry_time": "2026-12-16T18:00:00+05:30",
+                "exit_time": "2026-12-16T18:10:00+05:30",
+                "variants": {
+                    "V0_BASELINE": {
+                        "exit_reason": "EXIT_OFI_PROFIT_LOCK",
+                        "net_pnl_inr": 954.0,
+                    },
+                    "V1_CLASSIC_3RUNG": {
+                        "exit_reason": "EXIT_RUNG3_TARGET",
+                        "net_pnl_inr": 1802.14,
+                    },
+                    "V2_CRUDE_TIGHT_3RUNG": {
+                        "exit_reason": "EXIT_RUNG3_TARGET",
+                        "net_pnl_inr": 1600.0,
+                    },
+                    "V3_RUNG15_LOCK": {
+                        "exit_reason": "EXIT_RUNG3_TARGET",
+                        "net_pnl_inr": 1802.14,
+                    },
+                },
+            }
+            fp.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            summary = _summarize_shadow(fp)
+            self.assertEqual(summary["V0_BASELINE"]["delta_vs_baseline"], 0.0)
+            self.assertAlmostEqual(
+                summary["V1_CLASSIC_3RUNG"]["delta_vs_baseline"], 848.14, places=2
+            )
+            # V3 matched V1 identically -> true delta is 0.0 (not fake +848.14!)
+            self.assertAlmostEqual(
+                summary["V3_RUNG15_LOCK"]["delta_vs_baseline"], 0.0, places=2
+            )
+            # V2 vs V1 = 1600.0 - 1802.14 = -202.14 (not fake +646.0!)
+            self.assertAlmostEqual(
+                summary["V2_CRUDE_TIGHT_3RUNG"]["delta_vs_baseline"], -202.14, places=2
+            )
+
+    def test_tick_trail_dedup_and_over_5000_ticks_stays_complete(self) -> None:
+        """1) Repeated identical ticks collapse beyond 2 confirmations.
+        2) >5,000 distinct ticks persist with tick_trail_complete=True (never
+        silently truncated into NO_TICK_TRAIL).
+        """
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            pm = PositionManager(reports_dir=rdir)
+            c = _make_contract(
+                symbol="CRUDEOIL",
+                exchange="MCX_FO",
+                strike=6000.0,
+                lot_size=100,
+                tick_size=0.10,
+            )
+            t0 = datetime(2026, 12, 16, 18, 0, tzinfo=clock.IST)
+            sig = _make_signal(
+                c,
+                t0,
+                profile_key="CRUDEOIL",
+                lane=m.Lane.MCX_CRUDE,
+                underlying_price=6000.0,
+                signal_ask=100.0,
+                opt_risk_pts=20.0,
+                underlying_sl=5970.0,
+            )
+            fill = m.FillEvent(
+                "O_TT",
+                "TAG_TT",
+                m.Lane.MCX_CRUDE,
+                "CRUDEOIL",
+                c,
+                m.OrderSide.BUY,
+                1,
+                100.0,
+                40.0,
+                t0,
+            )
+            pos = pm.open_position(sig, fill)
+            # 20 identical ticks collapse to 2 (preserving 2-tick confirmation)
+            for i in range(20):
+                pm.on_tick(pos.trade_id, 102.0, 6005.0, t0 + timedelta(seconds=i))
+            self.assertEqual(len(pos.tick_trail), 2)
+
+            # 6,000 distinct ticks stay complete across persist + reload
+            pos.tick_trail = [
+                (
+                    (t0 + timedelta(milliseconds=50 * i)).isoformat(),
+                    100.0 + (i % 50) * 0.1,
+                    6000.0 + (i % 20) * 0.5,
+                )
+                for i in range(6000)
+            ]
+            pm.persist_open_positions()
+            pm2 = PositionManager(reports_dir=rdir)
+            pm2.load_open_positions()
+            reloaded = pm2.open_positions[pos.trade_id]
+            self.assertTrue(reloaded.tick_trail_complete)
+            self.assertEqual(len(reloaded.tick_trail), 6000)
+
+    def test_floor_and_cap_usl_sync_and_ghost_entry_vega_wiring(self) -> None:
+        """1) Both StrategyEngine and ShadowStrategyLab widen u_sl on FLOOR and
+        tighten u_sl on CAP identically.
+        2) ShadowPosition captures entry_vega and passes it to check_iv_crush_stall.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            md = MarketDataStore()
+            c = _make_contract(
+                symbol="CRUDEOIL",
+                exchange="MCX_FO",
+                strike=6000.0,
+                lot_size=100,
+                tick_size=0.10,
+            )
+            res = _StubResolver(c, rdir)
+            strat = StrategyEngine(md, res, RiskManager(), reports_dir=rdir)
+            lab = ShadowStrategyLab(reports_dir=rdir)
+            now = datetime(2026, 12, 16, 18, 0, tzinfo=clock.IST)
+            ukey = "MCX_FO|CRUDE_SYNC"
+
+            # Low-vol FLOOR case: ask=120, delta=0.35, ATR=6.0 -> raw=2.94 < floor=8.40
+            q_floor = m.Quote(
+                c.instrument_key,
+                now,
+                ltp=120.0,
+                bid=119.9,
+                ask=120.0,
+                vtt=500,
+                atp=119.5,
+                delta=0.35,
+                iv=30.0,
+                vega=2.0,
+                bid_depth=(m.DepthLevel(119.9, 10),),
+                ask_depth=(m.DepthLevel(120.0, 10),),
+            )
+            md.quotes[c.instrument_key] = q_floor
+            bar_f = m.Bar(ukey, 5, now - timedelta(minutes=5), 5995.0, 6002.0, 5994.0, 6000.0, 5000)
+            snap_f = replace(md.snapshot(ukey, 5), vwap=5996.0, atr14=6.0, adx14=25.0)
+            _, sig_f, _ = strat._finalize_entry(
+                "CRUDEOIL", "CRUDEOIL", m.Side.CE, bar_f, snap_f,
+                "DONCHIAN_5M", "SIG_FLOOR", [], {}, now, underlying_key=ukey,
+            )
+            sp_f = lab.spawn_blocked_ghost(
+                "TEST_FLOOR", "CRUDEOIL", "CRUDEOIL", m.Side.CE,
+                now, 6000.0, 6.0, c, q_floor, now,
+            )
+            self.assertIsNotNone(sig_f)
+            self.assertIsNotNone(sp_f)
+            assert sig_f is not None and sp_f is not None
+            # Both widen u_sl_dist from 8.40 (1.40*6) to ~24.0 (8.40 / 0.35)
+            self.assertAlmostEqual(6000.0 - sig_f.underlying_sl, 24.0, delta=0.5)
+            self.assertAlmostEqual(6000.0 - sp_f.underlying_sl, 24.0, delta=0.5)
+            # Ghost captured entry_vega=2.0 and uses it in check_iv_crush_stall
+            self.assertEqual(sp_f.entry_vega, 2.0)
+            sp_f.bars_held = 2
+            sp_f.mfe_r = 0.05
+            # 30.0 -> 28.5 (-1.5 vpt) * vega=2.0 = 3.0 pts >= 0.25 * 8.40 (2.10) -> EXIT_IV_CRUSH_STALL
+            self.assertEqual(
+                lab._check_shadow_bar_stall(sp_f, 119.5, cfg.PROFILES["CRUDEOIL"], 28.5),
+                "EXIT_IV_CRUSH_STALL",
+            )
+
+            # High-vol CAP case: ask=100, delta=0.70, ATR=40.0 -> raw=39.2 > cap=28.0
+            q_cap = m.Quote(
+                c.instrument_key,
+                now,
+                ltp=100.0,
+                bid=99.9,
+                ask=100.0,
+                vtt=500,
+                atp=99.5,
+                delta=0.70,
+                iv=40.0,
+                vega=1.5,
+                bid_depth=(m.DepthLevel(99.9, 10),),
+                ask_depth=(m.DepthLevel(100.0, 10),),
+            )
+            md.quotes[c.instrument_key] = q_cap
+            snap_c = replace(md.snapshot(ukey, 5), vwap=5990.0, atr14=40.0, adx14=25.0)
+            _, sig_c, _ = strat._finalize_entry(
+                "CRUDEOIL", "CRUDEOIL", m.Side.CE, bar_f, snap_c,
+                "DONCHIAN_5M", "SIG_CAP", [], {}, now, underlying_key=ukey,
+            )
+            sp_c = lab.spawn_blocked_ghost(
+                "TEST_CAP", "CRUDEOIL", "CRUDEOIL", m.Side.CE,
+                now, 6000.0, 40.0, c, q_cap, now,
+            )
+            self.assertIsNotNone(sig_c)
+            self.assertIsNotNone(sp_c)
+            assert sig_c is not None and sp_c is not None
+            # Both tighten u_sl_dist from 56.0 (1.40*40) to ~40.0 (28.0 / 0.70)
+            self.assertAlmostEqual(6000.0 - sig_c.underlying_sl, 40.0, delta=0.5)
+            self.assertAlmostEqual(6000.0 - sp_c.underlying_sl, 40.0, delta=0.5)
+
+    def test_risk_aware_strike_scoring_avoids_risk_too_wide_lockout(self) -> None:
+        """When ITM-1 would exceed max_trade_risk_rs (RISK_TOO_WIDE) while ATM fits,
+        _select_candidate_contract picks ATM even if ITM-1 has slightly tighter spread.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            md = MarketDataStore()
+            atm = _make_contract(
+                symbol="CRUDEOIL", exchange="MCX_FO", strike=6000.0, lot_size=100, tick_size=0.10
+            )
+            itm1 = _make_contract(
+                symbol="CRUDEOIL", exchange="MCX_FO", strike=5900.0, lot_size=100, tick_size=0.10
+            )
+            res = _StubResolver(atm, Path(td))
+            strat = StrategyEngine(md, res, RiskManager(), reports_dir=Path(td))
+            prof = cfg.PROFILES["CRUDEOIL"]  # max_trade_risk_rs=4000, max_opt_risk_pct=0.28
+            now = datetime(2026, 12, 16, 18, 0, tzinfo=clock.IST)
+            bar = m.Bar("MCX_FO|CRUDE", 5, now - timedelta(minutes=5), 5990.0, 6010.0, 5985.0, 6005.0, 5000)
+
+            # ATM: ask=120, delta=0.50 -> 1-lot risk capped at 0.28*120*100 = Rs 3,360 <= 4,000
+            md.on_tick(
+                m.Quote(
+                    atm.instrument_key,
+                    now,
+                    ltp=120.0,
+                    bid=119.4,
+                    ask=120.0,
+                    vtt=500,
+                    atp=119.5,
+                    delta=0.50,
+                    bid_depth=(m.DepthLevel(119.4, 5),),
+                    ask_depth=(m.DepthLevel(120.0, 5),),
+                )
+            )
+            # ITM-1: ask=180, delta=0.72 -> 1-lot risk = 0.28*180*100 = Rs 5,040 > 4,000 (RISK_TOO_WIDE!)
+            md.on_tick(
+                m.Quote(
+                    itm1.instrument_key,
+                    now,
+                    ltp=180.0,
+                    bid=179.9,
+                    ask=180.0,
+                    vtt=1000,
+                    atp=179.5,
+                    delta=0.72,
+                    bid_depth=(m.DepthLevel(179.9, 20),),
+                    ask_depth=(m.DepthLevel(180.0, 20),),
+                )
+            )
+            chosen, _, _, _, _ = strat._select_candidate_contract(
+                [atm, itm1], prof, "CRUDEOIL", bar, now, [], atr14=45.0
+            )
+            self.assertIsNotNone(chosen)
+            assert chosen is not None
+            self.assertEqual(chosen.instrument_key, atm.instrument_key)
+
+
 if __name__ == "__main__":
     unittest.main()

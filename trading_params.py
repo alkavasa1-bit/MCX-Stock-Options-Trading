@@ -163,7 +163,7 @@ INTRADAY_CONSEC_LOSS_STEPDOWN = 2
 ROLLING_LOSS_WINDOW = 4
 ROLLING_LOSS_MAX_R = 2.5
 ROLLING_LOSS_MIN_TRADES = 2
-# Any net-profitable trade (> Rs 0) resets consecutive loss streak
+# Win-streak reset requires net_pnl_inr > MIN_WIN_RESET_INR AND net_r >= 0.20 (see risk_manager.py)
 MIN_WIN_RESET_INR = 0.0
 
 # =============================================================================

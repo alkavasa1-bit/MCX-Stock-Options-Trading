@@ -703,6 +703,7 @@ class TestNeonStrategyAndExecutionFixes(unittest.TestCase):
             ]
             bars2 = [replace(b, instrument_key=ukey2) for b in bars2]
             md2.seed_bars(ukey2, 5, bars2)
+            md2.quotes[ukey2] = m.Quote(ukey2, now, bars2[-1].close, bars2[-1].close, bars2[-1].close)
             strat2 = StrategyEngine(md2, res, RiskManager(), reports_dir=rdir)
             armed = strat2.arm_from_closed_bar(
                 "NSE_STOCK", "ICICIBANK", ukey2, bars2[-1], now, True, now
@@ -822,6 +823,7 @@ class TestPhase1CriticalFixes(unittest.TestCase):
                     bars2.append(m.Bar(ukey2, 5, bt, 1385.0, 1385.8, 1383.5, 1384.6, 95_000))
             md2.seed_bars(ukey2, 5, bars2)
             t_real_close = t_bar + timedelta(minutes=5, seconds=1)
+            md2.quotes[ukey2] = m.Quote(ukey2, t_real_close, bars2[-1].close, bars2[-1].close, bars2[-1].close)
             armed2 = strat2.arm_from_closed_bar(
                 "NSE_STOCK", "ICICIBANK", ukey2, bars2[-1], t_real_close, True, t_real_close
             )

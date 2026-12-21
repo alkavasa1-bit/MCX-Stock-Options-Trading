@@ -216,7 +216,7 @@ class StrategyEngine:
         )
         feed_age = (now - last_tick_ts).total_seconds() if last_tick_ts else 999.0
         u_quote = self.md.latest_quote(underlying_key)
-        u_stale = u_quote is not None and not u_quote.is_fresh(
+        u_stale = u_quote is None or not u_quote.is_fresh(
             now, cfg.MAX_FEED_AGE_SEC
         )
         min_bars = (
@@ -310,7 +310,7 @@ class StrategyEngine:
     def _detect_pdhl(
         bar: m.Bar, ref_prev: m.Bar, snap: IndicatorSnapshot
     ) -> Optional[m.Side]:
-        if snap.pdh <= 0 or snap.pdl <= 0:
+        if snap.vwap <= 0 or snap.pdh <= 0 or snap.pdl <= 0:
             return None
         br = bar.bar_range
         ce_close_strong = br <= 0 or ((bar.close - bar.low) / br) >= 0.55
@@ -337,6 +337,8 @@ class StrategyEngine:
     def _detect_donchian(
         bar: m.Bar, snap: IndicatorSnapshot, dh: float, dl: float
     ) -> Optional[m.Side]:
+        if snap.vwap <= 0:
+            return None
         br = bar.bar_range
         ce_close_strong = br <= 0 or ((bar.close - bar.low) / br) >= 0.55
         pe_close_strong = br <= 0 or ((bar.high - bar.close) / br) >= 0.55
@@ -364,6 +366,8 @@ class StrategyEngine:
     def _detect_ema_pullback(
         bar: m.Bar, ref_prev: m.Bar, snap: IndicatorSnapshot
     ) -> Optional[m.Side]:
+        if snap.vwap <= 0:
+            return None
         if (
             snap.ema_fast > snap.ema_slow
             and bar.close > bar.open
@@ -513,7 +517,7 @@ class StrategyEngine:
             )
         return None
 
-    def _detect_eligible_setup(
+    def _detect_all_eligible_setups(
         self,
         profile: cfg.AssetProfile,
         symbol: str,
@@ -525,10 +529,10 @@ class StrategyEngine:
         adx_min: Optional[float] = None,
         sweep_dh: float = 0.0,
         sweep_dl: float = 0.0,
-    ) -> Tuple[Optional[m.Side], str, bool, Optional[Tuple[str, str]]]:
-        """Market-first setup routing: evaluates ONLY enabled, non-symbol-blocked
-        setups in deterministic priority order so a disabled setup can never suppress
-        an eligible setup on the same candle.
+    ) -> Tuple[List[Tuple[m.Side, str]], bool, Optional[Tuple[str, str]]]:
+        """Market-first setup routing: returns ALL enabled, non-symbol-blocked
+        setups matching this candle in deterministic priority order so a gated
+        higher-priority setup cannot suppress a valid lower-priority setup.
         """
         adx_min = float(profile.adx_min if adx_min is None else adx_min)
         tf = profile.signal_timeframe_min
@@ -546,6 +550,7 @@ class StrategyEngine:
             getattr(cfg, "SYMBOL_BLOCKED_SETUPS", {}).get(symbol, ())
         )
 
+        matches: List[Tuple[m.Side, str]] = []
         low_adx_breakout = False
         for setup_name in ordered_setups:
             if (allowed and setup_name not in allowed) or setup_name in blocked_for_sym:
@@ -571,10 +576,13 @@ class StrategyEngine:
                 sweep_dl=sweep_dl,
             )
             if side is not None:
-                return side, setup_name, False, None
+                matches.append((side, setup_name))
+
+        if matches:
+            return matches, False, None
 
         if low_adx_breakout:
-            return None, "", True, None
+            return [], True, None
 
         # Diagnostic classification only when zero eligible setups fired
         for setup_name in ordered_setups:
@@ -596,8 +604,37 @@ class StrategyEngine:
             )
             if side is not None:
                 reason = "SETUP_DISABLED" if is_disabled else "SYMBOL_SETUP_BLOCKED"
-                return None, "", False, (reason, setup_name)
-        return None, "", False, None
+                return [], False, (reason, setup_name)
+        return [], False, None
+
+    def _detect_eligible_setup(
+        self,
+        profile: cfg.AssetProfile,
+        symbol: str,
+        bar: m.Bar,
+        ref_prev: m.Bar,
+        snap: IndicatorSnapshot,
+        dh: float,
+        dl: float,
+        adx_min: Optional[float] = None,
+        sweep_dh: float = 0.0,
+        sweep_dl: float = 0.0,
+    ) -> Tuple[Optional[m.Side], str, bool, Optional[Tuple[str, str]]]:
+        matches, low_adx, disabled_match = self._detect_all_eligible_setups(
+            profile,
+            symbol,
+            bar,
+            ref_prev,
+            snap,
+            dh,
+            dl,
+            adx_min,
+            sweep_dh=sweep_dh,
+            sweep_dl=sweep_dl,
+        )
+        if matches:
+            return matches[0][0], matches[0][1], False, None
+        return None, "", low_adx, disabled_match
 
     def _check_nse_relative_strength(
         self,
@@ -776,8 +813,8 @@ class StrategyEngine:
             profile.breakout_lookback,
             skip_latest=2,
         )
-        side, setup_reason, low_adx_breakout, disabled_match = (
-            self._detect_eligible_setup(
+        matches, low_adx_breakout, disabled_match = (
+            self._detect_all_eligible_setups(
                 profile,
                 symbol,
                 bar,
@@ -790,7 +827,7 @@ class StrategyEngine:
                 sweep_dl=sweep_dl,
             )
         )
-        if side is None:
+        if not matches:
             if low_adx_breakout:
                 return (
                     self._emit(
@@ -830,27 +867,54 @@ class StrategyEngine:
                 None,
             )
 
-        post_ev = self._check_post_setup_gates(
-            profile_key,
-            profile,
-            lane,
-            symbol,
-            underlying_key,
-            side,
-            setup_reason,
-            bar,
-            snap,
-            now,
-            shadow_tags=shadow_tags,
-        )
-        if post_ev is not None:
-            return post_ev, None, None
+        side: Optional[m.Side] = None
+        setup_reason = ""
+        u_drift_5m_atr = 0.0
+        first_reject_ev: Optional[m.DecisionEvent] = None
+        for cand_side, cand_setup in matches:
+            cand_tags: List[str] = []
+            post_ev = self._check_post_setup_gates(
+                profile_key,
+                profile,
+                lane,
+                symbol,
+                underlying_key,
+                cand_side,
+                cand_setup,
+                bar,
+                snap,
+                now,
+                shadow_tags=cand_tags,
+            )
+            if post_ev is not None:
+                if first_reject_ev is None:
+                    first_reject_ev = post_ev
+                continue
 
-        drift_ev, u_drift_5m_atr = self._check_pre_entry_drift(
-            profile_key, lane, symbol, side, bar, ref_prev, snap, shadow_tags, now
-        )
-        if drift_ev is not None:
-            return drift_ev, None, None
+            drift_ev, cand_drift = self._check_pre_entry_drift(
+                profile_key,
+                lane,
+                symbol,
+                cand_side,
+                bar,
+                ref_prev,
+                snap,
+                cand_tags,
+                now,
+            )
+            if drift_ev is not None:
+                if first_reject_ev is None:
+                    first_reject_ev = drift_ev
+                continue
+
+            side = cand_side
+            setup_reason = cand_setup
+            shadow_tags = cand_tags
+            u_drift_5m_atr = cand_drift
+            break
+
+        if side is None:
+            return first_reject_ev, None, None
 
         tf_bucket = max(1, profile.signal_timeframe_min)
         norm_ts = bar.ts.replace(
@@ -2060,7 +2124,7 @@ class StrategyEngine:
             and snap.adx14 >= eff_adx_min
         ):
             dh, dl = self.md.donchian_levels(
-                underlying_key, tf, profile.breakout_lookback, include_latest=True
+                underlying_key, tf, profile.breakout_lookback, include_latest=False
             )
             if (
                 snap.ema_fast > snap.ema_slow
@@ -2163,9 +2227,8 @@ class StrategyEngine:
         )
         fresh_ltt_trade = quote.ltq > 0 and (quote.ltt_ms == 0 or trade_age_sec <= 5.0)
         if u_ms.ticks_seen >= 2:
-            has_trade_activity = (
-                u_ms.last_trade_qty > 0
-                or (fresh_ltt_trade and u_ms.tape_delta_15s != 0.0)
+            has_trade_activity = fresh_ltt_trade and (
+                u_ms.last_trade_qty > 0 or u_ms.tape_delta_15s != 0.0
             )
         else:
             has_trade_activity = fresh_ltt_trade

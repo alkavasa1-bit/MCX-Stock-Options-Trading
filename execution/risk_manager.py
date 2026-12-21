@@ -37,6 +37,7 @@ class RiskManager:
         self._symbol_trades_today: Dict[str, int] = {}
         self._symbol_cooldown_until: Dict[str, datetime] = {}
         self._manual_lane_paused: Set[str] = set()
+        self._recovery_lane_paused: Set[str] = set()
         self._prior_realized_pnl_inr: float = 0.0
 
     def set_prior_realized_pnl(self, pnl_inr: float) -> None:
@@ -60,11 +61,22 @@ class RiskManager:
     def is_lane_paused(self, lane_key: str) -> bool:
         return str(lane_key or "").upper() in self._manual_lane_paused
 
+    def set_recovery_lane_paused(self, lane_key: str, paused: bool) -> None:
+        lk = str(lane_key or "").upper()
+        if paused:
+            self._recovery_lane_paused.add(lk)
+        else:
+            self._recovery_lane_paused.discard(lk)
+
+    def is_recovery_lane_paused(self, lane_key: str) -> bool:
+        return str(lane_key or "").upper() in self._recovery_lane_paused
+
     def reset_for_day(self, trading_day: date) -> None:
         if self._day == trading_day:
             return
         if self._day is not None:
             self._prior_realized_pnl_inr += sum(self._lane_pnl.values())
+            self._recovery_lane_paused.clear()
         self._day = trading_day
         self._lane_pnl.clear()
         self._lane_booked_high.clear()
@@ -228,9 +240,12 @@ class RiskManager:
         stepdown = (day_r <= cfg.INTRADAY_R_STEPDOWN_THRESH) or (
             consec >= cfg.INTRADAY_CONSEC_LOSS_STEPDOWN
         )
+        recovery_paused = self.is_recovery_lane_paused(lk)
         status_reason = ""
         if manual_paused:
             status_reason = "LANE_PAUSED"
+        elif recovery_paused:
+            status_reason = "RECOVERY_LANE_PAUSED"
         elif pnl <= -profile.max_daily_loss_rs:
             status_reason = "DAILY_LOSS"
         elif lock_blocked:
@@ -297,6 +312,7 @@ class RiskManager:
             "market_closed": market_closed,
             "lock_reason": status_reason,
             "manual_paused": manual_paused,
+            "recovery_paused": recovery_paused,
             "exit_mode": "CLASSIC_3RUNG",
         }
 
@@ -323,10 +339,6 @@ class RiskManager:
         fq = int(contract.freeze_qty or 0)
         if fq <= 0:
             return None
-        if contract.exchange == "MCX_FO":
-            # Upstox may report MCX freeze_qty in units (>= lot_size) or directly in
-            # lots
-            return (fq // contract.lot_size) if fq >= contract.lot_size else fq
         return fq // max(1, contract.lot_size)
 
     def _check_entry_gates(
@@ -343,6 +355,8 @@ class RiskManager:
         lane_key = signal.lane.value
         if self.is_lane_paused(lane_key):
             return m.RiskVerdict(False, 0, "LANE_PAUSED")
+        if self.is_recovery_lane_paused(lane_key):
+            return m.RiskVerdict(False, 0, "RECOVERY_LANE_PAUSED")
         if total_day_pnl <= -max_acct_loss:
             return m.RiskVerdict(False, 0, "ACCOUNT_DAILY_LOSS")
         if day_pnl <= -profile.max_daily_loss_rs:

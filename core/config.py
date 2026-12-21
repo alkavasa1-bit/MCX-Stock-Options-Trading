@@ -179,9 +179,10 @@ def reload_params() -> None:
     global PROFILES, EXECUTION_MODE
     with PARAMS_LOCK:
         prev_profiles = PROFILES
-        importlib.reload(tp)
-        new_profiles = _build_profiles(tp)
+        prev_tp_dict = dict(tp.__dict__)
         try:
+            importlib.reload(tp)
+            new_profiles = _build_profiles(tp)
             validate_config(
                 profiles=new_profiles,
                 execution_mode="PAPER",
@@ -189,6 +190,8 @@ def reload_params() -> None:
                 params_mod=tp,
             )
         except Exception:
+            tp.__dict__.clear()
+            tp.__dict__.update(prev_tp_dict)
             PROFILES = prev_profiles
             raise
         PROFILES = new_profiles
@@ -332,6 +335,14 @@ def _validate_profile_core(name: str, p: AssetProfile) -> None:
         if setup_name not in valid_setups:
             raise ConfigValidationError(
                 f"{name}: invalid allowed_setups entry {setup_name!r}"
+            )
+        if setup_name in ("PDHL_5M", "DONCHIAN_5M") and p.signal_timeframe_min != 5:
+            raise ConfigValidationError(
+                f"{name}: setup {setup_name!r} requires signal_timeframe_min=5, got {p.signal_timeframe_min}"
+            )
+        if setup_name in ("PDHL_15M", "DONCHIAN_15M") and p.signal_timeframe_min != 15:
+            raise ConfigValidationError(
+                f"{name}: setup {setup_name!r} requires signal_timeframe_min=15, got {p.signal_timeframe_min}"
             )
     if p.ema_fast >= p.ema_slow:
         raise ConfigValidationError(f"{name}: ema_fast must be < ema_slow")

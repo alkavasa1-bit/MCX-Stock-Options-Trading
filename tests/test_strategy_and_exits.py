@@ -235,6 +235,7 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
                     )
             md.seed_bars("NSE_EQ|BHARTI", 5, bars)
             now = t_end + timedelta(seconds=1)
+            md.quotes["NSE_EQ|BHARTI"] = m.Quote("NSE_EQ|BHARTI", now, bars[-1].close, bars[-1].close, bars[-1].close)
             ev, sig, _ = strat.evaluate_bar_close(
                 "NSE_STOCK", "BHARTIARTL", "NSE_EQ|BHARTI", bars[-1], now, True, now, {}
             )
@@ -275,6 +276,7 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
                         )
                     )
             md.seed_bars("NSE_EQ|REL_D", 5, bars_don)
+            md.quotes["NSE_EQ|REL_D"] = m.Quote("NSE_EQ|REL_D", now, bars_don[-1].close, bars_don[-1].close, bars_don[-1].close)
             ev_d, sig_d, _ = strat.evaluate_bar_close(
                 "NSE_STOCK",
                 "RELIANCE",
@@ -576,6 +578,7 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
                         )
                 md.set_daily_levels(ukey, 1405.0, 1380.0, 1400.0, 1395.0)
                 md.seed_bars(ukey, 5, bars)
+                md.quotes[ukey] = m.Quote(ukey, now, bars[-1].close, bars[-1].close, bars[-1].close)
                 return bars
 
             # 1) Dead bar (< 0.35 ATR drift) is blocked when LOW_PRE_ENTRY_DRIFT=LIVE
@@ -793,6 +796,7 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
                     )
             md_ex.set_daily_levels("NSE_EQ|ICICI_EX", 1392.0, 1370.0, 1385.0, 1380.0)
             md_ex.seed_bars("NSE_EQ|ICICI_EX", 5, bars_ex)
+            md_ex.quotes["NSE_EQ|ICICI_EX"] = m.Quote("NSE_EQ|ICICI_EX", now, bars_ex[-1].close, bars_ex[-1].close, bars_ex[-1].close)
             md_ex.on_tick(_opt_quote(now))
             strat_ex = StrategyEngine(
                 md_ex, res, RiskManager(), reports_dir=rdir, shadow_lab=spy
@@ -835,6 +839,7 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
                     )
             md_lv.set_daily_levels("NSE_EQ|ICICI_LV", 1391.0, 1370.0, 1385.0, 1380.0)
             md_lv.seed_bars("NSE_EQ|ICICI_LV", 5, bars_lv)
+            md_lv.quotes["NSE_EQ|ICICI_LV"] = m.Quote("NSE_EQ|ICICI_LV", now, bars_lv[-1].close, bars_lv[-1].close, bars_lv[-1].close)
             md_lv.on_tick(_opt_quote(now))
             strat_lv = StrategyEngine(
                 md_lv, res, RiskManager(), reports_dir=rdir, shadow_lab=spy_lv
@@ -870,6 +875,7 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
                         m.Bar("NSE_EQ|ICICI_IB", 5, bt, 1383.8, 1384.5, 1382.0, 1383.4, 95_000)
                     )
             md_ib.seed_bars("NSE_EQ|ICICI_IB", 5, bars_ib)
+            md_ib.quotes["NSE_EQ|ICICI_IB"] = m.Quote("NSE_EQ|ICICI_IB", now, bars_ib[-1].close, bars_ib[-1].close, bars_ib[-1].close)
             md_ib.on_tick(_opt_quote(now + timedelta(seconds=15)))
             strat_ib = StrategyEngine(md_ib, res, RiskManager(), reports_dir=rdir)
             armed = strat_ib.arm_from_closed_bar(

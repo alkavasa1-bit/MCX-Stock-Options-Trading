@@ -136,18 +136,39 @@ def load_open_positions_from_disk(reports_dir: Path) -> Dict[str, m.Position]:
                 tick_size=float(cd.get("tick_size", 0.05)),
                 freeze_qty=int(cd.get("freeze_qty", 0)),
             )
+            lots_v = int(d.get("lots", 0))
+            opt_risk_v = float(d.get("opt_risk_pts", 0.0))
+            if (
+                prof_def is None
+                or lots_v <= 0
+                or c.lot_size <= 0
+                or entry_fill_v <= 0
+                or opt_risk_v <= 0
+                or c.tick_size <= 0
+            ):
+                log.warning(
+                    "Skipping corrupted recovered position %s (profile=%s lots=%s lot_size=%s entry=%s risk=%s tick=%s)",
+                    tid,
+                    prof_key,
+                    lots_v,
+                    c.lot_size,
+                    entry_fill_v,
+                    opt_risk_v,
+                    c.tick_size,
+                )
+                continue
             positions[tid] = m.Position(
                 trade_id=str(d.get("trade_id", tid)),
                 lane=m.Lane(str(d["lane"])),
                 profile_key=prof_key,
                 symbol=str(d.get("symbol", c.symbol)),
                 contract=c,
-                lots=int(d.get("lots", 0)),
+                lots=lots_v,
                 entry_ts=datetime.fromisoformat(str(d["entry_ts"])),
                 entry_fill=entry_fill_v,
                 initial_opt_sl=float(d.get("initial_opt_sl", 0.0)),
                 current_opt_sl=float(d.get("current_opt_sl", 0.0)),
-                opt_risk_pts=float(d.get("opt_risk_pts", 0.0)),
+                opt_risk_pts=opt_risk_v,
                 underlying_entry=float(d.get("underlying_entry", 0.0)),
                 underlying_sl=float(d.get("underlying_sl", 0.0)),
                 underlying_sl_active=bool(d.get("underlying_sl_active", True)),
@@ -409,22 +430,24 @@ class PositionManager:
         prev_sl = pos.current_opt_sl
         prev_peak = pos.peak_bid
         prev_shield = pos.ofi_shield_armed
-        r3_exit = evaluate_three_rung_management(pos, eval_bid, profile, be_buf_pts)
-        if pos.peak_bid > prev_peak:
-            pos.entry_telemetry["peak_ts"] = now.isoformat()
-            pos.entry_telemetry["time_to_mfe_sec"] = round(
-                max(0.0, (now - pos.entry_ts).total_seconds()), 1
-            )
-        if r3_exit is not None and (executable_bid is None or executable_bid > 0):
-            return r3_exit
+        can_execute = executable_bid is None or executable_bid > 0
+        if can_execute:
+            r3_exit = evaluate_three_rung_management(pos, eval_bid, profile, be_buf_pts)
+            if pos.peak_bid > prev_peak:
+                pos.entry_telemetry["peak_ts"] = now.isoformat()
+                pos.entry_telemetry["time_to_mfe_sec"] = round(
+                    max(0.0, (now - pos.entry_ts).total_seconds()), 1
+                )
+            if r3_exit is not None:
+                return r3_exit
 
-        if opt_micro is not None and (pos.active_rung >= 1 or pos.mfe_r >= 0.45):
-            dyn_stage = exits.apply_dynamic_ofi_floor_to_pos(
-                pos, opt_micro, be_buf_pts, replay_bid
-            )
-            if dyn_stage == "STAGE1_OFI_SHIELD":
-                pos.underlying_sl_active = False
-                pos.state = m.PositionState.OPEN_LOCKED
+            if opt_micro is not None and (pos.active_rung >= 1 or pos.mfe_r >= 0.45):
+                dyn_stage = exits.apply_dynamic_ofi_floor_to_pos(
+                    pos, opt_micro, be_buf_pts, replay_bid
+                )
+                if dyn_stage == "STAGE1_OFI_SHIELD":
+                    pos.underlying_sl_active = False
+                    pos.state = m.PositionState.OPEN_LOCKED
 
         if (
             pos.active_rung != prev_rung
@@ -508,6 +531,8 @@ class PositionManager:
             if is_summer
             else profile.eod_flatten_hhmm_winter
         )
+        if pos.entry_ts.date() < now.date():
+            return "EXIT_EOD"
         if hm >= eod_hm:
             return "EXIT_EOD"
         if clock.is_eia_flatten_window(pos.symbol, now, active_rung=pos.active_rung):

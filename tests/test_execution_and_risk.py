@@ -303,6 +303,7 @@ class TestFullExpansionPipeline(unittest.TestCase):
                 delta=0.55,
             )
             md.quotes["NSE_FO|REL_CE"] = q_opt
+            md.quotes["NSE_EQ|REL"] = m.Quote("NSE_EQ|REL", now, rel_bars[-1].close, rel_bars[-1].close, rel_bars[-1].close)
 
             ev, sig, verdict = strat.evaluate_bar_close(
                 profile_key="NSE_STOCK",
@@ -551,6 +552,7 @@ class TestFullExpansionPipeline(unittest.TestCase):
                 vtt=120,
                 delta=0.55,
             )
+            md.quotes["MCX_FO|CRDFUT2"] = m.Quote("MCX_FO|CRDFUT2", now, bars_5[-1].close, bars_5[-1].close, bars_5[-1].close)
             ev, sig, verdict = strat.evaluate_bar_close(
                 profile_key="CRUDEOIL",
                 symbol="CRUDEOIL",
@@ -703,6 +705,7 @@ class TestFullExpansionPipeline(unittest.TestCase):
                 vtt=350,
                 delta=0.55,
             )
+            md.quotes["MCX_FO|CRDFUT"] = m.Quote("MCX_FO|CRDFUT", now, bars_5[-1].close, bars_5[-1].close, bars_5[-1].close)
 
             ev, sig, verdict = strat.evaluate_bar_close(
                 profile_key="CRUDEOIL",
@@ -821,6 +824,7 @@ class TestFullExpansionPipeline(unittest.TestCase):
                 vtt=100_000,
                 delta=0.55,
             )
+            md.quotes["NSE_EQ|ICICIBANK"] = m.Quote("NSE_EQ|ICICIBANK", now_open, bars[-1].close, bars[-1].close, bars[-1].close)
             ev, sig, verdict = strat.evaluate_bar_close(
                 profile_key="NSE_STOCK",
                 symbol="ICICIBANK",
@@ -925,6 +929,7 @@ class TestFullExpansionPipeline(unittest.TestCase):
                 vtt=250,
                 delta=0.55,
             )
+            md.quotes["MCX_FO|CRD_REV_FUT"] = m.Quote("MCX_FO|CRD_REV_FUT", now, bars_5[-1].close, bars_5[-1].close, bars_5[-1].close)
             # On CRUDEOIL, VWAP_RECLAIM_REV is disabled in Phase 1 (market-split setup
             # routing)
             ev_crd, sig_crd, _ = strat.evaluate_bar_close(
@@ -982,6 +987,7 @@ class TestFullExpansionPipeline(unittest.TestCase):
                         )
                     )
             md.seed_bars("MCX_FO|NG_REV_FUT", 5, ng_bars)
+            md.quotes["MCX_FO|NG_REV_FUT"] = m.Quote("MCX_FO|NG_REV_FUT", now, ng_bars[-1].close, ng_bars[-1].close, ng_bars[-1].close)
             md.quotes["MCX_FO|NG_REV"] = m.Quote(
                 instrument_key="MCX_FO|NG_REV",
                 ts=now,
@@ -1345,6 +1351,7 @@ class TestFullExpansionPipeline(unittest.TestCase):
                         )
                     )
             md.seed_bars("MCX_FO|NGFUT_OK", 5, bars_clean)
+            md.quotes["MCX_FO|NGFUT_OK"] = m.Quote("MCX_FO|NGFUT_OK", now, bars_clean[-1].close, bars_clean[-1].close, bars_clean[-1].close)
             ev_ok, sig_ok, v_ok = strat.evaluate_bar_close(
                 "NATGASMINI",
                 "NATGASMINI",
@@ -1502,6 +1509,7 @@ class TestFullExpansionPipeline(unittest.TestCase):
                 daily_close=808.0,
                 daily_ema20=800.0,
             )
+            md.quotes["NSE_EQ|SBIN_RS"] = m.Quote("NSE_EQ|SBIN_RS", t_end + timedelta(seconds=1), stk_5[-1].close, stk_5[-1].close, stk_5[-1].close)
             from unittest.mock import patch
 
             with patch.dict(

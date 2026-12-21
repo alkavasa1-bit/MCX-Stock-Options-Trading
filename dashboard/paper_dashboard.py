@@ -2232,8 +2232,10 @@ def _build_quant_brief_insights(
         "waterfall": waterfall,
         "ops_health": ops_health,
         "freeze": freeze_context,
+        "freeze_context": freeze_context,
         "one_big_thing": one_big_thing,
         "posture": posture_items,
+        "posture_items": posture_items,
     }
 
 

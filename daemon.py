@@ -1109,12 +1109,18 @@ class ExpansionDaemon:
             self.risk.set_lane_paused(lk, True)
         replayed = 0
         prior_pnl = 0.0
+        seen_trade_ids: set[str] = set()
         epoch_iso = str(getattr(cfg, "ACCOUNT_CAPITAL_EPOCH_DATE", "") or "").strip()
         for line in trades_file.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             try:
                 rec = json.loads(line)
+                tid = str(rec.get("trade_id") or "").strip()
+                if tid and tid in seen_trade_ids:
+                    continue
+                if tid:
+                    seen_trade_ids.add(tid)
                 exit_day = str(rec.get("exit_ts") or rec.get("entry_ts") or "")[:10]
                 if len(exit_day) == 10 and exit_day < today_iso:
                     if not epoch_iso or exit_day >= epoch_iso:
@@ -1327,7 +1333,7 @@ class ExpansionDaemon:
             self.md.ensure_series(pos.contract.instrument_key, 5)
             if pos.entry_ts.date() < today:
                 pos.pending_exit_reason = pos.pending_exit_reason or "EXIT_EOD"
-                self.risk.set_lane_paused(pos.lane.value, True)
+                self.risk.set_recovery_lane_paused(pos.lane.value, True)
                 self.positions.persist_open_positions()
         for shadow in self.shadow_lab.open_shadows.values():
             sub_keys.append(shadow.contract.instrument_key)
@@ -1503,6 +1509,11 @@ class ExpansionDaemon:
         )
         self._last_5m_eval_bucket.pop(trade_id, None)
         self.risk.record_closed_trade(closed, profile)
+        if not any(
+            p.lane == closed.lane and p.entry_ts.date() < now.date()
+            for p in self.positions.open_positions.values()
+        ):
+            self.risk.set_recovery_lane_paused(closed.lane.value, False)
         self.shadow.evaluate_closed_trade(closed, track_open=True)
         if self._dashboard_notify is not None:
             try:
@@ -1656,7 +1667,7 @@ class ExpansionDaemon:
                     if (sized_bid is not None and sized_bid > 0)
                     else (quote.bid if quote.bid > 0 else quote.ltp)
                 )
-                rsn = pos.pending_exit_reason or self.positions.on_tick(
+                tick_rsn = self.positions.on_tick(
                     tid,
                     eval_bid,
                     u_ltp,
@@ -1667,6 +1678,7 @@ class ExpansionDaemon:
                         u_key and u_key in self._subscribed_keys
                     ),
                 )
+                rsn = pos.pending_exit_reason or tick_rsn
                 if rsn:
                     self._execute_exit(tid, rsn, now)
             elif u_key and quote.instrument_key == u_key and quote.ltp > 0:
@@ -1948,7 +1960,7 @@ class ExpansionDaemon:
                 )
             return
 
-        _ev, sig, verdict = self.strategy.evaluate_bar_close(
+        ev, sig, verdict = self.strategy.evaluate_bar_close(
             profile_key=prof_key,
             symbol=sym,
             underlying_key=bar.instrument_key,
@@ -1962,7 +1974,15 @@ class ExpansionDaemon:
             defer_commit=True,
         )
         if sig is None or verdict is None or not verdict.approved:
-            if sig is None and bool(getattr(cfg, "ARMED_INTRABAR_ENABLED", True)):
+            if (
+                sig is None
+                and (
+                    ev is None
+                    or ev.reason_code
+                    in ("NO_TRIGGER", "SETUP_DISABLED", "SYMBOL_SETUP_BLOCKED")
+                )
+                and bool(getattr(cfg, "ARMED_INTRABAR_ENABLED", True))
+            ):
                 self.strategy.arm_from_closed_bar(
                     profile_key=prof_key,
                     symbol=sym,
@@ -1978,7 +1998,9 @@ class ExpansionDaemon:
             sig, prof, verdict.lots, now, sub_to_add, fill_mode="IMMEDIATE"
         )
         if filled:
-            self.strategy.confirm_signal_executed(sig.signal_id)
+            self.strategy.confirm_signal_executed(
+                sig.signal_id, underlying_key=bar.instrument_key
+            )
 
     async def _tick_router(self) -> None:
         while not self._stop_event.is_set():
@@ -1989,9 +2011,9 @@ class ExpansionDaemon:
                 sub_to_add: List[str] = []
 
                 with self._state_lock:
-                    closed_bars = self.md.on_tick(quote)
                     if not quote.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
                         continue
+                    closed_bars = self.md.on_tick(quote)
                     self._manage_open_positions_on_tick(quote, now)
                     self._manage_shadow_positions_on_tick(quote, now)
                     self._presubscribe_drifting_strikes(quote, now, sub_to_add)

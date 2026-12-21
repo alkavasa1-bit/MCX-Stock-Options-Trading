@@ -109,3 +109,4 @@ Whenever you edit a file on the left, **always check and update all correlated f
 - `tests/test_f1_f27_hardening.py` (16t)
 - `tests/test_audit_baseline.py` (6t)
 - `tests/test_neon_audit_fixes.py` (33t)
+- `tests/test_mistral_audit_fixes.py` (17t)

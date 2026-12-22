@@ -27,9 +27,37 @@ def compute_be_buf_pts(
     rt_chg = max(0.0, float(entry_charges_inr) + float(est_sell_charges_inr))
     chg_pts = rt_chg / max(1, total_units)
     return max(
-        (4.0 + exit_slip_ticks) * tick_size,
-        chg_pts + (3.0 + exit_slip_ticks) * tick_size,
+        (2.0 + exit_slip_ticks) * tick_size,
+        chg_pts + (1.0 + exit_slip_ticks) * tick_size,
     )
+
+
+def is_profit_locked(pos: Any) -> bool:
+    """Single source of truth for whether a position's stop is locked at or above
+    entry (Rung 0.5 BE shield, OFI shield, or Rung >= 1).
+    """
+    if int(getattr(pos, "active_rung", 0)) >= 1:
+        return True
+    if bool(getattr(pos, "ofi_shield_armed", False)):
+        return True
+    entry = float(getattr(pos, "entry_fill", 0.0))
+    cur_sl = float(getattr(pos, "current_opt_sl", 0.0))
+    return entry > 0.0 and cur_sl >= entry
+
+
+def is_meaningful_new_peak(
+    new_bid: float,
+    prev_peak: float,
+    tick_size: float,
+    opt_risk_pts: float,
+) -> bool:
+    """Returns True only when new_bid advances meaningfully past prev_peak so
+    1-tick micro-noise cannot indefinitely reset stagnation bars_since_peak.
+    """
+    if prev_peak <= 0.0:
+        return new_bid > 0.0
+    min_step = max(2.0 * tick_size, 0.05 * max(0.0, opt_risk_pts))
+    return new_bid >= prev_peak + min_step
 
 
 def confirmed_peak(
@@ -149,42 +177,91 @@ def evaluate_classic_three_rung(
     profile: cfg.AssetProfile,
     cur_sl: float,
     active_rung: int,
+    *,
+    target_bid: Optional[float] = None,
 ) -> Tuple[str, float, int, Optional[str]]:
-    """Classic 3-rung floor + Rung 3 final target (100% exit)."""
+    """Retail all-lots-together R-rung ladder (R0.5 BE Shield -> R1 -> R1.5 ->
+    R2 + continuous trail -> R3 1-tick full-size target).
+    Always ratchets floors BEFORE checking Rung 3 so a target spike or unfilled
+    target order can never skip locking R1/R1.5/R2.
+    """
     if opt_risk_pts <= 0 or live_bid <= 0:
-        return (
-            f"RUNG_{active_rung}" if active_rung > 0 else "OPEN_RISK",
-            cur_sl,
-            active_rung,
-            None,
-        )
+        if active_rung > 0:
+            stage0 = f"RUNG_{active_rung}"
+        elif entry_fill > 0.0 and cur_sl >= entry_fill:
+            stage0 = "RUNG_05"
+        else:
+            stage0 = "OPEN_RISK"
+        return stage0, cur_sl, active_rung, None
 
     mfe_r = max(0.0, (peak_bid - entry_fill) / opt_risk_pts)
     new_sl = cur_sl
     new_rung = active_rung
+    r05_armed = False
+    r15_armed = False
 
+    r05_arm = float(getattr(profile, "rung05_arm_r", 0.50))
+    r15_arm = float(getattr(profile, "rung15_arm_r", 1.15))
+    r15_fl = float(getattr(profile, "rung15_floor_r", 0.70))
+    trail_r = float(getattr(profile, "post_rung2_trail_r", 0.45))
+
+    # Rung 0.5: Cost-aware breakeven shield (closes Zone A dead zone)
+    if mfe_r >= r05_arm and new_rung < 1:
+        r05_cushion = max(2.0 * tick_size, 0.10 * opt_risk_pts)
+        if peak_bid >= entry_fill + be_buf_pts + r05_cushion:
+            cand05 = round_to_tick(entry_fill + be_buf_pts, tick_size)
+            if cand05 > new_sl:
+                new_sl = cand05
+            r05_armed = True
+
+    # Rung 1: Base profit lock
+    if mfe_r >= profile.rung1_arm_r and new_rung < 1:
+        r1_cushion = max(2.0 * tick_size, 0.15 * opt_risk_pts)
+        if peak_bid >= entry_fill + be_buf_pts + r1_cushion:
+            lock_pts = max(be_buf_pts, profile.rung1_floor_r * opt_risk_pts)
+            cand1 = round_to_tick(entry_fill + lock_pts, tick_size)
+            if cand1 > new_sl:
+                new_sl = cand1
+            new_rung = 1
+
+    # Rung 1.5: Mid-runner lock (closes Zone B dead zone)
+    if mfe_r >= r15_arm and new_rung < 2:
+        lock15 = max(be_buf_pts, r15_fl * opt_risk_pts)
+        cand15 = round_to_tick(entry_fill + lock15, tick_size)
+        if cand15 > new_sl:
+            new_sl = cand15
+        new_rung = max(new_rung, 1)
+        r15_armed = True
+
+    # Rung 2 + continuous post-Rung-2 trail (closes Zone C dead zone)
+    if mfe_r >= profile.rung2_arm_r:
+        lock2 = max(be_buf_pts, profile.rung2_floor_r * opt_risk_pts)
+        cand2 = round_to_tick(entry_fill + lock2, tick_size)
+        if trail_r > 0.0:
+            trail_cand = round_to_tick(peak_bid - trail_r * opt_risk_pts, tick_size)
+            cand2 = max(cand2, trail_cand)
+        if cand2 > new_sl:
+            new_sl = cand2
+        new_rung = max(new_rung, 2)
+
+    # Rung 3: 1-tick full-size executable target (never skips floor ratcheting)
+    tgt_check = live_bid if target_bid is None else float(target_bid)
     rung3_px = round_to_tick(
         entry_fill + profile.rung3_target_r * opt_risk_pts, tick_size
     )
-    if live_bid >= rung3_px:
-        return "RUNG_3", new_sl, 3, "EXIT_RUNG3_TARGET"
+    if tgt_check > 0.0 and tgt_check >= rung3_px:
+        return "RUNG_3", new_sl, max(new_rung, 2), "EXIT_RUNG3_TARGET"
 
-    if mfe_r >= profile.rung2_arm_r and new_rung < 2:
-        lock_pts = max(be_buf_pts, profile.rung2_floor_r * opt_risk_pts)
-        cand = round_to_tick(entry_fill + lock_pts, tick_size)
-        if cand > new_sl:
-            new_sl = cand
-        new_rung = 2
-    elif mfe_r >= profile.rung1_arm_r and new_rung < 1:
-        min_cushion = max(3.0 * tick_size, 0.20 * opt_risk_pts)
-        if peak_bid >= entry_fill + be_buf_pts + min_cushion:
-            lock_pts = max(be_buf_pts, profile.rung1_floor_r * opt_risk_pts)
-            cand = round_to_tick(entry_fill + lock_pts, tick_size)
-            if cand > new_sl:
-                new_sl = cand
-            new_rung = 1
-
-    stage = f"RUNG_{new_rung}" if new_rung > 0 else "OPEN_RISK"
+    if new_rung >= 2:
+        stage = "RUNG_2"
+    elif new_rung == 1 and r15_armed:
+        stage = "RUNG_15"
+    elif new_rung == 1:
+        stage = "RUNG_1"
+    elif r05_armed or (entry_fill > 0.0 and new_sl >= entry_fill):
+        stage = "RUNG_05"
+    else:
+        stage = "OPEN_RISK"
     return stage, new_sl, new_rung, None
 
 
@@ -316,7 +393,8 @@ def check_iv_crush_stall(
     """Exits stagnant pre-Rung-1 trades early when live Implied Volatility collapses
     materially (vega-scaled when available, or percentage + absolute vol-point drop).
     """
-    if bars_held < 2 or mfe_r >= 0.35:
+    max_peak_r = float(getattr(cfg, "DEAD_TRADE_MAX_PEAK_R", 0.50))
+    if bars_held < 2 or mfe_r >= max_peak_r:
         return None
     if entry_iv is None or live_iv is None or entry_iv <= 0 or live_iv <= 0:
         return None
@@ -353,25 +431,53 @@ def describe_exit_milestones(
     def _net_locked(floor_px: float) -> float:
         if floor_px <= 0 or units <= 0:
             return 0.0
-        gross = (floor_px - ep) * units
+        fill_px = max(
+            tick,
+            round_to_tick(floor_px - profile.exit_slip_ticks * tick, tick),
+        )
+        gross = (fill_px - ep) * units
         sell_chg = compute_order_charges(
-            pos.contract.exchange, "SELL", units, floor_px
+            pos.contract.exchange, "SELL", units, fill_px
         )["total"]
         return round(gross - (pos.entry_charges_inr + sell_chg), 2)
 
-    r1_min_cushion = max(3.0 * tick, 0.20 * rk)
-    s1_trg = round_to_tick(
-        max(ep + profile.rung1_arm_r * rk, ep + be_buf_pts + r1_min_cushion), tick
+    r05_arm = float(getattr(profile, "rung05_arm_r", 0.50))
+    r15_arm = float(getattr(profile, "rung15_arm_r", 1.15))
+    r15_fl_r = float(getattr(profile, "rung15_floor_r", 0.70))
+    r05_cushion = max(2.0 * tick, 0.10 * rk)
+    r1_cushion = max(2.0 * tick, 0.15 * rk)
+    s05_trg = round_to_tick(
+        max(ep + r05_arm * rk, ep + be_buf_pts + r05_cushion), tick
     )
+    s1_trg = round_to_tick(
+        max(ep + profile.rung1_arm_r * rk, ep + be_buf_pts + r1_cushion), tick
+    )
+    s15_trg = round_to_tick(ep + r15_arm * rk, tick)
     s2_trg = round_to_tick(ep + profile.rung2_arm_r * rk, tick)
     tgt_px = round_to_tick(ep + profile.rung3_target_r * rk, tick)
-    for key, lbl, trig_r, fl_r in (
-        ("R1", "Rung 1 Floor", profile.rung1_arm_r, profile.rung1_floor_r),
-        ("R2", "Rung 2 Floor", profile.rung2_arm_r, profile.rung2_floor_r),
-        ("R3", "Rung 3 Target", profile.rung3_target_r, profile.rung3_target_r),
+    r05_fl = round_to_tick(ep + be_buf_pts, tick)
+    r1_fl = round_to_tick(ep + max(be_buf_pts, profile.rung1_floor_r * rk), tick)
+    r15_fl = round_to_tick(ep + max(be_buf_pts, r15_fl_r * rk), tick)
+    r2_fl = round_to_tick(ep + max(be_buf_pts, profile.rung2_floor_r * rk), tick)
+    r3_fl = round_to_tick(ep + max(be_buf_pts, profile.rung3_target_r * rk), tick)
+    hit_map = {
+        "R0.5": is_profit_locked(pos),
+        "R1": int(pos.active_rung) >= 1,
+        "R1.5": (
+            int(pos.active_rung) >= 2
+            or pos.exit_stage in ("RUNG_15", "RUNG_2", "RUNG_3")
+            or (int(pos.active_rung) >= 1 and pos.current_opt_sl + 1e-9 >= r15_fl)
+        ),
+        "R2": int(pos.active_rung) >= 2,
+        "R3": int(pos.active_rung) >= 3 or pos.exit_stage == "RUNG_3",
+    }
+    for key, lbl, trig_r, trg, fl in (
+        ("R0.5", "Rung 0.5 BE Shield", r05_arm, s05_trg, r05_fl),
+        ("R1", "Rung 1 Floor", profile.rung1_arm_r, s1_trg, r1_fl),
+        ("R1.5", "Rung 1.5 Floor", r15_arm, s15_trg, r15_fl),
+        ("R2", "Rung 2 + Trail", profile.rung2_arm_r, s2_trg, r2_fl),
+        ("R3", "Rung 3 Target", profile.rung3_target_r, tgt_px, r3_fl),
     ):
-        trg = s1_trg if key == "R1" else round_to_tick(ep + trig_r * rk, tick)
-        fl = round_to_tick(ep + max(be_buf_pts, fl_r * rk), tick)
         items.append(
             {
                 "key": key,
@@ -380,7 +486,7 @@ def describe_exit_milestones(
                 "trigger_px": trg,
                 "floor_px": fl,
                 "lock_net_inr": _net_locked(fl),
-                "hit": pos.mfe_r + 1e-9 >= trig_r,
+                "hit": bool(hit_map[key]),
             }
         )
     mode = "CLASSIC_3RUNG"
@@ -451,9 +557,7 @@ def check_sl_breach_tick(
     """
     cur_ticks = int(getattr(pos, "sl_breach_ticks", 0)) + 1
     pos.sl_breach_ticks = cur_ticks
-    is_locked = int(getattr(pos, "active_rung", 0)) >= 1 or bool(
-        getattr(pos, "ofi_shield_armed", False)
-    )
+    is_locked = is_profit_locked(pos)
     req_ticks = (
         int(getattr(cfg, "PROFIT_LOCK_CONFIRM_TICKS", 1))
         if is_locked
@@ -510,9 +614,13 @@ def resolve_sl_exit_reason(pos: Any, profile: cfg.AssetProfile) -> str:
     if pos.active_rung == 0:
         if bool(getattr(pos, "ofi_shield_armed", False)):
             return "EXIT_OFI_SHIELD"
+        if is_profit_locked(pos):
+            return "EXIT_RUNG05_FLOOR"
         return "EXIT_OPT_SL"
     if pos.exit_stage in ("STAGE2_OFI_LOCK", "STAGE1_OFI_TRAIL"):
         return "EXIT_OFI_PROFIT_LOCK"
+    if pos.active_rung == 1 and pos.exit_stage == "RUNG_15":
+        return "EXIT_RUNG15_FLOOR"
     return f"EXIT_RUNG{pos.active_rung}_FLOOR"
 
 

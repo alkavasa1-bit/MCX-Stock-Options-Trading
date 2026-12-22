@@ -35,7 +35,9 @@
     EXIT_PROFIT_TARGET: "Profit Target",
     EXIT_PROFIT_LOCK: "Profit Lock",
     EXIT_OFI_PROFIT_LOCK: "Flow Profit Lock",
+    EXIT_OFI_SHIELD: "OFI BE Shield",
     EXIT_GREEN_SHIELD: "Green Shield",
+    EXIT_RUNG05_FLOOR: "Rung 0.5 BE Shield",
     EXIT_RUNG1_FLOOR: "Rung 1 Floor",
     EXIT_RUNG15_FLOOR: "Rung 1.5 Floor",
     EXIT_RUNG2_FLOOR: "Rung 2 Floor",
@@ -1506,7 +1508,7 @@
     if (qv === "TIME_DEAD") return er === "EXIT_STALL_TIME" || er === "EXIT_DEAD_TRADE";
     if (qv === "GIVEBACK_05") return mfe >= 0.5 && (mfe - nr) >= 0.5;
     if (qv === "GREEN_TO_RED") return mfe >= 0.5 && net <= 0;
-    if (qv === "GREEN_SHIELD") return er === "EXIT_RUNG1_FLOOR" || er === "EXIT_RUNG2_FLOOR" || er === "EXIT_GREEN_SHIELD";
+    if (qv === "GREEN_SHIELD") return er === "EXIT_RUNG05_FLOOR" || er === "EXIT_RUNG1_FLOOR" || er === "EXIT_RUNG15_FLOOR" || er === "EXIT_RUNG2_FLOOR" || er === "EXIT_OFI_SHIELD" || er === "EXIT_GREEN_SHIELD";
     if (qv === "V4") return String(t.strategy_version || "").startsWith("v4");
     return true;
   }
@@ -2291,8 +2293,10 @@
     if (dim === "by_stage") {
       const stageDefs = [
         { key: "RUNG_3", label: "Rung 3 · Hard Target", items: [] },
-        { key: "RUNG_2", label: "Rung 2 · Profit Floor", items: [] },
-        { key: "RUNG_1", label: "Rung 1 · Breakeven Lock", items: [] },
+        { key: "RUNG_2", label: "Rung 2 · Profit Floor + Trail", items: [] },
+        { key: "RUNG_15", label: "Rung 1.5 · Mid-Runner Lock", items: [] },
+        { key: "RUNG_1", label: "Rung 1 · Base Profit Lock", items: [] },
+        { key: "RUNG_05", label: "Rung 0.5 · Cost-BE Shield", items: [] },
         { key: "OPEN_RISK", label: "Stage 0 · Open Risk (SL / Time Cut)", items: [] },
       ];
       const byKey = new Map(stageDefs.map((d) => [d.key, d]));
@@ -3360,12 +3364,16 @@
     INTRABAR_PDHL: "Intrabar Prior Day H/L",
     FAILED_BO_REV: "Failed Breakout Reversal",
     RUNG_3: "Rung 3 Target",
-    RUNG_2: "Rung 2 Floor",
-    RUNG_1: "Rung 1 Breakeven",
+    RUNG_2: "Rung 2 + Trail",
+    RUNG_15: "Rung 1.5 Floor",
+    RUNG_1: "Rung 1 Floor",
+    RUNG_05: "Rung 0.5 BE Shield",
     EXIT_RUNG3_TARGET: "Rung 3 Target",
     EXIT_RUNG2_FLOOR: "Rung 2 Floor",
-    EXIT_RUNG1_FLOOR: "Rung 1 Floor",
     EXIT_RUNG15_FLOOR: "Rung 1.5 Floor",
+    EXIT_RUNG1_FLOOR: "Rung 1 Floor",
+    EXIT_RUNG05_FLOOR: "Rung 0.5 BE Shield",
+    EXIT_OFI_SHIELD: "OFI BE Shield",
     EXIT_DEAD_TRADE: "Dead Trade Exit",
     EXIT_OPT_SL: "Option Stop",
     EXIT_UNDERLYING_SL: "Underlying Stop",

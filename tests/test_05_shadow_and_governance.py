@@ -207,6 +207,50 @@ class TestFilterGovernance(unittest.TestCase):
         self.assertIn("filter_audit", gov)
         self.assertIn("experiments", gov)
 
+    def test_shadow_evaluator_underlying_tick_and_r05_lock_parity(self) -> None:
+        t = datetime(2026, 7, 15, 18, 0, tzinfo=clock.IST)
+        se = ShadowEvaluator(reports_dir=self.reports_dir)
+        trade_open = m.ClosedTrade(
+            trade_id="TRD_U_OPEN",
+            lane=m.Lane.MCX_CRUDE,
+            profile_key="CRUDEOIL",
+            symbol="CRUDEOIL",
+            contract_key="MCX_FO|99901",
+            trading_symbol="CRUDEOIL26JUL6000CE",
+            side=m.Side.CE,
+            lot_size=100,
+            lots=1,
+            entry_ts=t,
+            exit_ts=t + timedelta(seconds=10),
+            entry_fill=100.0,
+            exit_fill=98.0,
+            initial_opt_risk_pts=20.0,
+            exit_reason="EXIT_DEAD_TRADE",
+            gross_pnl_inr=-200.0,
+            charges_inr=80.0,
+            net_pnl_inr=-280.0,
+            net_r=-0.14,
+            mfe_r=0.0,
+            mae_r=-0.10,
+            bars_held=1,
+            active_rung_reached=0,
+            exit_stage="OPEN_RISK",
+            setup_reason="DONCHIAN_5M",
+            tick_trail=((t.isoformat(), 100.0, 6000.0), ((t + timedelta(seconds=5)).isoformat(), 99.0, 5995.0)),
+            tick_size=0.10,
+            underlying_sl=5950.0,
+            underlying_entry=6000.0,
+        )
+        se.evaluate_closed_trade(trade_open, track_open=True)
+        self.assertTrue(any(k[0] == "TRD_U_OPEN" for k in se.pending_variants))
+
+        # 2 ticks at underlying <= 5950.0 triggers EXIT_UNDERLYING_SL on pending variants
+        res1 = se.on_underlying_tick("CRUDEOIL", 5948.0, None, t + timedelta(seconds=15))
+        self.assertEqual(res1, [])
+        res2 = se.on_underlying_tick("CRUDEOIL", 5947.0, None, t + timedelta(seconds=20))
+        self.assertTrue(len(res2) >= 1)
+        self.assertTrue(all(r[2]["exit_reason"] == "EXIT_UNDERLYING_SL" for r in res2))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -152,6 +152,10 @@ class AssetProfile:
     allowed_setups: Tuple[str, ...] = ()
     evaporating_bid_ratio: float = 0.40
     max_opt_ltt_age_sec: float = 20.0
+    rung05_arm_r: float = 0.50
+    rung15_arm_r: float = 1.15
+    rung15_floor_r: float = 0.70
+    post_rung2_trail_r: float = 0.45
 
 
 def _build_profiles(params_mod: Any = tp) -> Dict[str, AssetProfile]:
@@ -364,10 +368,25 @@ def _validate_profile_core(name: str, p: AssetProfile) -> None:
 
 
 def _validate_profile_exits(name: str, p: AssetProfile) -> None:
-    if not (0.0 < p.rung1_floor_r < p.rung1_arm_r < p.rung2_arm_r < p.rung3_target_r):
-        raise ConfigValidationError(f"{name}: invalid 3-rung ordering")
-    if not (p.rung1_floor_r < p.rung2_floor_r < p.rung2_arm_r):
+    if not (
+        0.0
+        < p.rung05_arm_r
+        < p.rung1_arm_r
+        < p.rung15_arm_r
+        < p.rung2_arm_r
+        < p.rung3_target_r
+    ):
+        raise ConfigValidationError(f"{name}: invalid R-rung arm ordering")
+    if not (
+        0.0 < p.rung1_floor_r < p.rung15_floor_r < p.rung2_floor_r < p.rung2_arm_r
+    ):
         raise ConfigValidationError(f"{name}: invalid rung floor ordering")
+    if not (p.rung1_floor_r < p.rung1_arm_r and p.rung15_floor_r < p.rung15_arm_r):
+        raise ConfigValidationError(f"{name}: rung floor must stay below arm trigger")
+    if not (0.0 <= p.post_rung2_trail_r < p.rung2_arm_r):
+        raise ConfigValidationError(
+            f"{name}: invalid post_rung2_trail_r={p.post_rung2_trail_r}"
+        )
 
 
 def _validate_profile_bounds(name: str, p: AssetProfile) -> None:

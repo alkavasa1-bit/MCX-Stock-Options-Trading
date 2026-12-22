@@ -122,11 +122,17 @@ def is_eia_blackout(symbol: str, now: datetime) -> bool:
     return False
 
 
-def is_eia_flatten_window(symbol: str, now: datetime, *, active_rung: int = 0) -> bool:
+def is_eia_flatten_window(
+    symbol: str,
+    now: datetime,
+    *,
+    active_rung: int = 0,
+    profit_locked: bool = False,
+) -> bool:
     """Return True during the weekly EIA pre-release flatten window for unlocked
     CRUDEOIL (Wed) and NATGASMINI (Thu).
     """
-    if active_rung >= 1:
+    if active_rung >= 1 or profit_locked:
         return False
     now = to_ist(now)
     sym = symbol.upper()

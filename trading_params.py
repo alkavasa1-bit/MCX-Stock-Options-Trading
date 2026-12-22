@@ -18,7 +18,7 @@ from typing import Dict, Tuple
 # 1. DESK RUNTIME, PAPER-ONLY LOCK, AUTO-SCHEDULE & FEED RESILIENCE
 # =============================================================================
 STRATEGY_VERSION = "v4.4"
-STRATEGY_CHECKPOINT = "cp_20261222_v44_nse_unblock"
+STRATEGY_CHECKPOINT = "cp_20261222_v44_retail_rrung"
 # Live paper observation window after v4.4 clock bar-flush, intrabar disable & runner unlock
 CODE_FREEZE_UNTIL = "2027-01-12"
 # Hard-locked PAPER mode for data gathering (blocks LIVE orders)
@@ -124,7 +124,7 @@ SYMBOL_BLOCKED_SETUPS: Dict[str, Tuple[str, ...]] = {
 # 4. CATASTROPHIC STOP & DEAD-TRADE DEFAULTS
 # =============================================================================
 
-DEAD_TRADE_MAX_PEAK_R = 0.30
+DEAD_TRADE_MAX_PEAK_R = 0.50
 DEAD_TRADE_LOSS_R = 0.35
 # Instant exit on >=1.35R option drop (guarded against micro-stubs)
 OPT_STOP_CATASTROPHIC_R = 1.35
@@ -265,16 +265,20 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "delta_bounds": (0.28, 0.82),
         "sl_atr_mult": 1.40,
         "min_opt_risk_pct": 0.07,
-        "max_opt_risk_pct": 0.28,
+        "max_opt_risk_pct": 0.18,
         # Instant 1-tick SL cuts 48% Crude SL overshoot worse than -1.05R
         "opt_stop_confirm_ticks": 1,
         "entry_slip_ticks": 1,
         "exit_slip_ticks": 1,
-        "rung1_arm_r": 0.85,
-        "rung1_floor_r": 0.30,
+        "rung05_arm_r": 0.50,
+        "rung1_arm_r": 0.80,
+        "rung1_floor_r": 0.35,
+        "rung15_arm_r": 1.15,
+        "rung15_floor_r": 0.70,
         "rung2_arm_r": 1.50,
-        "rung2_floor_r": 0.95,
-        "rung3_target_r": 3.00,
+        "rung2_floor_r": 1.05,
+        "post_rung2_trail_r": 0.45,
+        "rung3_target_r": 2.25,
         "stagnation_tighten_bars": 5,
         "paper_only": True,
         "capital_rs": 110_000.0,
@@ -323,15 +327,19 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "delta_bounds": (0.28, 0.82),
         "sl_atr_mult": 1.60,
         "min_opt_risk_pct": 0.08,
-        "max_opt_risk_pct": 0.32,
+        "max_opt_risk_pct": 0.22,
         "opt_stop_confirm_ticks": 2,
         "entry_slip_ticks": 1,
         "exit_slip_ticks": 1,
-        "rung1_arm_r": 0.85,
-        "rung1_floor_r": 0.30,
+        "rung05_arm_r": 0.50,
+        "rung1_arm_r": 0.80,
+        "rung1_floor_r": 0.35,
+        "rung15_arm_r": 1.15,
+        "rung15_floor_r": 0.70,
         "rung2_arm_r": 1.50,
-        "rung2_floor_r": 0.95,
-        "rung3_target_r": 3.00,
+        "rung2_floor_r": 1.05,
+        "post_rung2_trail_r": 0.45,
+        "rung3_target_r": 2.25,
         "stagnation_tighten_bars": 5,
         "paper_only": True,
         "capital_rs": 50_000.0,
@@ -388,16 +396,20 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "delta_bounds": (0.28, 0.82),
         "sl_atr_mult": 1.50,
         "min_opt_risk_pct": 0.06,
-        "max_opt_risk_pct": 0.28,
+        "max_opt_risk_pct": 0.18,
         # Eliminates -Rs 3,299 NSE SL overshoot (0/48 winners hit -1R MAE)
         "opt_stop_confirm_ticks": 1,
         "entry_slip_ticks": 1,
         "exit_slip_ticks": 1,
-        "rung1_arm_r": 0.80,
-        "rung1_floor_r": 0.30,
+        "rung05_arm_r": 0.50,
+        "rung1_arm_r": 0.75,
+        "rung1_floor_r": 0.35,
+        "rung15_arm_r": 1.10,
+        "rung15_floor_r": 0.65,
         "rung2_arm_r": 1.40,
-        "rung2_floor_r": 0.90,
-        "rung3_target_r": 2.75,
+        "rung2_floor_r": 1.00,
+        "post_rung2_trail_r": 0.45,
+        "rung3_target_r": 2.00,
         "stagnation_tighten_bars": 5,
         "paper_only": True,
         "capital_rs": 120_000.0,
@@ -447,17 +459,21 @@ SHADOW_VARIANTS: Dict[str, Dict[str, object]] = {
         "mode": "CLASSIC_3RUNG",
         "profile_overrides": {
             "CRUDEOIL": {
+                "rung05_arm_r": 0.45,
                 "rung1_arm_r": 0.70,
                 "rung1_floor_r": 0.25,
-                "rung2_arm_r": 1.05,
-                "rung2_floor_r": 0.60,
-                "rung3_target_r": 1.65,
+                "rung15_arm_r": 0.95,
+                "rung15_floor_r": 0.50,
+                "rung2_arm_r": 1.20,
+                "rung2_floor_r": 0.75,
+                "post_rung2_trail_r": 0.35,
+                "rung3_target_r": 1.75,
             },
         },
     },
     "V3_RUNG15_LOCK": {
         "mode": "CLASSIC_3RUNG",
-        "rung15_arm_r": 0.85,
-        "rung15_floor_r": 0.45,
+        "rung15_arm_r": 1.00,
+        "rung15_floor_r": 0.55,
     },
 }

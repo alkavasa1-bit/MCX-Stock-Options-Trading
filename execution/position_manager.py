@@ -41,13 +41,19 @@ def evaluate_three_rung_management(
     live_bid: float,
     profile: cfg.AssetProfile,
     be_buf_pts: float,
+    *,
+    target_bid: Optional[float] = None,
 ) -> Optional[str]:
-    """Updates MFE/MAE and evaluates Classic 3-Rung Floor."""
+    """Updates MFE/MAE and evaluates the retail R-Rung Floor + Trail."""
     if live_bid <= 0:
         return None
     if live_bid > pos.peak_bid:
+        prev_peak = pos.peak_bid
         pos.peak_bid = live_bid
-        pos.bars_since_peak = 0
+        if exits.is_meaningful_new_peak(
+            live_bid, prev_peak, pos.tick_size, pos.opt_risk_pts
+        ):
+            pos.bars_since_peak = 0
 
     gain_pts = pos.peak_bid - pos.entry_fill
     pos.mfe_r = max(pos.mfe_r, gain_pts / pos.opt_risk_pts)
@@ -63,6 +69,7 @@ def evaluate_three_rung_management(
         profile=profile,
         cur_sl=pos.current_opt_sl,
         active_rung=pos.active_rung,
+        target_bid=target_bid,
     )
     ofi_stages = ("STAGE1_OFI_SHIELD", "STAGE1_OFI_TRAIL", "STAGE2_OFI_LOCK")
     if pos.exit_stage not in ofi_stages or new_rung > pos.active_rung or r3_exit:
@@ -71,7 +78,7 @@ def evaluate_three_rung_management(
         pos.current_opt_sl = new_sl
     if new_rung > pos.active_rung:
         pos.active_rung = new_rung
-    if pos.active_rung >= 1:
+    if exits.is_profit_locked(pos):
         pos.underlying_sl_active = False
         pos.state = m.PositionState.OPEN_LOCKED
     return r3_exit
@@ -286,7 +293,7 @@ class PositionManager:
 
         if (
             pos.underlying_sl_active
-            and pos.active_rung == 0
+            and not exits.is_profit_locked(pos)
             and underlying_ltp > 0
             and exits.is_catastrophic_underlying_breach(
                 pos.contract.side, underlying_ltp, pos.underlying_entry, pos.underlying_sl
@@ -353,7 +360,7 @@ class PositionManager:
         if not (
             count_underlying_breach
             and pos.underlying_sl_active
-            and pos.active_rung == 0
+            and not exits.is_profit_locked(pos)
             and underlying_ltp > 0
         ):
             return False
@@ -432,7 +439,9 @@ class PositionManager:
         prev_shield = pos.ofi_shield_armed
         can_execute = executable_bid is None or executable_bid > 0
         if can_execute:
-            r3_exit = evaluate_three_rung_management(pos, eval_bid, profile, be_buf_pts)
+            r3_exit = evaluate_three_rung_management(
+                pos, eval_bid, profile, be_buf_pts, target_bid=replay_bid
+            )
             if pos.peak_bid > prev_peak:
                 pos.entry_telemetry["peak_ts"] = now.isoformat()
                 pos.entry_telemetry["time_to_mfe_sec"] = round(
@@ -483,7 +492,7 @@ class PositionManager:
         profile = cfg.PROFILES[pos.profile_key]
         pos.bars_held += 1
 
-        if pos.active_rung == 0:
+        if not exits.is_profit_locked(pos):
             dt_exit = exits.check_dead_trade_guard(
                 pos.bars_held,
                 pos.mfe_r,
@@ -535,7 +544,12 @@ class PositionManager:
             return "EXIT_EOD"
         if hm >= eod_hm:
             return "EXIT_EOD"
-        if clock.is_eia_flatten_window(pos.symbol, now, active_rung=pos.active_rung):
+        if clock.is_eia_flatten_window(
+            pos.symbol,
+            now,
+            active_rung=pos.active_rung,
+            profit_locked=exits.is_profit_locked(pos),
+        ):
             return "EXIT_EIA_FLATTEN"
         return None
 

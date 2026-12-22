@@ -291,6 +291,114 @@ class TestPositionManagerAndExits(unittest.TestCase):
             exits.check_iv_crush_stall(3, 0.20, 40.0, 30.0, vega=0.1, opt_risk_pts=20.0)
         )
 
+    def test_retail_rrung_ladder_r05_r15_trail_and_1tick_r3(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pm = PositionManager(reports_dir=Path(td))
+            t = datetime(2026, 7, 15, 18, 0, tzinfo=clock.IST)
+            sig = _mk_signal(opt_entry=100.0, opt_risk_pts=20.0)
+            pos = pm.open_position(sig, _mk_fill(sig, 100.0, "O1"))
+
+            # Rung 0.5 BE Shield at +0.50R (110.0, 2-tick confirmed)
+            pm.on_tick(pos.trade_id, 110.0, 6025.0, t + timedelta(seconds=5))
+            pm.on_tick(pos.trade_id, 110.0, 6025.0, t + timedelta(seconds=10))
+            self.assertEqual(pos.exit_stage, "RUNG_05")
+            self.assertEqual(pos.active_rung, 0)
+            self.assertTrue(exits.is_profit_locked(pos))
+            self.assertFalse(pos.underlying_sl_active)
+            self.assertGreater(pos.current_opt_sl, pos.entry_fill)
+
+            # Rung 1 at +0.80R (116.0) -> floor +0.35R (107.0)
+            pm.on_tick(pos.trade_id, 116.0, 6040.0, t + timedelta(seconds=15))
+            pm.on_tick(pos.trade_id, 116.0, 6040.0, t + timedelta(seconds=20))
+            self.assertEqual(pos.active_rung, 1)
+            self.assertEqual(pos.exit_stage, "RUNG_1")
+            self.assertAlmostEqual(pos.current_opt_sl, 107.0, places=2)
+
+            # Rung 1.5 at +1.15R (123.0) -> floor +0.70R (114.0)
+            pm.on_tick(pos.trade_id, 123.0, 6055.0, t + timedelta(seconds=25))
+            pm.on_tick(pos.trade_id, 123.0, 6055.0, t + timedelta(seconds=30))
+            self.assertEqual(pos.active_rung, 1)
+            self.assertEqual(pos.exit_stage, "RUNG_15")
+            self.assertAlmostEqual(pos.current_opt_sl, 114.0, places=2)
+
+            # Rung 2 at +1.50R (130.0) -> floor +1.05R (121.0), then continuous trail at 1.80R (136.0) -> 127.0
+            pm.on_tick(pos.trade_id, 130.0, 6070.0, t + timedelta(seconds=35))
+            pm.on_tick(pos.trade_id, 130.0, 6070.0, t + timedelta(seconds=40))
+            self.assertEqual(pos.active_rung, 2)
+            self.assertAlmostEqual(pos.current_opt_sl, 121.0, places=2)
+            pm.on_tick(pos.trade_id, 136.0, 6085.0, t + timedelta(seconds=45))
+            pm.on_tick(pos.trade_id, 136.0, 6085.0, t + timedelta(seconds=50))
+            self.assertAlmostEqual(pos.current_opt_sl, 127.0, places=2)
+
+            # Rung 3 1-tick full-size executable target at +2.25R (145.0) fires immediately on tick 1
+            r3 = pm.on_tick(
+                pos.trade_id, 145.0, 6100.0, t + timedelta(seconds=55), executable_bid=145.0
+            )
+            self.assertEqual(r3, "EXIT_RUNG3_TARGET")
+
+    def test_rung3_spike_never_skips_floor_ratchet_or_locks_rung3(self) -> None:
+        prof = cfg.PROFILES["CRUDEOIL"]
+        stage, new_sl, new_rung, r3_exit = exits.evaluate_classic_three_rung(
+            entry_fill=100.0,
+            peak_bid=150.0,
+            live_bid=150.0,
+            opt_risk_pts=20.0,
+            be_buf_pts=1.0,
+            tick_size=0.10,
+            profile=prof,
+            cur_sl=80.0,
+            active_rung=0,
+            target_bid=150.0,
+        )
+        self.assertEqual(stage, "RUNG_3")
+        self.assertEqual(r3_exit, "EXIT_RUNG3_TARGET")
+        # Floor ratcheted up to peak - 0.45R = 141.0 (not stuck at 80.0!)
+        self.assertAlmostEqual(new_sl, 141.0, places=2)
+        # active_rung capped at 2 so unfilled target can still trail and re-trigger R3
+        self.assertEqual(new_rung, 2)
+
+    def test_milestones_truthful_hit_and_slippage_deducted_net_inr(self) -> None:
+        prof = cfg.PROFILES["CRUDEOIL"]
+        t = datetime(2026, 7, 15, 18, 0, tzinfo=clock.IST)
+        contract = _mk_contract()
+        pos = m.Position(
+            trade_id="TRD_MILE",
+            lane=m.Lane.MCX_CRUDE,
+            profile_key="CRUDEOIL",
+            symbol="CRUDEOIL",
+            contract=contract,
+            lots=1,
+            entry_ts=t,
+            entry_fill=100.0,
+            initial_opt_sl=80.0,
+            current_opt_sl=80.0,
+            opt_risk_pts=20.0,
+            underlying_entry=6000.0,
+            underlying_sl=5940.0,
+            entry_charges_inr=40.0,
+            mfe_r=0.90,  # mfe_r >= rung1_arm_r (0.80), but active_rung is still 0!
+            active_rung=0,
+            exit_stage="OPEN_RISK",
+        )
+        ms = exits.describe_exit_milestones(pos, prof, be_buf_pts=1.0)
+        by_key = {item["key"]: item for item in ms["milestones"]}
+        self.assertEqual(list(by_key.keys()), ["R0.5", "R1", "R1.5", "R2", "R3"])
+        # Truthful hit: active_rung == 0 & cur_sl < entry_fill -> neither R0.5 nor R1 is hit
+        self.assertFalse(by_key["R0.5"]["hit"])
+        self.assertFalse(by_key["R1"]["hit"])
+        # Slippage deducted: R1 floor = 107.0, fill = 106.9 -> gross = 690 - charges < 650
+        self.assertLess(by_key["R1"]["lock_net_inr"], (107.0 - 100.0) * 100 - 40.0)
+
+    def test_meaningful_peak_stagnation_and_r05_eia_immunity(self) -> None:
+        # 1-tick noise (0.10 on 20.0 risk) is NOT a meaningful new peak (min step = max(0.20, 1.0) = 1.0)
+        self.assertFalse(exits.is_meaningful_new_peak(120.10, 120.0, 0.10, 20.0))
+        self.assertTrue(exits.is_meaningful_new_peak(121.00, 120.0, 0.10, 20.0))
+
+        # Wed summer EIA flatten window (19:55-20:10 IST): unlocked flattens, R0.5-locked is spared
+        wed_eia = datetime(2026, 7, 15, 20, 0, tzinfo=clock.IST)
+        self.assertTrue(clock.is_eia_flatten_window("CRUDEOIL", wed_eia, active_rung=0, profit_locked=False))
+        self.assertFalse(clock.is_eia_flatten_window("CRUDEOIL", wed_eia, active_rung=0, profit_locked=True))
+
 
 if __name__ == "__main__":
     unittest.main()

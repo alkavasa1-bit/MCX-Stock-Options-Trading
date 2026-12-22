@@ -795,7 +795,7 @@ class ExpansionDaemon:
                     "sl_breach_ticks": int(p.sl_breach_ticks),
                     "sl_confirm_ticks": int(
                         cfg.PROFIT_LOCK_CONFIRM_TICKS
-                        if p.active_rung >= 1
+                        if exits.is_profit_locked(p)
                         else prof.opt_stop_confirm_ticks
                     ),
                     "peak_bid": p.peak_bid,
@@ -1762,7 +1762,7 @@ class ExpansionDaemon:
     def _manage_underlying_sl_tick(
         self, tid: str, pos: m.Position, quote: m.Quote, now: datetime
     ) -> None:
-        if not (pos.underlying_sl_active and pos.active_rung == 0):
+        if not (pos.underlying_sl_active and not exits.is_profit_locked(pos)):
             return
         if exits.is_catastrophic_underlying_breach(
             pos.contract.side, quote.ltp, pos.underlying_entry, pos.underlying_sl
@@ -1811,7 +1811,21 @@ class ExpansionDaemon:
                         u_key and u_key in self._subscribed_keys
                     ),
                 )
-                rsn = pos.pending_exit_reason or tick_rsn
+                rsn = pos.pending_exit_reason
+                if not rsn and tick_rsn:
+                    if sized_bid is not None and sized_bid > 0:
+                        rsn = tick_rsn
+                    elif tick_rsn == "EXIT_UNDERLYING_SL" or (
+                        tick_rsn == "EXIT_OPT_SL"
+                        and exits.is_catastrophic_opt_breach(
+                            eval_bid,
+                            pos.entry_fill,
+                            pos.opt_risk_pts,
+                            u_ltp > 0,
+                            underlying_stale=u_ltp <= 0,
+                        )
+                    ):
+                        rsn = tick_rsn
                 if rsn:
                     self._execute_exit(tid, rsn, now)
             elif u_key and quote.instrument_key == u_key and quote.ltp > 0:
@@ -1871,6 +1885,13 @@ class ExpansionDaemon:
                 self.shadow.on_tick(
                     quote.instrument_key, pv_bid, now, underlying_ltp=pv_u_ltp
                 )
+        if (
+            self.shadow.pending_variants
+            and quote.instrument_key in self._underlying_map
+            and quote.ltp > 0
+        ):
+            _, u_sym_pv = self._underlying_map[quote.instrument_key]
+            self.shadow.on_underlying_tick(u_sym_pv, quote.ltp, self.md, now)
 
     def _presubscribe_drifting_strikes(
         self, quote: m.Quote, now: datetime, sub_to_add: List[str]

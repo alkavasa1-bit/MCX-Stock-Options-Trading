@@ -374,6 +374,8 @@ class ShadowStrategyLab:
         profile: cfg.AssetProfile,
         live_bid: float,
         be_buf: float,
+        *,
+        target_bid: Optional[float] = None,
     ) -> Optional[str]:
         stg, new_sl, new_rng, r3_exit = exits.evaluate_classic_three_rung(
             pos.entry_fill,
@@ -385,6 +387,7 @@ class ShadowStrategyLab:
             profile,
             pos.current_opt_sl,
             pos.active_rung,
+            target_bid=target_bid,
         )
         if (
             pos.exit_stage not in ("STAGE2_OFI_LOCK", "STAGE1_OFI_TRAIL", "STAGE1_OFI_SHIELD")
@@ -413,7 +416,7 @@ class ShadowStrategyLab:
         u_healthy = (underlying_ltp > 0) and (not u_breached)
         u_stale = underlying_ltp <= 0
         if (
-            pos.active_rung == 0
+            not exits.is_profit_locked(pos)
             and underlying_ltp > 0
             and exits.is_catastrophic_underlying_breach(
                 pos.contract.side, underlying_ltp, pos.underlying_entry, pos.underlying_sl
@@ -446,7 +449,7 @@ class ShadowStrategyLab:
         else:
             pos.sl_breach_ticks = max(0, pos.sl_breach_ticks - 1)
         if count_underlying_breach:
-            if pos.active_rung == 0 and u_breached:
+            if not exits.is_profit_locked(pos) and u_breached:
                 pos.u_sl_breach_ticks += 1
                 if pos.u_sl_breach_ticks >= 2:
                     return "EXIT_UNDERLYING_SL"
@@ -486,11 +489,17 @@ class ShadowStrategyLab:
         conf_pk, new_last = exits.confirmed_peak(prev_bid, live_bid)
         pos.last_live_bid = new_last
         if conf_pk > pos.peak_bid:
+            prev_peak = pos.peak_bid
             pos.peak_bid = conf_pk
-            pos.bars_since_peak = 0
+            if exits.is_meaningful_new_peak(
+                conf_pk, prev_peak, pos.contract.tick_size, pos.opt_risk_pts
+            ):
+                pos.bars_since_peak = 0
         pos.mfe_r = max(pos.mfe_r, (pos.peak_bid - pos.entry_fill) / pos.opt_risk_pts)
         eval_bid = conf_pk if conf_pk > 0 else pos.peak_bid
-        floor_exit = self._update_shadow_floor(pos, profile, eval_bid, be_buf)
+        floor_exit = self._update_shadow_floor(
+            pos, profile, eval_bid, be_buf, target_bid=live_bid
+        )
         if floor_exit is not None:
             return self._close_shadow(sid, live_bid, floor_exit, now)
         if opt_micro is not None and (pos.active_rung >= 1 or pos.mfe_r >= 0.45):
@@ -569,7 +578,7 @@ class ShadowStrategyLab:
             ref_bid = fresh_px if fresh_px is not None else (pos.last_live_bid or pos.entry_fill)
             if ref_bid <= 0:
                 continue
-            if pos.active_rung == 0 and exits.is_catastrophic_underlying_breach(
+            if not exits.is_profit_locked(pos) and exits.is_catastrophic_underlying_breach(
                 pos.contract.side, underlying_ltp, pos.underlying_entry, pos.underlying_sl
             ):
                 if fresh_px is not None:
@@ -585,7 +594,7 @@ class ShadowStrategyLab:
             ) or (
                 pos.contract.side == m.Side.PE and underlying_ltp >= pos.underlying_sl
             )
-            if pos.active_rung == 0 and u_breached:
+            if not exits.is_profit_locked(pos) and u_breached:
                 pos.u_sl_breach_ticks += 1
                 if pos.u_sl_breach_ticks >= 2:
                     if fresh_px is not None:
@@ -606,7 +615,7 @@ class ShadowStrategyLab:
         profile: cfg.AssetProfile,
         live_iv: Optional[float],
     ) -> Optional[str]:
-        if pos.active_rung != 0:
+        if exits.is_profit_locked(pos):
             return None
         dt_rsn = exits.check_dead_trade_guard(
             pos.bars_held,
@@ -674,7 +683,10 @@ class ShadowStrategyLab:
         closed = 0
         for sid, pos in list(self.open_shadows.items()):
             if clock.is_eia_flatten_window(
-                pos.symbol, now, active_rung=pos.active_rung
+                pos.symbol,
+                now,
+                active_rung=pos.active_rung,
+                profit_locked=exits.is_profit_locked(pos),
             ):
                 q = md.latest_quote(pos.contract.instrument_key)
                 px = (

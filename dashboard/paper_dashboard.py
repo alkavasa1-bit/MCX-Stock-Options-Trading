@@ -493,7 +493,7 @@ def _load_open_positions_from_file(rdir: Path) -> List[Dict[str, Any]]:
                     "sl_breach_ticks": pos.sl_breach_ticks,
                     "sl_confirm_ticks": int(
                         cfg.PROFIT_LOCK_CONFIRM_TICKS
-                        if active_rung >= 1
+                        if exits.is_profit_locked(pos)
                         else (
                             cfg.PROFILES[prof_key].opt_stop_confirm_ticks
                             if prof_key in cfg.PROFILES
@@ -1114,10 +1114,15 @@ _EDITABLE_PROFILE_KEYS = {
     "adx_min": float,
     "sl_atr_mult": float,
     "min_opt_risk_pct": float,
+    "max_opt_risk_pct": float,
+    "rung05_arm_r": float,
     "rung1_arm_r": float,
     "rung1_floor_r": float,
+    "rung15_arm_r": float,
+    "rung15_floor_r": float,
     "rung2_arm_r": float,
     "rung2_floor_r": float,
+    "post_rung2_trail_r": float,
     "rung3_target_r": float,
     "opt_stop_confirm_ticks": int,
 }
@@ -2539,9 +2544,13 @@ def _build_profiles_summary() -> List[Dict[str, Any]]:
                 "adx_min": p.adx_min,
                 "sl_atr_mult": p.sl_atr_mult,
                 "min_opt_risk_pct": p.min_opt_risk_pct,
+                "max_opt_risk_pct": p.max_opt_risk_pct,
                 "exit_mode": "CLASSIC_3RUNG",
+                "rung05_arm_r": p.rung05_arm_r,
                 "stage1_r": p.rung1_arm_r,
+                "rung15_arm_r": p.rung15_arm_r,
                 "stage2_r": p.rung2_arm_r,
+                "post_rung2_trail_r": p.post_rung2_trail_r,
                 "hard_target_r": p.rung3_target_r,
                 "open_sl_confirm_ticks": p.opt_stop_confirm_ticks,
                 "profit_lock_confirm_ticks": cfg.PROFIT_LOCK_CONFIRM_TICKS,

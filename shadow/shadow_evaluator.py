@@ -124,7 +124,11 @@ class _PendingExitVariant:
         return False
 
     def is_profit_locked(self) -> bool:
-        return self.active_rung >= 1 or self.floor_px > self.cur_sl
+        return (
+            self.active_rung >= 1
+            or self.floor_px > self.cur_sl
+            or (self.entry_fill > 0.0 and self.cur_sl >= self.entry_fill)
+        )
 
     def _update_confirmed_peak(self, bid: float) -> Tuple[Optional[float], float]:
         prev_b = self.last_live
@@ -141,7 +145,7 @@ class _PendingExitVariant:
             profile = replace(profile, **prof_ovs)
         prev_b, conf_pk = self._update_confirmed_peak(bid)
         eval_bid = conf_pk if conf_pk > 0 else self.peak
-        _, self.cur_sl, self.active_rung, r3_exit = exits.evaluate_classic_three_rung(
+        stage, self.cur_sl, self.active_rung, r3_exit = exits.evaluate_classic_three_rung(
             self.entry_fill,
             self.peak,
             eval_bid,
@@ -151,6 +155,7 @@ class _PendingExitVariant:
             profile,
             self.cur_sl,
             self.active_rung,
+            target_bid=bid,
         )
         r15_arm = float(self.vspec.get("rung15_arm_r", 0.0) or 0.0)
         r15_floor = float(self.vspec.get("rung15_floor_r", 0.0) or 0.0)
@@ -180,20 +185,22 @@ class _PendingExitVariant:
         if self._check_stop(
             bid,
             self.cur_sl,
-            self.active_rung >= 1,
+            self.is_profit_locked(),
             prev_b,
             underlying_ltp=underlying_ltp,
         ):
             exit_px = max(tick, round(bid - profile.exit_slip_ticks * tick, 4))
             if self.active_rung == 0:
-                exit_rsn = "EXIT_OPT_SL"
-            elif self.active_rung == 1 and r15_active:
+                exit_rsn = (
+                    "EXIT_RUNG05_FLOOR" if self.is_profit_locked() else "EXIT_OPT_SL"
+                )
+            elif self.active_rung == 1 and (r15_active or stage == "RUNG_15"):
                 exit_rsn = "EXIT_RUNG15_FLOOR"
             else:
                 exit_rsn = f"EXIT_RUNG{self.active_rung}_FLOOR"
             return (exit_px, ts_iso, exit_rsn)
         if (
-            self.active_rung == 0
+            not self.is_profit_locked()
             and underlying_ltp > 0
             and self.underlying_sl > 0
             and self.side in ("CE", "PE")
@@ -493,6 +500,62 @@ class ShadowEvaluator:
             self.persist_state()
         return completed
 
+    def on_underlying_tick(
+        self,
+        symbol: str,
+        underlying_ltp: float,
+        md: Any,
+        now: datetime,
+    ) -> List[Tuple[str, str, Dict[str, object]]]:
+        """Evaluates underlying SL breaches on live underlying ticks for post-exit
+        pending variants (parity with PositionManager and ShadowLab).
+        """
+        if underlying_ltp <= 0 or not self.pending_variants:
+            return []
+        ts_iso = now.isoformat()
+        completed: List[Tuple[str, str, Dict[str, object]]] = []
+        updates_by_trade: Dict[str, Dict[str, Dict[str, object]]] = {}
+        for key, pv in list(self.pending_variants.items()):
+            if (
+                pv.symbol != symbol
+                or pv.is_profit_locked()
+                or pv.underlying_sl <= 0
+                or pv.side not in ("CE", "PE")
+            ):
+                continue
+            side_enum = m.Side(pv.side)
+            triggered = False
+            if pv.underlying_entry > 0 and exits.is_catastrophic_underlying_breach(
+                side_enum, underlying_ltp, pv.underlying_entry, pv.underlying_sl
+            ):
+                triggered = True
+            else:
+                u_breached = (
+                    pv.side == "CE" and underlying_ltp <= pv.underlying_sl
+                ) or (pv.side == "PE" and underlying_ltp >= pv.underlying_sl)
+                if u_breached:
+                    pv.u_sl_breach_ticks += 1
+                    if pv.u_sl_breach_ticks >= 2:
+                        triggered = True
+                else:
+                    pv.u_sl_breach_ticks = 0
+            if triggered:
+                q = md.latest_quote(pv.contract_key) if md is not None else None
+                fresh = bool(q and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC))
+                bid = (
+                    q.bid
+                    if (q and fresh and q.bid > 0)
+                    else (q.ltp if (q and fresh and q.ltp > 0) else 0.0)
+                ) or (pv.last_live or pv.entry_fill)
+                res = pv.finalize_at_mark(bid, ts_iso, "EXIT_UNDERLYING_SL")
+                self._pop_pending(key)
+                updates_by_trade.setdefault(pv.trade_id, {})[pv.variant_id] = res
+                completed.append((pv.trade_id, pv.variant_id, res))
+        if updates_by_trade:
+            self._apply_shadow_updates(updates_by_trade)
+            self.persist_state()
+        return completed
+
     def check_clock_exits(self, md: Any, now: datetime) -> int:
         """Flattens un-locked MCX post-exit variants during EIA blackout windows (parity
         with live/ShadowLab).
@@ -505,7 +568,10 @@ class ShadowEvaluator:
             if pv.exchange != "MCX_FO" or pv.is_profit_locked():
                 continue
             if not clock.is_eia_flatten_window(
-                pv.symbol, now, active_rung=pv.active_rung
+                pv.symbol,
+                now,
+                active_rung=pv.active_rung,
+                profit_locked=pv.is_profit_locked(),
             ):
                 continue
             q = md.latest_quote(pv.contract_key) if md is not None else None

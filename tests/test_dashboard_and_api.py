@@ -1704,6 +1704,38 @@ class TestDashboardInteractiveAndQuantBriefs(unittest.TestCase):
                 "2026-12-16.md",
             )
 
+    def test_realtime_dashboard_headers_and_js_resilience(self):
+        """API JSON routes send no-store headers; SSE keeps no-cache; JS has auto-recovery & DOM diffing."""
+        with tempfile.TemporaryDirectory() as td:
+            app = create_app(lambda: {"market_closed": False}, reports_dir=Path(td))
+            client = app.test_client()
+            for ep in ("/api/state", "/api/orders", "/api/trades", "/api/advisor"):
+                resp = client.get(ep)
+                self.assertEqual(resp.status_code, 200, ep)
+                self.assertIn("no-store", resp.headers.get("Cache-Control", ""), ep)
+            stream_resp = client.get("/api/stream", buffered=False)
+            try:
+                self.assertEqual(stream_resp.status_code, 200)
+                cc = stream_resp.headers.get("Cache-Control", "")
+                self.assertIn("no-cache", cc)
+                self.assertIn("no-transform", cc)
+            finally:
+                stream_resp.close()
+
+        js_src = (
+            Path(__file__).resolve().parent.parent
+            / "dashboard"
+            / "static"
+            / "mcx_dashboard.js"
+        ).read_text(encoding="utf-8")
+        self.assertIn("function setHtmlIfChanged(", js_src)
+        self.assertIn("new AbortController()", js_src)
+        self.assertIn('fetchOpts.cache = "no-store"', js_src)
+        self.assertIn("scheduleRetryRefresh()", js_src)
+        self.assertNotIn("es.onerror = () => {};", js_src)
+        self.assertIn('window.addEventListener("focus"', js_src)
+        self.assertIn('if (activeTab === "actions") loadActionPlan(true);', js_src)
+        self.assertIn('if (activeTab === "shadow") loadShadowLab(true);', js_src)
 
 
 if __name__ == "__main__":

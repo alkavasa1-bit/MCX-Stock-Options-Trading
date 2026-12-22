@@ -3593,7 +3593,9 @@ def create_app(
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
             "object-src 'none'",
         )
-        if request.path.startswith("/static/"):
+        if request.path.startswith("/static/") or (
+            request.path.startswith("/api/") and request.path != "/api/stream"
+        ):
             resp.headers["Cache-Control"] = (
                 "no-store, no-cache, must-revalidate, max-age=0"
             )

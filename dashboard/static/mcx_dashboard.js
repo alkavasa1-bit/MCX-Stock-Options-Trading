@@ -211,6 +211,14 @@
     }
   }
 
+  function setHtmlIfChanged(el, html) {
+    if (!el) return false;
+    if (el._lastHtml === html) return false;
+    el._lastHtml = html;
+    el.innerHTML = html;
+    return true;
+  }
+
   async function apiJson(url, opts = {}) {
     const method = String(opts.method || "GET").toUpperCase();
     const headers = Object.assign({}, opts.headers || {});
@@ -220,10 +228,24 @@
         headers["X-Titanium-Token"] = meta.content;
       }
     }
+    const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 8000;
+    const controller = typeof AbortController !== "undefined" && !opts.signal ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     const fetchOpts = Object.assign({}, opts, { headers });
+    if ((method === "GET" || method === "HEAD") && !fetchOpts.cache) {
+      fetchOpts.cache = "no-store";
+    }
+    if (controller) fetchOpts.signal = controller.signal;
     delete fetchOpts._csrfRetried;
-    const res = await fetch(url, fetchOpts);
-    const data = await res.json();
+    delete fetchOpts.timeoutMs;
+    let res;
+    let data;
+    try {
+      res = await fetch(url, fetchOpts);
+      data = await res.json();
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     if (
       res.status === 403 &&
       method !== "GET" &&
@@ -283,9 +305,15 @@
     if (tabName === "live") loadOrders();
     if (tabName === "trades") loadJournal();
     if (tabName === "analytics") loadPerformance();
-    if (tabName === "shadow") loadShadowLab();
+    if (tabName === "shadow") {
+      if (state) renderOpenShadows(state);
+      loadShadowLab();
+    }
     if (tabName === "actions") loadActionPlan();
-    if (tabName === "settings") return switchSettingsSub(activeSettingsSub, preserveFocus);
+    if (tabName === "settings") {
+      if (state) renderTelemetry(state);
+      return switchSettingsSub(activeSettingsSub, preserveFocus);
+    }
     return Promise.resolve();
   }
 
@@ -552,26 +580,28 @@
       }
     }
 
-    // Live auto-refresh whenever trades.jsonl / shadow_trades.jsonl / orders / open positions change
+    // Live auto-refresh only the active tab when trades/shadows/orders change (prevents HTTP/1.1 6-connection starvation)
     const syncKey = st.advisor_sync_key || "";
     const ordersSyncKey = st.orders_sync_key || "";
     let ordersReloadQueued = false;
     if (syncKey && syncKey !== lastAdvisorSyncKey) {
       const hadPrev = lastAdvisorSyncKey !== null;
       lastAdvisorSyncKey = syncKey;
-      loadActionPlan(true);
-      loadShadowLab(true);
+      if (activeTab === "actions") loadActionPlan(true);
+      if (activeTab === "shadow") loadShadowLab(true);
       if (hadPrev) {
-        ordersReloadQueued = true;
-        loadOrders();
-        loadJournal(true);
+        if (activeTab === "live") {
+          ordersReloadQueued = true;
+          loadOrders();
+        }
+        if (activeTab === "trades") loadJournal(true);
         if (activeTab === "analytics") loadPerformance();
       }
     }
     if (ordersSyncKey && ordersSyncKey !== lastOrdersSyncKey) {
       const hadPrevOrders = lastOrdersSyncKey !== null;
       lastOrdersSyncKey = ordersSyncKey;
-      if (hadPrevOrders && !ordersReloadQueued) {
+      if (hadPrevOrders && !ordersReloadQueued && activeTab === "live") {
         loadOrders();
       }
     }
@@ -645,7 +675,7 @@
 
     // Tickers
     const tickers = st.tickers || [];
-    $("tickerStrip").innerHTML = tickers
+    const tickerHtml = tickers
       .map((t) => {
         const chg =
           t.chg_pct == null
@@ -654,6 +684,7 @@
         return `<div class="ticker-item"><span class="t-lbl">${esc(t.label)}</span><span class="t-val">${t.ltp > 0 ? fmtNum(t.ltp, 2) : "—"}</span>${chg}</div>`;
       })
       .join("");
+    setHtmlIfChanged($("tickerStrip"), tickerHtml);
 
     // Tab 1 Spatial Glass Hero + Tactile Numeric Control Rail
     $("kpiCapital").textContent = fmtInr(cap.current_capital || 150000);
@@ -752,7 +783,7 @@
 
     // 3 Symmetrical Executive Lane Cards (12h AM/PM, Win/Loss, Dynamic Loss Cap, Auto Gray-Out Outside Window)
     const lanes = st.lane_status || {};
-    $("laneCardsGrid").innerHTML = ["MCX_CRUDE", "MCX_NATGAS", "NSE_STOCKS"]
+    const laneCardsHtml = ["MCX_CRUDE", "MCX_NATGAS", "NSE_STOCKS"]
       .map((lk) => {
         const l = lanes[lk] || {};
         const pnl = Number(l.day_pnl_inr || 0);
@@ -956,36 +987,38 @@
       })
       .join("");
 
-    document.querySelectorAll("[data-lane-toggle]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        if (btn.disabled) return;
-        const lane = btn.dataset.laneToggle;
-        const paused = btn.dataset.paused === "1";
-        if (!paused && state && !state.market_closed) {
-          if (!window.confirm(`Resume live entries for ${LANE_LABELS[lane] || lane}?`)) return;
-        }
-        btn.disabled = true;
-        try {
-          await apiJson("/api/lane/pause", {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "X-Titanium-Action": "pause" },
-            body: JSON.stringify({ lane, paused }),
-          });
-          showToast(`${LANE_LABELS[lane]} ${paused ? "paused for new entries" : "resumed"}`);
-          refreshOnce();
-        } catch (err) {
-          showToast(err.message);
-        } finally {
-          btn.disabled = false;
-        }
+    if (setHtmlIfChanged($("laneCardsGrid"), laneCardsHtml)) {
+      document.querySelectorAll("[data-lane-toggle]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          if (btn.disabled) return;
+          const lane = btn.dataset.laneToggle;
+          const paused = btn.dataset.paused === "1";
+          if (!paused && state && !state.market_closed) {
+            if (!window.confirm(`Resume live entries for ${LANE_LABELS[lane] || lane}?`)) return;
+          }
+          btn.disabled = true;
+          try {
+            await apiJson("/api/lane/pause", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Titanium-Action": "pause" },
+              body: JSON.stringify({ lane, paused }),
+            });
+            showToast(`${LANE_LABELS[lane]} ${paused ? "paused for new entries" : "resumed"}`);
+            refreshOnce();
+          } catch (err) {
+            showToast(err.message);
+          } finally {
+            btn.disabled = false;
+          }
+        });
       });
-    });
+    }
 
     // Open Positions Table (12 Columns — Full Live Telemetry)
     if (!openPos.length) {
-      $("openPosBody").innerHTML = `<tr><td colspan="12" class="empty-cell">No open positions right now.</td></tr>`;
+      setHtmlIfChanged($("openPosBody"), `<tr><td colspan="12" class="empty-cell">No open positions right now.</td></tr>`);
     } else {
-      $("openPosBody").innerHTML = openPos
+      const openPosHtml = openPos
         .map((p) => {
           const ms = p.milestones || {};
           const nextTgt = ms.target_px ? `Target ₹${fmtNum(ms.target_px, 2)}` : `Trail Stage ${p.active_rung}`;
@@ -1014,31 +1047,33 @@
         })
         .join("");
 
-      document.querySelectorAll("[data-flatten-id]").forEach((btn) => {
-        btn.addEventListener("click", async (e) => {
-          e.stopPropagation();
-          const tid = btn.dataset.flattenId;
-          if (!confirm(`Close open paper position ${tid} at current market bid?`)) return;
-          try {
-            await apiJson("/api/position/flatten", {
-              method: "POST",
-              headers: { "Content-Type": "application/json", "X-Titanium-Action": "flatten" },
-              body: JSON.stringify({ trade_id: tid }),
-            });
-            showToast(`Flatten requested for ${tid}`);
-            refreshOnce();
-          } catch (err) {
-            showToast(err.message);
-          }
+      if (setHtmlIfChanged($("openPosBody"), openPosHtml)) {
+        document.querySelectorAll("[data-flatten-id]").forEach((btn) => {
+          btn.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            const tid = btn.dataset.flattenId;
+            if (!confirm(`Close open paper position ${tid} at current market bid?`)) return;
+            try {
+              await apiJson("/api/position/flatten", {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "X-Titanium-Action": "flatten" },
+                body: JSON.stringify({ trade_id: tid }),
+              });
+              showToast(`Flatten requested for ${tid}`);
+              refreshOnce();
+            } catch (err) {
+              showToast(err.message);
+            }
+          });
         });
-      });
+      }
     }
     syncOpenOrdersFromState(openPos);
 
     // Market Radar (12 Columns — Full Microstructure Telemetry + Outside-Window Dimming)
     const radar = st.radar || [];
     $("radarCountPill").textContent = `${radar.length} symbols`;
-    $("radarBody").innerHTML = radar
+    const radarHtml = radar
       .map((r) => {
         const rowInWindow = isLaneInWindow(lanes[r.lane], st.server_ts, st.market_closed);
         const biasPill = r.ema_bias === "BULL" ? "pill-green" : r.ema_bias === "BEAR" ? "pill-red" : "pill-muted";
@@ -1094,16 +1129,25 @@
       })
       .join("");
 
-    document.querySelectorAll("[data-radar-sym]").forEach((tr) => {
-      tr.addEventListener("click", () => {
-        const sym = tr.dataset.radarSym;
-        if (sym) applyTradePreset({ symbol: sym });
+    if (setHtmlIfChanged($("radarBody"), radarHtml)) {
+      document.querySelectorAll("[data-radar-sym]").forEach((tr) => {
+        tr.addEventListener("click", () => {
+          const sym = tr.dataset.radarSym;
+          if (sym) applyTradePreset({ symbol: sym });
+        });
       });
-    });
+    }
 
-    // Active Test Positions (Tab 4: Shadow Lab — 8 Columns)
+    // Off-screen tabs: only update DOM when that tab is visible (re-rendered on switchTab)
     $("openShadowsPill").textContent = `${openSh.length} open`;
-    $("openShadowsBody").innerHTML = openSh.length
+    if (activeTab === "shadow") renderOpenShadows(st);
+    if (activeTab === "settings") renderTelemetry(st);
+  }
+
+  function renderOpenShadows(st) {
+    const openSh = (st && st.open_shadows) || [];
+    $("openShadowsPill").textContent = `${openSh.length} open`;
+    const openShHtml = openSh.length
       ? openSh
           .map((s) => {
             const label = String(s.tag || "").startsWith("GHOST:")
@@ -1128,20 +1172,23 @@
           })
           .join("")
       : `<tr><td colspan="8" class="empty-cell">No active test positions right now.</td></tr>`;
+    setHtmlIfChanged($("openShadowsBody"), openShHtml);
+  }
 
-    // Telemetry (Tab 6C)
-    const diag = st.feed_diagnostics || {};
-    const cstat = st.cache_status || {};
-    $("telemetryGrid").innerHTML = [
-      ["Feed State", st.feed_state || "—"],
-      ["Subscribed Keys", st.subscribed_keys ?? 0],
-      ["Reconnects", st.reconnect_count ?? 0],
+  function renderTelemetry(st) {
+    const diag = (st && st.feed_diagnostics) || {};
+    const cstat = (st && st.cache_status) || {};
+    const telHtml = [
+      ["Feed State", (st && st.feed_state) || "—"],
+      ["Subscribed Keys", (st && st.subscribed_keys) ?? 0],
+      ["Reconnects", (st && st.reconnect_count) ?? 0],
       ["Queue Depth", `${diag.queue_size ?? 0} / ${diag.queue_max ?? 50000}`],
-      ["Dropped Ticks", st.dropped_ticks ?? 0],
+      ["Dropped Ticks", (st && st.dropped_ticks) ?? 0],
       ["BOD Contracts", cstat.contracts_loaded ?? 0],
     ]
       .map(([k, v]) => `<div class="tel-item"><span>${esc(k)}</span><strong>${esc(v)}</strong></div>`)
       .join("");
+    setHtmlIfChanged($("telemetryGrid"), telHtml);
   }
 
   // =========================================================================
@@ -1206,7 +1253,7 @@
       if (activeOrderFilter === "LOSSES") return o.net_pnl_inr != null && Number(o.net_pnl_inr) <= 0;
       return true;
     });
-    $("ordersBody").innerHTML = rows.length
+    const ordersHtml = rows.length
       ? rows
           .map((o) => {
             const isOpen = o.kind === "OPEN" || o.is_open;
@@ -1295,9 +1342,11 @@
           .join("")
       : `<tr><td colspan="12" class="empty-cell">No matching trades logged today.</td></tr>`;
 
-    document.querySelectorAll("[data-order-tid]").forEach((tr) => {
-      tr.addEventListener("click", () => openTradeDrawer(tr.dataset.orderTid));
-    });
+    if (setHtmlIfChanged($("ordersBody"), ordersHtml)) {
+      document.querySelectorAll("[data-order-tid]").forEach((tr) => {
+        tr.addEventListener("click", () => openTradeDrawer(tr.dataset.orderTid));
+      });
+    }
   }
 
   async function loadOrders() {
@@ -5163,12 +5212,16 @@
   });
 
   const STANDBY_POLL_MS = 60000;
-  const REALTIME_WATCHDOG_CHECK_MS = 5000;
-  const REALTIME_STALE_MS = 8000;
+  const REALTIME_WATCHDOG_CHECK_MS = 2000;
+  const REALTIME_STALE_MS = 4500;
+  const RETRY_BASE_MS = 1500;
+  const RETRY_MAX_MS = 5000;
 
   let inFlightState = false;
   let sseWatchdogTimer = null;
   let standbyPollTimer = null;
+  let retryTimer = null;
+  let retryBackoffMs = RETRY_BASE_MS;
   let lastSseAt = 0;
   let transportMode = "IDLE"; // "IDLE" | "REALTIME" | "STANDBY"
   let pendingRenderState = null;
@@ -5181,7 +5234,13 @@
       renderRafId = null;
       const next = pendingRenderState;
       pendingRenderState = null;
-      if (next) renderState(next);
+      if (next) {
+        try {
+          renderState(next);
+        } catch (err) {
+          console.warn("Dashboard render error:", err);
+        }
+      }
     });
   }
 
@@ -5190,6 +5249,24 @@
       clearTimeout(standbyPollTimer);
       standbyPollTimer = null;
     }
+  }
+
+  function stopRetryTimer() {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  }
+
+  function scheduleRetryRefresh() {
+    if (document.hidden || retryTimer) return;
+    const delay = retryBackoffMs;
+    retryBackoffMs = Math.min(RETRY_MAX_MS, Math.round(retryBackoffMs * 1.6));
+    retryTimer = setTimeout(async () => {
+      retryTimer = null;
+      if (document.hidden) return;
+      await refreshOnce();
+    }, delay);
   }
 
   function stopLiveStream() {
@@ -5202,6 +5279,7 @@
       sseWatchdogTimer = null;
     }
     stopStandbyPoll();
+    stopRetryTimer();
     transportMode = "IDLE";
   }
 
@@ -5233,7 +5311,7 @@
     }
     if (feedPill) feedPill.title = "Realtime SSE stream active during market hours";
     stopStandbyPoll();
-    if (transportMode !== "REALTIME" || !es) {
+    if (transportMode !== "REALTIME" || !es || es.readyState === EventSource.CLOSED) {
       connectStream();
     }
   }
@@ -5242,12 +5320,22 @@
     if (inFlightState) return;
     inFlightState = true;
     try {
-      const st = await apiJson("/api/state");
-      renderState(st);
+      const st = await apiJson("/api/state", { timeoutMs: 8000 });
+      retryBackoffMs = RETRY_BASE_MS;
+      stopRetryTimer();
+      try {
+        renderState(st);
+      } catch (renderErr) {
+        console.warn("Dashboard render error:", renderErr);
+      }
       syncTransportMode(st);
     } catch (_) {
-      if (!document.hidden && transportMode === "STANDBY") {
-        scheduleStandbyPoll();
+      if (!document.hidden) {
+        if (transportMode === "STANDBY") {
+          scheduleStandbyPoll();
+        } else {
+          scheduleRetryRefresh();
+        }
       }
     } finally {
       inFlightState = false;
@@ -5262,6 +5350,8 @@
     es = new EventSource("/api/stream");
     es.onmessage = (ev) => {
       lastSseAt = Date.now();
+      retryBackoffMs = RETRY_BASE_MS;
+      stopRetryTimer();
       try {
         const st = JSON.parse(ev.data);
         scheduleRenderState(st);
@@ -5270,7 +5360,13 @@
         }
       } catch (err) { console.warn('Dashboard non-fatal error:', err); }
     };
-    es.onerror = () => {};
+    es.onerror = () => {
+      if (document.hidden || transportMode !== "REALTIME") return;
+      if (!es || es.readyState === EventSource.CLOSED || Date.now() - lastSseAt > REALTIME_STALE_MS) {
+        refreshOnce();
+        scheduleRetryRefresh();
+      }
+    };
     sseWatchdogTimer = setInterval(() => {
       if (document.hidden || transportMode !== "REALTIME") return;
       if (Date.now() - lastSseAt > REALTIME_STALE_MS) {
@@ -5288,12 +5384,20 @@
       refreshOnce();
     }
   });
+  window.addEventListener("focus", () => {
+    if (document.hidden) return;
+    if (transportMode !== "REALTIME" || !es || es.readyState === EventSource.CLOSED || Date.now() - lastSseAt > REALTIME_STALE_MS) {
+      refreshOnce();
+    }
+  });
   window.addEventListener("online", () => {
     refreshOnce();
   });
 
-  // Initial bootstrap (pre-load trades cache so Cmd+K recent trades & facets work immediately)
+  // Initial bootstrap: establish /api/state + SSE + orders first; defer trades cache to avoid HTTP/1.1 pool contention
   refreshOnce();
   loadOrders();
-  loadJournal(true);
+  setTimeout(() => {
+    if (!document.hidden) loadJournal(true);
+  }, 600);
 })();

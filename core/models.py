@@ -97,6 +97,37 @@ class Quote:
         # far-future bogus timestamps and stale quotes > max_age.
         return -5.0 <= (now - ts).total_seconds() <= max_age
 
+    def same_market_state(self, other: Optional["Quote"]) -> bool:
+        """Compares market-content fields only, excluding transport `ts` and
+        `is_snapshot` so advancing-timestamp heartbeats do not bypass dedup.
+        """
+        if other is None:
+            return False
+        return (
+            self.instrument_key == other.instrument_key
+            and self.ltp == other.ltp
+            and self.bid == other.bid
+            and self.ask == other.ask
+            and self.bid_depth == other.bid_depth
+            and self.ask_depth == other.ask_depth
+            and self.vtt == other.vtt
+            and self.oi == other.oi
+            and self.delta == other.delta
+            and self.ltt_ms == other.ltt_ms
+            and self.ltq == other.ltq
+            and self.cp == other.cp
+            and self.atp == other.atp
+            and self.iv == other.iv
+            and self.tbq == other.tbq
+            and self.tsq == other.tsq
+            and self.gamma == other.gamma
+            and self.theta == other.theta
+            and self.vega == other.vega
+            and self.session_open == other.session_open
+            and self.session_high == other.session_high
+            and self.session_low == other.session_low
+        )
+
     @property
     def mid(self) -> float:
         if self.bid > 0 and self.ask > 0:

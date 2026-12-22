@@ -2102,6 +2102,90 @@ class TestClockGuardsAndTelemetry(unittest.TestCase):
             self.assertIn("Pre-Entry Option Drift", btxt)
             self.assertIn("pullback savings", btxt)
 
+    def test_phase2_ofi_wall_clock_prune_depth_only_and_burst_bound(self) -> None:
+        md = MarketDataStore()
+        key = "MCX_FO|P2_OFI"
+        t0 = datetime(2026, 12, 22, 10, 0, 0, tzinfo=clock.IST)
+
+        # Depth-only updates (ltq=0, vtt=0) must still yield ofi_ready=True and non-zero ofi_z
+        for i in range(8):
+            q = m.Quote(
+                key,
+                t0 + timedelta(seconds=i),
+                ltp=100.0,
+                bid=99.5,
+                ask=100.5,
+                ltq=0,
+                vtt=0,
+                bid_depth=(m.DepthLevel(99.5, 100 + i * 30),),
+                ask_depth=(m.DepthLevel(100.5, 100),),
+            )
+            md.on_tick(q)
+        ms_live = md.microstructure(key, now=t0 + timedelta(seconds=8))
+        self.assertTrue(ms_live.ofi_ready)
+        self.assertGreater(ms_live.ofi_z, 0.0)
+        self.assertEqual(ms_live.tape_delta_60s, 0.0)
+
+        # After 61s of silence, wall-clock pruning decays ofi_60s and ofi_z to 0.0
+        ms_stale = md.microstructure(key, now=t0 + timedelta(seconds=70))
+        self.assertEqual(ms_stale.ofi_60s, 0.0)
+        self.assertEqual(ms_stale.ofi_z, 0.0)
+        self.assertFalse(ms_stale.ofi_ready)
+
+        # Burst of 180 ticks within 45s must keep ofi_z bounded (< 10.0)
+        bkey = "MCX_FO|P2_BURST"
+        for i in range(180):
+            ts = t0 + timedelta(milliseconds=250 * i)
+            q = m.Quote(
+                bkey,
+                ts,
+                ltp=100.0 + (i % 2) * 0.1,
+                bid=99.9,
+                ask=100.1,
+                ltq=10,
+                vtt=1000 + i * 10,
+                bid_depth=(m.DepthLevel(99.9, 100 + i * 5),),
+                ask_depth=(m.DepthLevel(100.1, 100),),
+            )
+            md.on_tick(q)
+        ms_burst = md.microstructure(bkey, now=t0 + timedelta(seconds=45))
+        self.assertTrue(ms_burst.ofi_ready)
+        self.assertLess(abs(ms_burst.ofi_z), 10.0)
+
+    def test_phase2_str21_blocks_stale_option_ltt_over_20s(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            contract = _make_contract("RELIANCE", "NSE_FO", m.Side.CE)
+            md = MarketDataStore()
+            res = _StubRes(contract, cache_dir=rdir)
+            se = StrategyEngine(md, res, RiskManager(), reports_dir=rdir)
+            now = datetime(2026, 12, 22, 10, 30, 0, tzinfo=clock.IST)
+            # Frame ts is fresh (now), but ltt_ms is 35s old (> 20s max_opt_ltt_age_sec)
+            stale_ltt_q = m.Quote(
+                contract.instrument_key,
+                now,
+                ltp=40.0,
+                bid=39.9,
+                ask=40.1,
+                vtt=50_000,
+                atp=39.5,
+                delta=0.50,
+                ltt_ms=int((now - timedelta(seconds=35)).timestamp() * 1000),
+                bid_depth=(m.DepthLevel(39.9, 2000),),
+                ask_depth=(m.DepthLevel(40.1, 2000),),
+            )
+            md.on_tick(stale_ltt_q)
+            dummy_bar = m.Bar("NSE_EQ|REL", 5, now - timedelta(minutes=5), 2500.0, 2505.0, 2499.0, 2504.0, 1000.0)
+            reason, _ = se._check_candidate_liquidity(
+                contract,
+                stale_ltt_q,
+                cfg.PROFILES["NSE_STOCK"],
+                "NSE_STOCK",
+                dummy_bar,
+                now,
+                [],
+            )
+            self.assertEqual(reason, "OPT_QUOTE_STALE")
 
 
 if __name__ == "__main__":

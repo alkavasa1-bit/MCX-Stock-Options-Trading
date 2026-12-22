@@ -124,6 +124,7 @@ class UpstoxV3FeedClient:
         self.reconnect_count: int = 0
         self.dropped_ticks: int = 0
         self.out_of_order_frames: int = 0
+        self.deduped_quotes: int = 0
         self.segment_status: Dict[str, str] = {}
         self.last_market_info_ts: Optional[datetime] = None
         self._last_queue_alert_mono: float = 0.0
@@ -302,6 +303,7 @@ class UpstoxV3FeedClient:
             "token_expiry_sec": seconds_until_token_expiry(now),
             "reconnect_count": self.reconnect_count,
             "out_of_order_frames": self.out_of_order_frames,
+            "deduped_quotes": self.deduped_quotes,
             "dropped_ticks": self.dropped_ticks,
             "queue_size": qsize,
             "queue_maxsize": qmax,
@@ -533,12 +535,18 @@ class UpstoxV3FeedClient:
         ltt_ms = int(fields.get("ltt_ms", 0))
         ltq = int(fields.get("ltq", 0))
         vtt = int(fields.get("vtt", 0))
+        cp = float(fields.get("cp", 0.0))
+        atp = float(fields.get("atp", 0.0))
         prev = self._previous.get(ikey)
         if prev is not None and frame_ts < prev.ts:
             self.out_of_order_frames += 1
             return None
         if prev is not None and 0 < ltt_ms < prev.ltt_ms:
             ltp, ltt_ms, ltq, vtt = prev.ltp, prev.ltt_ms, 0, prev.vtt
+            if prev.atp > 0:
+                atp = prev.atp
+            if prev.cp > 0:
+                cp = prev.cp
 
         bids: List[m.DepthLevel] = fields.get("bids", [])
         asks: List[m.DepthLevel] = fields.get("asks", [])
@@ -555,8 +563,8 @@ class UpstoxV3FeedClient:
             delta=fields.get("delta"),
             ltt_ms=ltt_ms,
             ltq=ltq,
-            cp=float(fields.get("cp", 0.0)),
-            atp=float(fields.get("atp", 0.0)),
+            cp=cp,
+            atp=atp,
             iv=fields.get("iv"),
             tbq=int(fields.get("tbq", 0)),
             tsq=int(fields.get("tsq", 0)),
@@ -568,9 +576,10 @@ class UpstoxV3FeedClient:
             session_high=float(fields.get("session_high", 0.0)),
             session_low=float(fields.get("session_low", 0.0)),
         )
-        if quote != prev:
+        if prev is None or not quote.same_market_state(prev):
             self._previous[ikey] = quote
             return quote
+        self.deduped_quotes += 1
         return None
 
     def _enqueue_quote(self, quote: m.Quote) -> None:

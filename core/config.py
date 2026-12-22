@@ -151,6 +151,7 @@ class AssetProfile:
     min_opt_risk_pct: float = 0.08
     allowed_setups: Tuple[str, ...] = ()
     evaporating_bid_ratio: float = 0.40
+    max_opt_ltt_age_sec: float = 20.0
 
 
 def _build_profiles(params_mod: Any = tp) -> Dict[str, AssetProfile]:
@@ -380,6 +381,10 @@ def _validate_profile_bounds(name: str, p: AssetProfile) -> None:
     if p.evaporating_bid_ratio < 0.0 or p.evaporating_bid_ratio >= 1.0:
         raise ConfigValidationError(
             f"{name}: invalid evaporating_bid_ratio {p.evaporating_bid_ratio}"
+        )
+    if p.max_opt_ltt_age_sec <= 0.0:
+        raise ConfigValidationError(
+            f"{name}: max_opt_ltt_age_sec must be > 0, got {p.max_opt_ltt_age_sec}"
         )
 
 

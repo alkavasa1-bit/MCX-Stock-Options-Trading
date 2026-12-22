@@ -117,6 +117,7 @@ class MicrostructureSnapshot:
     iv: Optional[float] = None
     iv_delta_5m: float = 0.0
     iv_5m_ready: bool = False
+    ofi_ready: bool = False
 
 
 class _MicroTracker:
@@ -143,6 +144,7 @@ class _MicroTracker:
         self.last_iv: Optional[float] = None
         self._ofi_win: Deque[Tuple[float, float]] = deque()
         self._ofi_hist: Deque[float] = deque(maxlen=120)
+        self._ofi_buckets: Deque[Tuple[int, float]] = deque(maxlen=180)
         self._tape_win: Deque[Tuple[float, float]] = deque()
         self._skew_win: Deque[float] = deque(maxlen=10)
         self._top3_flow_win: Deque[float] = deque(maxlen=5)
@@ -176,6 +178,14 @@ class _MicroTracker:
             ofi_tick = e_bid - e_ask
             self._ofi_win.append((ts_s, ofi_tick))
             self._ofi_hist.append(ofi_tick)
+            sec_bucket = int(ts_s)
+            if self._ofi_buckets and self._ofi_buckets[-1][0] == sec_bucket:
+                self._ofi_buckets[-1] = (
+                    sec_bucket,
+                    self._ofi_buckets[-1][1] + ofi_tick,
+                )
+            else:
+                self._ofi_buckets.append((sec_bucket, ofi_tick))
         if valid_book:
             self._prev_bid, self._prev_bid_q = q.bid, bq
             self._prev_ask, self._prev_ask_q = q.ask, aq
@@ -278,20 +288,32 @@ class _MicroTracker:
             return round(float(best_px), 4)
         return None
 
-    def snapshot(self) -> MicrostructureSnapshot:
+    def snapshot(self, now: Optional[datetime] = None) -> MicrostructureSnapshot:
+        ref_s = now.timestamp() if now is not None else None
+        if ref_s is not None:
+            self._prune_window(self._ofi_win, ref_s - 60.0)
+            self._prune_window(self._tape_win, ref_s - 60.0)
         ofi_60 = sum(v for _, v in self._ofi_win)
         tape_60 = sum(v for _, v in self._tape_win)
-        tape_cutoff_15 = (
-            self._tape_win[-1][0] - 15.0 if self._tape_win else 0.0
+        anchor_t = (
+            ref_s
+            if ref_s is not None
+            else (self._tape_win[-1][0] if self._tape_win else 0.0)
         )
+        tape_cutoff_15 = anchor_t - 15.0 if self._tape_win else 0.0
         tape_15 = sum(v for t_s, v in self._tape_win if t_s >= tape_cutoff_15)
+        ofi_ready = bool(len(self._ofi_hist) >= 5 and self._ofi_win)
         ofi_z = 0.0
-        if len(self._ofi_hist) >= 5 and self._ofi_win and self._tape_win:
-            vals = list(self._ofi_hist)
-            rms_v = (sum(x * x for x in vals) / len(vals)) ** 0.5
-            if rms_v > 1e-6:
-                n_w = max(1, len(self._ofi_win))
-                ofi_z = ofi_60 / (rms_v * (n_w**0.5))
+        if ofi_ready and self._ofi_buckets:
+            win_anchor = ref_s if ref_s is not None else self._ofi_win[-1][0]
+            win_sec_cutoff = int(win_anchor - 60.0)
+            n_sec = max(
+                1, sum(1 for sec, _ in self._ofi_buckets if sec >= win_sec_cutoff)
+            )
+            b_vals = [v for _, v in self._ofi_buckets]
+            rms_b = (sum(x * x for x in b_vals) / len(b_vals)) ** 0.5
+            if rms_b > 1e-6:
+                ofi_z = ofi_60 / (rms_b * (n_sec**0.5))
         skew_avg = (
             (sum(self._skew_win) / len(self._skew_win)) if self._skew_win else 0.0
         )
@@ -346,6 +368,7 @@ class _MicroTracker:
             iv=round(self.last_iv, 4) if self.last_iv is not None else None,
             iv_delta_5m=round(iv_d5, 4),
             iv_5m_ready=iv_5m_ready,
+            ofi_ready=ofi_ready,
         )
 
 
@@ -638,6 +661,8 @@ class MarketDataStore:
         self._micro: Dict[str, _MicroTracker] = {}
         self._prev_ts_before_jump: Dict[str, datetime] = {}
         self.dropped_future_ticks: int = 0
+        self.dropped_ooo_ticks: int = 0
+        self.seeded_snapshots: int = 0
         self._last_future_tick_log_m: float = 0.0
 
     def ensure_series(
@@ -794,6 +819,7 @@ class MarketDataStore:
             return []
         prev = self.quotes.get(quote.instrument_key)
         if not self._accept_tick_timestamp(quote, prev):
+            self.dropped_ooo_ticks += 1
             return []
         self.quotes[quote.instrument_key] = quote
         same_session = prev is not None and prev.ts.date() == quote.ts.date()
@@ -820,6 +846,28 @@ class MarketDataStore:
                     closed_bars.append(c)
         return closed_bars
 
+    def seed_snapshot(self, quote: m.Quote) -> bool:
+        """Seeds initial/reconnect snapshot quote, session OHLC, ATP, OI, and IV
+        baselines without mutating live intraday bars or firing bar closes.
+        """
+        future_skew = (clock.to_ist(quote.ts) - clock.now_ist()).total_seconds()
+        if future_skew > 10.0:
+            self.dropped_future_ticks += 1
+            return False
+        prev = self.quotes.get(quote.instrument_key)
+        if not self._accept_tick_timestamp(quote, prev):
+            self.dropped_ooo_ticks += 1
+            return False
+        self.quotes[quote.instrument_key] = quote
+        same_session = prev is not None and prev.ts.date() == quote.ts.date()
+        tr = self._micro.get(quote.instrument_key)
+        if tr is None or not same_session:
+            tr = _MicroTracker(quote.instrument_key)
+            self._micro[quote.instrument_key] = tr
+        tr.on_tick(quote, 0)
+        self.seeded_snapshots += 1
+        return True
+
     def flush_completed_bars(
         self, now: datetime, timeframes: Tuple[int, ...] = (5, 15)
     ) -> List[m.Bar]:
@@ -833,12 +881,13 @@ class MarketDataStore:
                 closed_bars.append(c)
         return closed_bars
 
-
-    def microstructure(self, instrument_key: str) -> MicrostructureSnapshot:
+    def microstructure(
+        self, instrument_key: str, now: Optional[datetime] = None
+    ) -> MicrostructureSnapshot:
         tr = self._micro.get(instrument_key)
         if tr is None:
             return MicrostructureSnapshot(instrument_key=instrument_key)
-        return tr.snapshot()
+        return tr.snapshot(now=now)
 
     def price_ago(
         self,

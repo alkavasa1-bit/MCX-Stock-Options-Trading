@@ -1008,7 +1008,7 @@ class StrategyEngine:
         fut_oi_delta_15m: Optional[int] = None
         oi_regime: Optional[str] = None
         if oi_key:
-            f_ms = self.md.microstructure(oi_key)
+            f_ms = self.md.microstructure(oi_key, now=now)
             f_q = self.md.latest_quote(oi_key)
             raw_foi = f_q.oi if (f_q is not None and f_q.oi > 0) else f_ms.oi
             if raw_foi > 0:
@@ -1026,7 +1026,7 @@ class StrategyEngine:
         )
         band = self.md.option_band_oi_summary(ce_band, pe_band, underlying_ltp, side)
 
-        opt_ms = self.md.microstructure(chosen_contract.instrument_key)
+        opt_ms = self.md.microstructure(chosen_contract.instrument_key, now=now)
         raw_opt_oi = chosen_quote.oi if chosen_quote.oi > 0 else opt_ms.oi
         opt_oi: Optional[int] = int(raw_opt_oi) if raw_opt_oi > 0 else None
         opt_oi_delta_5m: Optional[int] = (
@@ -1129,7 +1129,9 @@ class StrategyEngine:
         opt_day_range_pos = _range_pos(
             opt_ref_px, chosen_quote.session_low, chosen_quote.session_high
         )
-        u_ms = self.md.microstructure(underlying_key) if underlying_key else None
+        u_ms = (
+            self.md.microstructure(underlying_key, now=now) if underlying_key else None
+        )
         u_sess_hi, u_sess_lo = (
             (u_q.session_high, u_q.session_low)
             if (u_q is not None and u_q.session_high > u_q.session_low > 0)
@@ -1214,7 +1216,7 @@ class StrategyEngine:
             ),
             "u_bar_body_ratio": round(bar.body_ratio, 3) if bar is not None else None,
             "u_ofi_z": (
-                u_ms.ofi_z if (u_ms is not None and u_ms.ticks_seen >= 2) else None
+                u_ms.ofi_z if (u_ms is not None and u_ms.ofi_ready) else None
             ),
             "u_tape_delta_60s": (
                 u_ms.tape_delta_60s
@@ -1225,7 +1227,7 @@ class StrategyEngine:
             "entry_spread_pct": entry_spread_pct,
             "opt_atp": opt_atp,
             "opt_atp_dist_pct": opt_atp_dist_pct,
-            "opt_ofi_z": opt_ms.ofi_z if opt_ms.ticks_seen >= 2 else None,
+            "opt_ofi_z": opt_ms.ofi_z if opt_ms.ofi_ready else None,
             "opt_tape_delta_60s": (
                 opt_ms.tape_delta_60s if opt_ms.ticks_seen >= 2 else None
             ),
@@ -1278,11 +1280,7 @@ class StrategyEngine:
         if not q.is_fresh(now, opt_max_age):
             return "OPT_QUOTE_STALE", False
         if q.ltt_ms > 0:
-            max_trade_age = (
-                300.0
-                if has_live_two_way_book
-                else (90.0 if profile.exchange == "MCX_FO" else 60.0)
-            )
+            max_trade_age = float(getattr(profile, "max_opt_ltt_age_sec", 20.0))
             if (now - q.trade_ts).total_seconds() > max_trade_age:
                 return "OPT_QUOTE_STALE", False
         if q.ask < profile.min_premium:
@@ -1302,7 +1300,7 @@ class StrategyEngine:
         ):
             return "DELTA_OUT_OF_BOUNDS", False
         return self._check_candidate_flow_and_demand(
-            cand, q, profile, profile_key, bar, cand_tags
+            cand, q, profile, profile_key, bar, cand_tags, now=now
         )
 
     def _check_pre_entry_drift(
@@ -1360,6 +1358,7 @@ class StrategyEngine:
         profile_key: str,
         bar: m.Bar,
         cand_tags: List[str],
+        now: Optional[datetime] = None,
     ) -> Tuple[Optional[str], bool]:
         del bar
         flow = analyze_orderbook(q, evap_ratio=profile.evaporating_bid_ratio)
@@ -1367,9 +1366,9 @@ class StrategyEngine:
             "EVAPORATING_BID", profile_key, flow.is_evaporating_bid, cand_tags
         ):
             return "EVAPORATING_BID", True
-        opt_ms = self.md.microstructure(cand.instrument_key)
+        opt_ms = self.md.microstructure(cand.instrument_key, now=now)
         active_buyer_flow = (
-            opt_ms.ticks_seen >= 2
+            opt_ms.ofi_ready
             and opt_ms.ofi_z > 0.0
             and opt_ms.tape_delta_60s > 0.0
         )
@@ -2306,7 +2305,7 @@ class StrategyEngine:
         if side == m.Side.PE and quote.ltp > trigger_px:
             return None, None, None
 
-        u_ms = self.md.microstructure(underlying_key)
+        u_ms = self.md.microstructure(underlying_key, now=now)
         trade_age_sec = (
             (now - quote.trade_ts).total_seconds() if quote.ltt_ms > 0 else 0.0
         )
@@ -2324,16 +2323,20 @@ class StrategyEngine:
             # Allow early coil ignition when 15s tape or OFI confirms breakout direction;
             # only block when both short-window (15s) and 60s tape oppose the breakout.
             if side == m.Side.CE:
-                short_ok = u_ms.tape_delta_15s > 0.0 or u_ms.ofi_z >= 0.5
+                short_ok = u_ms.tape_delta_15s > 0.0 or (
+                    u_ms.ofi_ready and u_ms.ofi_z >= 0.5
+                )
                 if not short_ok and u_ms.tape_delta_60s < 0.0:
                     return None, None, None
-                if u_ms.ticks_seen >= 5 and u_ms.ofi_z <= -1.0:
+                if u_ms.ofi_ready and u_ms.ofi_z <= -1.0:
                     return None, None, None
             else:
-                short_ok = u_ms.tape_delta_15s < 0.0 or u_ms.ofi_z <= -0.5
+                short_ok = u_ms.tape_delta_15s < 0.0 or (
+                    u_ms.ofi_ready and u_ms.ofi_z <= -0.5
+                )
                 if not short_ok and u_ms.tape_delta_60s > 0.0:
                     return None, None, None
-                if u_ms.ticks_seen >= 5 and u_ms.ofi_z >= 1.0:
+                if u_ms.ofi_ready and u_ms.ofi_z >= 1.0:
                     return None, None, None
 
         tf = max(1, profile.signal_timeframe_min)

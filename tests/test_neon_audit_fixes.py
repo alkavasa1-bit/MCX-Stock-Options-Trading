@@ -553,15 +553,15 @@ class TestNeonStrategyAndExecutionFixes(unittest.TestCase):
             now = datetime(2026, 12, 16, 11, 0, tzinfo=clock.IST)
             bar = m.Bar("NSE_EQ|REL", 5, now - timedelta(minutes=5), 1400.0, 1410.0, 1399.0, 1409.0, 200_000)
 
-            # 1a) v4.4: 120s ltt_ms WITH fresh 2-way depth book -> accepted
-            ltt_120s_ms = int((now - timedelta(seconds=120)).timestamp() * 1000)
+            # 1a) Fresh ltt_ms (10s <= max_opt_ltt_age_sec=20s) -> accepted
+            ltt_10s_ms = int((now - timedelta(seconds=10)).timestamp() * 1000)
             q_mm_fresh = m.Quote(
                 c.instrument_key,
                 now,
                 40.0,
                 39.90,
                 40.00,
-                ltt_ms=ltt_120s_ms,
+                ltt_ms=ltt_10s_ms,
                 vtt=50_000,
                 atp=39.50,
                 delta=0.52,
@@ -573,16 +573,16 @@ class TestNeonStrategyAndExecutionFixes(unittest.TestCase):
             )
             self.assertIsNone(rsn_mm)
 
-            # 1b) 350s ltt_ms even WITH fresh 2-way depth -> zombie option rejected
-            ltt_350s_ms = int((now - timedelta(seconds=350)).timestamp() * 1000)
-            q_zombie = replace(q_mm_fresh, ltt_ms=ltt_350s_ms)
+            # 1b) 35s ltt_ms even WITH fresh 2-way depth -> rejected by max_opt_ltt_age_sec
+            ltt_35s_ms = int((now - timedelta(seconds=35)).timestamp() * 1000)
+            q_zombie = replace(q_mm_fresh, ltt_ms=ltt_35s_ms)
             rsn_z, _ = strat._check_candidate_liquidity(
                 c, q_zombie, prof, "NSE_STOCK", bar, now, []
             )
             self.assertEqual(rsn_z, "OPT_QUOTE_STALE")
 
-            # 1c) 120s ltt_ms WITHOUT depth book -> strict 60s cap still rejects
-            q_no_depth = replace(q_mm_fresh, bid_depth=(), ask_depth=())
+            # 1c) 35s ltt_ms WITHOUT depth book -> also rejected as OPT_QUOTE_STALE
+            q_no_depth = replace(q_zombie, bid_depth=(), ask_depth=())
             rsn_nd, _ = strat._check_candidate_liquidity(
                 c, q_no_depth, prof, "NSE_STOCK", bar, now, []
             )
@@ -883,7 +883,7 @@ class TestPhase1CriticalFixes(unittest.TestCase):
         3) STAGE2_OFI_LOCK caps SL <= executable_bid - tick_size (no instant dump).
         4) Zero-trade book widens keep ofi_z == 0.0.
         """
-        # 4) Zero-trade book widen keeps ofi_z == 0.0
+        # 4) Zero-trade book widen produces negative ofi_z (decoupled from tape) with tape_delta_60s == 0
         md = MarketDataStore()
         now = datetime(2026, 12, 16, 18, 0, tzinfo=clock.IST)
         for i in range(15):
@@ -900,7 +900,10 @@ class TestPhase1CriticalFixes(unittest.TestCase):
                     ask_depth=(m.DepthLevel(100.1, 500 + i * 20),),
                 )
             )
-        self.assertEqual(md.microstructure("MCX_FO|OPT_ZT").ofi_z, 0.0)
+        ms_zt = md.microstructure("MCX_FO|OPT_ZT")
+        self.assertTrue(ms_zt.ofi_ready)
+        self.assertLess(ms_zt.ofi_z, 0.0)
+        self.assertEqual(ms_zt.tape_delta_60s, 0.0)
 
         # 1) STAGE1_OFI_SHIELD does not lock out RUNG_1 upgrade
         with tempfile.TemporaryDirectory() as td:

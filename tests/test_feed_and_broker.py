@@ -1247,6 +1247,70 @@ class TestFeedRunner(unittest.TestCase):
         self.assertTrue(d._bootstrap_needs_retry)
         self.assertEqual(d._bootstrap_retry_count, 2)
 
+    def test_phase2_feed_dedup_excludes_ts_and_clamps_stale_atp_cp(self) -> None:
+        feed = UpstoxV3FeedClient(asyncio.Queue())
+        pb = feed._pb2
+        key = "MCX_FO|P2_DEDUP"
+        now = datetime(2026, 12, 22, 10, 0, 0, tzinfo=clock.IST)
+        ms = int(now.timestamp() * 1000)
+
+        frame = pb.FeedResponse(currentTs=ms, type=pb.live_feed)
+        mkt = frame.feeds[key].fullFeed.marketFF
+        mkt.ltpc.ltt, mkt.ltpc.ltp, mkt.ltpc.ltq, mkt.ltpc.cp = ms, 100.0, 5, 95.0
+        mkt.marketLevel.bidAskQuote.add(bidP=99.5, bidQ=10, askP=100.5, askQ=10)
+        mkt.vtt, mkt.atp = 1000, 98.0
+
+        q1 = feed.decode_protobuf_frame(frame.SerializeToString())
+        self.assertEqual(len(q1), 1)
+        self.assertEqual(feed.deduped_quotes, 0)
+
+        # Advancing currentTs with identical market fields must be deduplicated (FEED-05)
+        frame.currentTs = ms + 1000
+        q2 = feed.decode_protobuf_frame(frame.SerializeToString())
+        self.assertEqual(q2, [])
+        self.assertEqual(feed.deduped_quotes, 1)
+
+        # Stale ltt_ms < prev.ltt_ms must clamp ltp, ltt_ms, ltq, vtt, atp, and cp (FEED-04)
+        frame.currentTs = ms + 2000
+        mkt.ltpc.ltt = ms - 500
+        mkt.ltpc.ltp = 999.0
+        mkt.ltpc.ltq = 50
+        mkt.ltpc.cp = 500.0
+        mkt.atp = 999.0
+        mkt.marketLevel.bidAskQuote[0].bidQ = 12  # change book so frame is not deduped
+        q3 = feed.decode_protobuf_frame(frame.SerializeToString())
+        self.assertEqual(len(q3), 1)
+        self.assertAlmostEqual(q3[0].ltp, 100.0)
+        self.assertAlmostEqual(q3[0].atp, 98.0)
+        self.assertAlmostEqual(q3[0].cp, 95.0)
+        self.assertEqual(q3[0].ltq, 0)
+
+    def test_phase2_seed_snapshot_populates_quote_without_creating_bars(self) -> None:
+        md = MarketDataStore()
+        key = "MCX_FO|P2_SNAP"
+        md.ensure_series(key, 5)
+        t0 = datetime(2026, 12, 22, 9, 15, 0, tzinfo=clock.IST)
+        snap_q = m.Quote(
+            key,
+            t0 - timedelta(seconds=120),  # older than MAX_FEED_AGE_SEC
+            ltp=120.0,
+            bid=119.5,
+            ask=120.5,
+            vtt=5000,
+            oi=12_000,
+            iv=24.5,
+            atp=118.0,
+            is_snapshot=True,
+            session_open=115.0,
+        )
+        md.seed_snapshot(snap_q)
+        self.assertEqual(md.seeded_snapshots, 1)
+        self.assertIsNotNone(md.latest_quote(key))
+        self.assertEqual(md.latest_quote(key).iv, 24.5)
+        self.assertEqual(md.session_open_price(key), 115.0)
+        self.assertIsNone(md.ensure_series(key, 5).cur_ts)
+        self.assertEqual(len(md.ensure_series(key, 5).bars), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

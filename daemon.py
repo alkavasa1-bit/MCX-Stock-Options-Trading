@@ -296,6 +296,9 @@ class ExpansionDaemon:
         self.feed_paused_reason: str = ""
         self._feed_down_since: Optional[datetime] = None
         self._error_alert_last_ts: Dict[tuple[str, str], float] = {}
+        self.dropped_stale_ticks: int = 0
+        self.bar_close_late_count: int = 0
+        self.bar_close_late_post_reconnect: int = 0
 
         self.feed = UpstoxV3FeedClient(
             self.tick_queue,
@@ -943,9 +946,13 @@ class ExpansionDaemon:
                         else m.Lane.NSE_STOCKS.value
                     )
                 )
-                umicro = self.md.microstructure(ukey)
+                umicro = self.md.microstructure(ukey, now=now_ist)
                 fkey_sym = self._symbol_to_futkey.get(sym)
-                fmicro = self.md.microstructure(fkey_sym) if fkey_sym else umicro
+                fmicro = (
+                    self.md.microstructure(fkey_sym, now=now_ist)
+                    if fkey_sym
+                    else umicro
+                )
                 gate_prox = self._compute_gate_proximity(
                     prof, sym, snap, ltp, now_ist, market_closed
                 )
@@ -1665,8 +1672,8 @@ class ExpansionDaemon:
                 holding_trend = u_snap.ema_fast > u_snap.ema_slow and u_ltp > u_snap.vwap
             else:
                 holding_trend = u_snap.ema_fast < u_snap.ema_slow and u_ltp < u_snap.vwap
-        u_ms = self.md.microstructure(u_key)
-        u_ofi_z = u_ms.ofi_z if u_ms.ticks_seen >= 2 else None
+        u_ms = self.md.microstructure(u_key, now=now)
+        u_ofi_z = u_ms.ofi_z if u_ms.ofi_ready else None
         return holding_trend, u_ofi_z
 
     def _evaluate_5m_clock_guards(self, now: datetime) -> None:
@@ -1775,7 +1782,7 @@ class ExpansionDaemon:
                 u_ltp = (
                     u_q.ltp if u_q and u_q.is_fresh(now, cfg.MAX_FEED_AGE_SEC) else 0.0
                 )
-                opt_micro = self.md.microstructure(pos.contract.instrument_key)
+                opt_micro = self.md.microstructure(pos.contract.instrument_key, now=now)
                 sized_bid = book_price(quote, pos.contract, m.OrderSide.SELL, pos.lots)
                 eval_bid = (
                     sized_bid
@@ -1819,7 +1826,7 @@ class ExpansionDaemon:
                         if (sized_sh is not None and sized_sh > 0)
                         else (quote.bid if quote.bid > 0 else (quote.ltp or 0.0))
                     )
-                    sh_micro = self.md.microstructure(sp.contract.instrument_key)
+                    sh_micro = self.md.microstructure(sp.contract.instrument_key, now=now)
                     break
             closed_sh = self.shadow_lab.on_tick(
                 quote.instrument_key,
@@ -2134,7 +2141,13 @@ class ExpansionDaemon:
                 sub_to_add: List[str] = []
 
                 with self._state_lock:
+                    if quote.is_snapshot:
+                        self.md.seed_snapshot(quote)
+                        continue
                     if not quote.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
+                        self.dropped_stale_ticks = (
+                            getattr(self, "dropped_stale_ticks", 0) + 1
+                        )
                         continue
                     closed_bars = self.md.on_tick(quote)
                     self._manage_open_positions_on_tick(quote, now)

@@ -401,7 +401,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "day_lock_keep_pct": 0.65,
         "daily_profit_halt_rs": 10_000.0,
         "max_lots_cap": 2,
-        "max_concurrent": 3,
+        "max_concurrent": 6,
         "max_daily_trades": 24,
         "consec_loss_limit": 2,
         "consec_loss_cooldown_min": 15,

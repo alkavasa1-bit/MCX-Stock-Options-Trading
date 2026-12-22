@@ -458,8 +458,8 @@ _FILTER_DISPLAY = FILTER_DISPLAY
 _VARIANT_LABELS = {
     "V0_BASELINE": "Current Active Exit",
     "V1_CLASSIC_3RUNG": "Classic 3-Rung Ladder",
-    "V2_CRUDE_TIGHT_3RUNG": "Crude Compressed 3-Rung (0.70 / 1.05 / 1.65R)",
-    "V3_RUNG15_LOCK": "Rung 1.5 Lock (0.85R → +0.45R)",
+    "V2_INR_GEAR1_TRAIL": "Gear 1 Runner Trail (min 0.35R / ₹1,000, R3 3.5R)",
+    "V3_INR_GEAR2_STEP500": "Gear 2 Big-Winner Step (₹500 Ratchet ≥ ₹5k/2R, R3 3.5R)",
 }
 
 
@@ -515,6 +515,50 @@ def _describe_classic_3rung_variant(
             "target_fields": t_fields
             or ["rung2_arm_r", "rung2_floor_r", "rung3_target_r"],
             "changes": changes,
+        }
+    bw_step = float(spec.get("big_winner_step_inr", 0.0) or 0.0)
+    g1_max_inr = float(spec.get("post_rung2_trail_max_inr", 0.0) or 0.0)
+    r3_ov = float(spec.get("rung3_target_r", 0.0) or 0.0)
+    pr2_ov = float(spec.get("post_rung2_trail_r", 0.0) or 0.0)
+    if bw_step > 0.0:
+        arm_inr = float(spec.get("big_winner_arm_inr", 5000.0) or 5000.0)
+        arm_r = float(spec.get("big_winner_arm_r", 2.0) or 2.0)
+        return {
+            "id": vid,
+            "label": label,
+            "summary": (
+                f"Same R0.5→R2 ladder with R3 at {r3_ov:.2f}R, Gear 1 trail "
+                f"min({pr2_ov:.2f}R, ₹{g1_max_inr:,.0f}), plus Gear 2 ₹{bw_step:,.0f} "
+                f"step-ratchet once peak profit ≥ ₹{arm_inr:,.0f} or {arm_r:.1f}R."
+            ),
+            "target_fields": ["post_rung2_trail_r", "rung3_target_r"],
+            "changes": [
+                {
+                    "param": "Gear 2 Step-Ratchet",
+                    "current": "Fixed 0.45R post-R2 trail, R3 2.0–2.25R",
+                    "proposed": (
+                        f"R3 {r3_ov:.2f}R · Gear 1 min({pr2_ov:.2f}R, ₹{g1_max_inr:,.0f}) · "
+                        f"Gear 2 ₹{bw_step:,.0f} step ≥ ₹{arm_inr:,.0f}/{arm_r:.1f}R"
+                    ),
+                }
+            ],
+        }
+    if g1_max_inr > 0.0:
+        return {
+            "id": vid,
+            "label": label,
+            "summary": (
+                f"Same R0.5→R2 ladder with R3 raised to {r3_ov:.2f}R and "
+                f"post-R2 runner trail capped at min({pr2_ov:.2f}R, ₹{g1_max_inr:,.0f})."
+            ),
+            "target_fields": ["post_rung2_trail_r", "rung3_target_r"],
+            "changes": [
+                {
+                    "param": "Gear 1 Runner Trail",
+                    "current": "Fixed 0.45R post-R2 trail, R3 2.0–2.25R",
+                    "proposed": f"R3 {r3_ov:.2f}R · min({pr2_ov:.2f}R, ₹{g1_max_inr:,.0f}) trail",
+                }
+            ],
         }
     r15_arm = float(spec.get("rung15_arm_r", 0.0) or 0.0)
     r15_floor = float(spec.get("rung15_floor_r", 0.0) or 0.0)
@@ -658,6 +702,8 @@ def _find_best_exit_variant(
                 spec_mode == "CLASSIC_3RUNG"
                 and not v_spec.get("profile_overrides")
                 and not v_spec.get("rung15_arm_r")
+                and not v_spec.get("post_rung2_trail_max_inr")
+                and not v_spec.get("big_winner_step_inr")
             ):
                 continue
             cnt = int(v.get("count", 0))

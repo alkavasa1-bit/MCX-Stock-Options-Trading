@@ -143,6 +143,12 @@ class _PendingExitVariant:
         prof_ovs = (self.vspec.get("profile_overrides") or {}).get(self.profile_key)
         if isinstance(prof_ovs, dict) and prof_ovs:
             profile = replace(profile, **prof_ovs)
+        scalar_ovs: Dict[str, Any] = {}
+        for k in ("rung3_target_r", "post_rung2_trail_r"):
+            if k in self.vspec and self.vspec[k] is not None:
+                scalar_ovs[k] = float(self.vspec[k])
+        if scalar_ovs:
+            profile = replace(profile, **scalar_ovs)
         prev_b, conf_pk = self._update_confirmed_peak(bid)
         eval_bid = conf_pk if conf_pk > 0 else self.peak
         stage, self.cur_sl, self.active_rung, r3_exit = exits.evaluate_classic_three_rung(
@@ -173,6 +179,55 @@ class _PendingExitVariant:
                 self.cur_sl = r15_sl
             if self.active_rung < 1:
                 self.active_rung = 1
+
+        gear1_active = False
+        gear1_max_inr = float(self.vspec.get("post_rung2_trail_max_inr", 0.0) or 0.0)
+        if (
+            self.active_rung >= 2
+            and gear1_max_inr > 0.0
+            and self.units > 0
+            and self.r_pts > 0.0
+        ):
+            g1_dist_pts = min(
+                profile.post_rung2_trail_r * self.r_pts,
+                gear1_max_inr / float(self.units),
+            )
+            g1_sl = round_to_tick(self.peak - g1_dist_pts, tick)
+            if g1_sl > self.cur_sl:
+                self.cur_sl = g1_sl
+            if g1_sl >= self.cur_sl - 1e-6:
+                gear1_active = True
+
+        gear2_active = False
+        bw_step_inr = float(self.vspec.get("big_winner_step_inr", 0.0) or 0.0)
+        if bw_step_inr > 0.0 and self.units > 0 and self.r_pts > 0.0:
+            peak_gain_inr = (self.peak - self.entry_fill) * float(self.units)
+            mfe_r = (self.peak - self.entry_fill) / self.r_pts
+            bw_arm_inr = float(self.vspec.get("big_winner_arm_inr", 0.0) or 0.0)
+            bw_arm_r = float(self.vspec.get("big_winner_arm_r", 0.0) or 0.0)
+            if (bw_arm_inr > 0.0 and peak_gain_inr >= bw_arm_inr) or (
+                bw_arm_r > 0.0 and mfe_r >= bw_arm_r
+            ):
+                step_floor_inr = (
+                    int(peak_gain_inr // bw_step_inr) * bw_step_inr
+                ) - bw_step_inr
+                step_floor_px = self.entry_fill + (step_floor_inr / float(self.units))
+                min_trail_r = float(
+                    self.vspec.get("big_winner_min_trail_r", 0.15) or 0.0
+                )
+                min_trail_pts = max(
+                    bw_step_inr / float(self.units), min_trail_r * self.r_pts
+                )
+                g2_sl = round_to_tick(
+                    min(step_floor_px, self.peak - min_trail_pts), tick
+                )
+                if g2_sl > self.cur_sl:
+                    self.cur_sl = g2_sl
+                if g2_sl >= self.cur_sl - 1e-6:
+                    gear2_active = True
+                if self.active_rung < 2:
+                    self.active_rung = 2
+
         if r3_exit is not None:
             r3_px = round_to_tick(
                 self.entry_fill + profile.rung3_target_r * self.r_pts, tick
@@ -190,7 +245,11 @@ class _PendingExitVariant:
             underlying_ltp=underlying_ltp,
         ):
             exit_px = max(tick, round(bid - profile.exit_slip_ticks * tick, 4))
-            if self.active_rung == 0:
+            if gear2_active:
+                exit_rsn = "EXIT_GEAR2_STEP_FLOOR"
+            elif gear1_active:
+                exit_rsn = "EXIT_GEAR1_TRAIL_FLOOR"
+            elif self.active_rung == 0:
                 exit_rsn = (
                     "EXIT_RUNG05_FLOOR" if self.is_profit_locked() else "EXIT_OPT_SL"
                 )

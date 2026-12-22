@@ -1987,9 +1987,7 @@ class ExpansionDaemon:
                 compute_order_charges(prof.exchange, "BUY", eff_units, est_px)["total"]
                 + compute_order_charges(prof.exchange, "SELL", eff_units, est_px)["total"]
             )
-            if eff_risk_rs < prof.min_trade_risk_rs or (
-                eff_risk_rs > 0 and eff_rt_chg > 0.20 * eff_risk_rs
-            ):
+            if eff_risk_rs > 0 and eff_rt_chg > 0.20 * eff_risk_rs:
                 self.strategy._emit(
                     m.DecisionEvent(
                         now,

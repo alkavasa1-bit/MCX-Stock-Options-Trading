@@ -169,6 +169,39 @@ class TestShadowEvaluator(unittest.TestCase):
         ev.flatten_all("EXIT_EOD_FLATTEN", md, t0 + timedelta(hours=2), force_mark=True)
         self.assertEqual(len(ev.active_contract_keys()), 0)
 
+    def test_inr_gear1_and_gear2_shadow_runner_trails(self) -> None:
+        """Verifies V2_INR_GEAR1_TRAIL (min 0.35R / Rs 1,000) and V3_INR_GEAR2_STEP500 (Rs 500 step >= Rs 5,000)."""
+        ev = ShadowEvaluator(reports_dir=self.reports_dir)
+        t0 = datetime(2026, 12, 22, 16, 10, 0, tzinfo=clock.IST)
+        # 2 lots of CRUDEOIL (200 units), entry=100.0, 1R=20.0 pts (Rs 4,000)
+        # Peak rises to 132.5 (+1.625R, +Rs 6,500 gross) then pulls back to 129.4 then 127.4
+        tr = _mk_closed_trade_with_trail(t0, entry_fill=100.0, opt_risk_pts=20.0, exit_fill=106.0)
+        tr = m.ClosedTrade(
+            **{
+                **tr.__dict__,
+                "lots": 2,
+                "tick_trail": [
+                    [(t0 - timedelta(minutes=9)).isoformat(), 105.0, 6010.0],
+                    [(t0 - timedelta(minutes=8)).isoformat(), 130.0, 6060.0],
+                    [(t0 - timedelta(minutes=7)).isoformat(), 130.0, 6060.0],
+                    [(t0 - timedelta(minutes=6)).isoformat(), 132.5, 6065.0],
+                    [(t0 - timedelta(minutes=5)).isoformat(), 132.5, 6065.0],
+                    [(t0 - timedelta(minutes=4)).isoformat(), 129.4, 6058.0],
+                    [(t0 - timedelta(minutes=3)).isoformat(), 127.4, 6054.0],
+                ],
+            }
+        )
+        rec = ev.evaluate_closed_trade(tr, track_open=False)
+        v2 = rec["variants"]["V2_INR_GEAR1_TRAIL"]
+        v3 = rec["variants"]["V3_INR_GEAR2_STEP500"]
+        # At peak 132.5 (+Rs 6,500 on 200 units):
+        # Gear 1: trail = min(0.35*20=7.0, 1000/200=5.0) = 5.0 -> SL = 127.5 -> exits at 127.4
+        self.assertEqual(v2["exit_reason"], "EXIT_GEAR1_TRAIL_FLOOR")
+        self.assertAlmostEqual(float(v2["exit_price"]), 127.3, places=2)
+        # Gear 2: peak gain = Rs 6,500 -> step floor = Rs 6,000 (130.0), min_trail = max(2.5, 3.0) = 3.0 -> SL = 129.5 -> exits at 129.4
+        self.assertEqual(v3["exit_reason"], "EXIT_GEAR2_STEP_FLOOR")
+        self.assertAlmostEqual(float(v3["exit_price"]), 129.3, places=2)
+
 
 class TestFilterGovernance(unittest.TestCase):
     def setUp(self) -> None:

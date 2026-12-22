@@ -1381,13 +1381,6 @@ class StrategyEngine:
                 score -= 2.0 * abs(d - 0.55)
                 if d < 0.35:
                     score -= 1.5
-            if atr14 > 0 and profile.max_trade_risk_rs > 0:
-                d_est = abs(float(q.delta)) if q.delta is not None else (0.52 if idx == 0 else 0.64)
-                est_r_pts = compute_opt_risk_pts(
-                    profile, cand.tick_size, q.ask, d_est, profile.sl_atr_mult * atr14
-                )
-                if est_r_pts * cand.lot_size > profile.max_trade_risk_rs:
-                    score -= 100.0
             passing.append((score, -idx, cand, q, cand_tags))
         if passing:
             passing.sort(key=lambda item: (item[0], item[1]), reverse=True)
@@ -1943,7 +1936,7 @@ class StrategyEngine:
                         continue
                     cand_units = cand_lots * chosen_contract.lot_size
                     cand_1r = sig.opt_risk_pts * cand_units
-                    if cand_1r < profile.min_trade_risk_rs or cand_1r <= 0:
+                    if cand_1r <= 0:
                         continue
                     cand_buy_chg = compute_order_charges(
                         profile.exchange, "BUY", cand_units, chosen_quote.ask

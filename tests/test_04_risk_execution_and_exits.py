@@ -146,7 +146,7 @@ class TestRiskManager(unittest.TestCase):
         v_win_ok = rm.evaluate(sig_imm, prof, {}, 80.0, t_win + timedelta(seconds=30))
         self.assertTrue(v_win_ok.approved, f"Expected 0-bar post-win cooldown, got {v_win_ok}")
 
-    def test_win_streak_reset_requires_020r_and_stepdown_caps_lots(self) -> None:
+    def test_win_streak_reset_requires_020r_and_fixed_lots_without_stepdown(self) -> None:
         rm = RiskManager()
         prof = cfg.PROFILES["CRUDEOIL"]
         t0 = datetime(2026, 12, 22, 16, 0, 0, tzinfo=clock.IST)
@@ -157,7 +157,13 @@ class TestRiskManager(unittest.TestCase):
             _mk_closed_trade(net_pnl_inr=-2000.0, net_r=-1.0, exit_ts=t0 + timedelta(minutes=10)), prof
         )
         st = rm.lane_status(m.Lane.MCX_CRUDE, prof, now=t0 + timedelta(minutes=20))
-        self.assertTrue(st["stepdown_active"])
+        self.assertFalse(st["stepdown_active"])
+
+        # Fixed lots are preserved even after 2 consecutive losses & regardless of wide per-trade INR risk
+        sig_crude = _mk_signal(opt_entry=150.0, opt_risk_pts=30.0, now=t0 + timedelta(minutes=20))
+        v_crude = rm.evaluate(sig_crude, prof, {}, 80.0, t0 + timedelta(minutes=20))
+        self.assertTrue(v_crude.approved, f"Expected fixed lots without RISK_TOO_WIDE/stepdown: {v_crude}")
+        self.assertEqual(v_crude.lots, cfg.FIXED_LOTS_BY_SYMBOL["CRUDEOIL"])
 
         # Tiny scratch win (+0.05R < 0.20R) must NOT reset consecutive losses
         rm.record_closed_trade(

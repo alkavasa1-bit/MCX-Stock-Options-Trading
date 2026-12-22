@@ -82,7 +82,6 @@
     { sym: "INFY", label: "Infosys", lane: "NSE_STOCKS", tag: "NSE" },
     { sym: "BHARTIARTL", label: "Bharti Airtel", lane: "NSE_STOCKS", tag: "NSE" },
     { sym: "LT", label: "L&T", lane: "NSE_STOCKS", tag: "NSE" },
-    { sym: "BAJFINANCE", label: "Bajaj Finance", lane: "NSE_STOCKS", tag: "NSE" },
     { sym: "M&M", label: "M&M", lane: "NSE_STOCKS", tag: "NSE" },
     { sym: "SUNPHARMA", label: "Sun Pharma", lane: "NSE_STOCKS", tag: "NSE" },
   ];
@@ -147,7 +146,7 @@
     lane: "ALL",
     version: "ALL",
     qview: "", // "" | WIN | LOSS | BIG_WIN | FULL_STOP | V4
-    symbol: "", // "" or one of the 11 underlying symbols
+    symbol: "", // "" or one of the 10 underlying symbols
     ledgerKey: "", // "" or clicked Daily/Weekly/Monthly row key
     query: "",
     sortKey: "exit_ts",
@@ -359,7 +358,7 @@
       // Navigation
       { group: "Navigate", label: "Nightly Quant Brief", sub: "Executive scorecard, slippage stress test & P&L waterfall", kbd: "B", run: () => openQuantBriefModal() },
       { group: "Navigate", label: "Live Desk", sub: "Capital, open positions, radar", kbd: "1", run: () => switchTab("live") },
-      { group: "Navigate", label: "Trades Ledger", sub: "Daily/Weekly/Monthly ledger & 11 instrument cards", kbd: "2", run: () => switchTab("trades") },
+      { group: "Navigate", label: "Trades Ledger", sub: "Daily/Weekly/Monthly ledger & 10 instrument cards", kbd: "2", run: () => switchTab("trades") },
       { group: "Navigate", label: "Analytics", sub: "Go/No-Go checklist & breakdowns", kbd: "3", run: () => switchTab("analytics") },
       { group: "Navigate", label: "Shadow Lab", sub: "Paired exit replay, filter impact, parallel tests", kbd: "4", run: () => switchTab("shadow") },
       { group: "Navigate", label: "Action Plan", sub: "Priority recommendations & anomalies", kbd: "5", run: () => switchTab("actions") },
@@ -824,9 +823,7 @@
         if (cdMin > 0) {
           riskPills.push(`<span class="pill pill-amber">Cooldown ${Math.ceil(cdMin)}m</span>`);
         } else if (consecLosses >= 2) {
-          riskPills.push(`<span class="pill pill-amber">${consecLosses}L Streak · 50% Size</span>`);
-        } else if (l.stepdown_active) {
-          riskPills.push(`<span class="pill pill-amber">${fmtNum(l.day_r || 0, 1)}R DD · 50% Size</span>`);
+          riskPills.push(`<span class="pill pill-amber">${consecLosses}L Streak</span>`);
         }
         if (l.profit_floor_inr != null && Number(l.booked_high_inr || 0) > 0) {
           riskPills.push(`<span class="pill pill-green">Floor ${fmtInr(l.profit_floor_inr)}</span>`);
@@ -1801,7 +1798,7 @@
             const pfCls = r.pf >= 1.35 ? "pos" : r.pf >= 1.0 ? "warn" : "neg";
             const fdCls = r.feeDrag >= 25 ? "neg" : r.feeDrag >= 15 ? "warn" : "muted";
             return `
-          <tr class="clickable ${active ? "ledger-row-active" : ""}" data-ledger-key="${esc(r.key)}" title="Click to filter trades & 11 instrument cards to this period">
+          <tr class="clickable ${active ? "ledger-row-active" : ""}" data-ledger-key="${esc(r.key)}" title="Click to filter trades & 10 instrument cards to this period">
             <td><strong>${esc(periodLabelForKey(r.key, ledgerGranularity))}</strong></td>
             <td class="num">${r.trades}</td>
             <td class="num"><span class="pos">${r.wins}W</span> / <span class="neg">${r.losses}L</span></td>
@@ -3381,8 +3378,8 @@
     EXIT_PROFIT_LOCK: "Profit Lock",
     V0_BASELINE: "V0 Active",
     V1_CLASSIC_3RUNG: "V1 Classic 3-Rung",
-    V2_CRUDE_TIGHT_3RUNG: "V2 Crude Compressed 3-Rung",
-    V3_RUNG15_LOCK: "V3 Rung 1.5 Lock (0.85R → +0.45R)",
+    V2_INR_GEAR1_TRAIL: "V2 Gear 1 Runner Trail (min 0.35R / ₹1k)",
+    V3_INR_GEAR2_STEP500: "V3 Gear 2 Big-Winner Step (₹500 Ratchet)",
     RISK_CONSEC_LOSS_PAUSE: "Consecutive Loss Pause",
     RISK_MAX_DAILY_TRADES: "Max Daily Trades Cap",
     RISK_SLOT_FULL: "Max Concurrent Slots",

@@ -438,3 +438,14 @@ def validate_config(
         _validate_profile_core(name, p)
         _validate_profile_exits(name, p)
         _validate_profile_bounds(name, p)
+    fixed_lots = getattr(pm, "FIXED_LOTS_BY_SYMBOL", None)
+    if isinstance(fixed_lots, dict):
+        for sym, lots_val in fixed_lots.items():
+            pkey = sym if sym in profs else "NSE_STOCK"
+            prof = profs.get(pkey)
+            if prof is None:
+                continue
+            if not isinstance(lots_val, int) or not (1 <= lots_val <= prof.max_lots_cap):
+                raise ConfigValidationError(
+                    f"FIXED_LOTS_BY_SYMBOL[{sym}]={lots_val} must be 1..{prof.max_lots_cap}"
+                )

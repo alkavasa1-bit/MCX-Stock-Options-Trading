@@ -100,9 +100,8 @@ EIA_NATGAS_FLATTEN_WINTER: Tuple[int, int] = (2055, 2110)
 NIFTY_SPOT_KEY = "NSE_INDEX|Nifty 50"
 
 # =============================================================================
-# 3. UNIVERSE (11 INSTRUMENTS: 2 MCX + 9 NSE) & PER-STOCK HARD PROFIT TARGETS
+# 3. UNIVERSE (10 INSTRUMENTS: 2 MCX + 8 NSE) & FIXED PER-SYMBOL LOT SIZING
 # =============================================================================
-# Tier-3 stocks purged (0/16 wins, -Rs 27,078): SBIN, HAL, HINDALCO, TCS
 STOCK_UNIVERSE: Tuple[str, ...] = (
     "RELIANCE",
     "HDFCBANK",
@@ -110,10 +109,23 @@ STOCK_UNIVERSE: Tuple[str, ...] = (
     "INFY",
     "BHARTIARTL",
     "LT",
-    "BAJFINANCE",
     "M&M",
     "SUNPHARMA",
 )
+
+# Explicit fixed lots per symbol (capped only by freeze_qty, available capital & daily loss room)
+FIXED_LOTS_BY_SYMBOL: Dict[str, int] = {
+    "CRUDEOIL": 2,
+    "NATGASMINI": 3,
+    "SUNPHARMA": 3,
+    "LT": 3,
+    "M&M": 2,
+    "BHARTIARTL": 2,
+    "RELIANCE": 2,
+    "HDFCBANK": 2,
+    "ICICIBANK": 1,
+    "INFY": 1,
+}
 
 # Per-symbol blocked setup overrides (empirical bleed guards)
 SYMBOL_BLOCKED_SETUPS: Dict[str, Tuple[str, ...]] = {
@@ -347,7 +359,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "day_lock_start_rs": 50_000.0,
         "day_lock_keep_pct": 0.65,
         "daily_profit_halt_rs": 100_000.0,
-        "max_lots_cap": 2,
+        "max_lots_cap": 3,
         "max_concurrent": 1,
         "max_daily_trades": 50,
         "consec_loss_limit": 5,
@@ -416,7 +428,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "day_lock_start_rs": 50_000.0,
         "day_lock_keep_pct": 0.65,
         "daily_profit_halt_rs": 100_000.0,
-        "max_lots_cap": 2,
+        "max_lots_cap": 3,
         "max_concurrent": 6,
         "max_daily_trades": 60,
         "consec_loss_limit": 5,
@@ -446,30 +458,24 @@ NSE_RS_MIN_DIFF_PCT = 0.35
 MCX_ASIA_RANGE_END_HHMM_SUMMER = 1700
 MCX_ASIA_RANGE_END_HHMM_WINTER = 1730
 
-# Pillar C: Active Baseline vs Classic 3-Rung, Crude compressed 3-rung, and Rung 1.5
-# intermediate lock shadow replay (read-only)
+# Pillar C: Active Baseline vs Classic 3-Rung vs 2-Week INR Runner Trail Shadow Tests (read-only)
 SHADOW_VARIANTS: Dict[str, Dict[str, object]] = {
     "V0_BASELINE": {"mode": "BASELINE"},
     "V1_CLASSIC_3RUNG": {"mode": "CLASSIC_3RUNG"},
-    "V2_CRUDE_TIGHT_3RUNG": {
+    "V2_INR_GEAR1_TRAIL": {
         "mode": "CLASSIC_3RUNG",
-        "profile_overrides": {
-            "CRUDEOIL": {
-                "rung05_arm_r": 0.45,
-                "rung1_arm_r": 0.70,
-                "rung1_floor_r": 0.25,
-                "rung15_arm_r": 0.95,
-                "rung15_floor_r": 0.50,
-                "rung2_arm_r": 1.20,
-                "rung2_floor_r": 0.75,
-                "post_rung2_trail_r": 0.35,
-                "rung3_target_r": 1.75,
-            },
-        },
+        "rung3_target_r": 3.50,
+        "post_rung2_trail_r": 0.35,
+        "post_rung2_trail_max_inr": 1000.0,
     },
-    "V3_RUNG15_LOCK": {
+    "V3_INR_GEAR2_STEP500": {
         "mode": "CLASSIC_3RUNG",
-        "rung15_arm_r": 1.00,
-        "rung15_floor_r": 0.55,
+        "rung3_target_r": 3.50,
+        "post_rung2_trail_r": 0.35,
+        "post_rung2_trail_max_inr": 1000.0,
+        "big_winner_arm_inr": 5000.0,
+        "big_winner_arm_r": 2.00,
+        "big_winner_step_inr": 500.0,
+        "big_winner_min_trail_r": 0.15,
     },
 }

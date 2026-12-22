@@ -237,9 +237,7 @@ class RiskManager:
             keep_pct=profile.day_lock_keep_pct,
             halt_rs=profile.daily_profit_halt_rs,
         )
-        stepdown = (day_r <= cfg.INTRADAY_R_STEPDOWN_THRESH) or (
-            consec >= cfg.INTRADAY_CONSEC_LOSS_STEPDOWN
-        )
+        stepdown = False
         recovery_paused = self.is_recovery_lane_paused(lk)
         status_reason = ""
         if manual_paused:
@@ -520,23 +518,6 @@ class RiskManager:
             signal.opt_risk_pts + slip_pts
         ) * lot_size + est_rt_charges_1lot
 
-        if base_risk_1lot < profile.min_trade_risk_rs:
-            return m.RiskVerdict(
-                False,
-                0,
-                "RISK_TOO_SMALL",
-                est_risk_rs=base_risk_1lot,
-                est_charges_rs=est_rt_charges_1lot,
-            )
-        if total_risk_1lot > profile.max_trade_risk_rs:
-            return m.RiskVerdict(
-                False,
-                0,
-                "RISK_TOO_WIDE",
-                est_risk_rs=total_risk_1lot,
-                est_charges_rs=est_rt_charges_1lot,
-            )
-
         lane_open_risk, account_open_risk = self._compute_open_risk(
             signal, open_positions
         )
@@ -547,27 +528,14 @@ class RiskManager:
         if total_risk_1lot > lane_room:
             return m.RiskVerdict(False, 0, "LANE_OPEN_RISK_ROOM")
 
-        risk_budget = min(account_room, lane_room, profile.max_trade_risk_rs)
-        fixed_rt_brokerage = (
-            2.0 * float(cfg.BROKERAGE_PER_ORDER_RS) * (1.0 + float(cfg.GST_RATE))
+        fixed_lots = int(
+            getattr(cfg, "FIXED_LOTS_BY_SYMBOL", {}).get(
+                signal.symbol, profile.max_lots_cap
+            )
         )
-        var_chg_1lot = max(0.0, est_rt_charges_1lot - fixed_rt_brokerage)
-        var_risk_per_lot = (signal.opt_risk_pts + slip_pts) * lot_size + var_chg_1lot
-        raw_lots = (
-            int(max(0.0, risk_budget - fixed_rt_brokerage) // max(1.0, var_risk_per_lot))
-            if risk_budget >= total_risk_1lot
-            else 0
-        )
-        day_r = self._lane_day_r.get(lane_key, 0.0)
-        consec = self._lane_consec_losses.get(lane_key, 0)
-        stepdown = (day_r <= cfg.INTRADAY_R_STEPDOWN_THRESH) or (
-            consec >= cfg.INTRADAY_CONSEC_LOSS_STEPDOWN
-        )
-        eff_max_lots = (
-            max(1, profile.max_lots_cap // 2) if stepdown else profile.max_lots_cap
-        )
+        target_lots = max(1, min(profile.max_lots_cap, fixed_lots))
         lots, cap_err = self._apply_lot_caps(
-            min(eff_max_lots, max(1, raw_lots)),
+            target_lots,
             signal,
             profile,
             lane_open,
@@ -581,6 +549,7 @@ class RiskManager:
         if cap_err is not None:
             return cap_err
 
+        open_risk_room = min(account_room, lane_room)
         while lots > 1:
             total_units = lots * lot_size
             est_rt_chg_try = (
@@ -594,7 +563,7 @@ class RiskManager:
             est_risk_try = (
                 signal.opt_risk_pts + slip_pts
             ) * total_units + est_rt_chg_try
-            if est_risk_try <= risk_budget + 1e-6:
+            if est_risk_try <= open_risk_room + 1e-6:
                 break
             lots -= 1
 

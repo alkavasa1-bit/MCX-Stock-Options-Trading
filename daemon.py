@@ -1103,6 +1103,17 @@ class ExpansionDaemon:
             else None,
             "tick_age_sec": tick_age,
             "feed_diagnostics": self.feed.diagnostics(),
+            "ingress_telemetry": {
+                "dropped_stale_ticks": int(getattr(self, "dropped_stale_ticks", 0)),
+                "dropped_future_ticks": int(getattr(self.md, "dropped_future_ticks", 0)),
+                "dropped_ooo_ticks": int(getattr(self.md, "dropped_ooo_ticks", 0)),
+                "seeded_snapshots": int(getattr(self.md, "seeded_snapshots", 0)),
+                "deduped_quotes": int(getattr(self.feed, "deduped_quotes", 0)),
+                "bar_close_late_count": int(getattr(self, "bar_close_late_count", 0)),
+                "bar_close_late_post_reconnect": int(
+                    getattr(self, "bar_close_late_post_reconnect", 0)
+                ),
+            },
             "cache_status": self.resolver.cache_status(),
             "broker_market_telemetry": dict(self._broker_market_telemetry),
             "nse_futures_subscribed": len(self._symbol_to_futkey),
@@ -2062,6 +2073,15 @@ class ExpansionDaemon:
             getattr(cfg, "BAR_CLOSE_MAX_LATE_SEC", cfg.MAX_FEED_AGE_SEC)
         )
         if close_age > max_bar_late:
+            self.bar_close_late_count = getattr(self, "bar_close_late_count", 0) + 1
+            last_disc = getattr(self.feed, "last_disconnect_ts", None)
+            post_reconnect = bool(
+                last_disc is not None and 0.0 <= (now - last_disc).total_seconds() <= 60.0
+            )
+            if post_reconnect:
+                self.bar_close_late_post_reconnect = (
+                    getattr(self, "bar_close_late_post_reconnect", 0) + 1
+                )
             self.strategy._emit(
                 m.DecisionEvent(
                     now,
@@ -2070,7 +2090,10 @@ class ExpansionDaemon:
                     bar.ts,
                     m.DecisionStatus.REJECTED_ELIGIBILITY,
                     "BAR_CLOSE_LATE",
-                    detail=f"close_age={close_age:.1f}s>{max_bar_late:.1f}s",
+                    detail=(
+                        f"close_age={close_age:.1f}s>{max_bar_late:.1f}s"
+                        f" post_reconnect={1 if post_reconnect else 0}"
+                    ),
                 )
             )
             arm_grace_sec = min(120.0, float(bar.timeframe_min) * 30.0)

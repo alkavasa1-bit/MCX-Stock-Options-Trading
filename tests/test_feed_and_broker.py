@@ -1311,6 +1311,51 @@ class TestFeedRunner(unittest.TestCase):
         self.assertIsNone(md.ensure_series(key, 5).cur_ts)
         self.assertEqual(len(md.ensure_series(key, 5).bars), 0)
 
+    def test_phase4_ingress_telemetry_and_post_reconnect_bar_close_late(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            with patch.object(cfg, "REPORTS_DIR", rdir):
+                d = daemon_mod.ExpansionDaemon(check_env_exists=False)
+                now = datetime(2026, 12, 22, 10, 15, 50, tzinfo=clock.IST)
+                ukey = "MCX_FO|CRD_FUT"
+                d._underlying_map[ukey] = ("CRUDEOIL", "CRUDEOIL")
+                d.feed.last_disconnect_ts = now - timedelta(seconds=25)
+                late_bar = m.Bar(
+                    ukey,
+                    5,
+                    datetime(2026, 12, 22, 10, 10, 0, tzinfo=clock.IST),
+                    6000.0,
+                    6010.0,
+                    5995.0,
+                    6005.0,
+                    100.0,
+                )
+                d._handle_closed_underlying_bar(late_bar, now, [])
+                self.assertEqual(d.bar_close_late_count, 1)
+                self.assertEqual(d.bar_close_late_post_reconnect, 1)
+
+                # Another late bar >60s after disconnect should increment total only
+                d.feed.last_disconnect_ts = now - timedelta(seconds=120)
+                d._handle_closed_underlying_bar(late_bar, now, [])
+                self.assertEqual(d.bar_close_late_count, 2)
+                self.assertEqual(d.bar_close_late_post_reconnect, 1)
+
+                state = d.build_dashboard_state()
+                tel = state.get("ingress_telemetry")
+                self.assertIsInstance(tel, dict)
+                for field in (
+                    "dropped_stale_ticks",
+                    "dropped_future_ticks",
+                    "dropped_ooo_ticks",
+                    "seeded_snapshots",
+                    "deduped_quotes",
+                    "bar_close_late_count",
+                    "bar_close_late_post_reconnect",
+                ):
+                    self.assertIn(field, tel)
+                self.assertEqual(tel["bar_close_late_count"], 2)
+                self.assertEqual(tel["bar_close_late_post_reconnect"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

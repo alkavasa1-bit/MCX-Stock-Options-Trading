@@ -93,7 +93,9 @@ class Quote:
             now = now.replace(tzinfo=ts.tzinfo)
         elif ts.tzinfo is None and now.tzinfo is not None:
             ts = ts.replace(tzinfo=now.tzinfo)
-        return 0 <= (now - ts).total_seconds() <= max_age
+        # Tolerate up to 5s of Upstox-ahead NTP clock skew while still rejecting
+        # far-future bogus timestamps and stale quotes > max_age.
+        return -5.0 <= (now - ts).total_seconds() <= max_age
 
     @property
     def mid(self) -> float:

@@ -216,9 +216,11 @@ class StrategyEngine:
         )
         feed_age = (now - last_tick_ts).total_seconds() if last_tick_ts else 999.0
         u_quote = self.md.latest_quote(underlying_key)
-        u_stale = u_quote is None or not u_quote.is_fresh(
-            now, cfg.MAX_FEED_AGE_SEC
+        u_max_age = max(
+            float(cfg.MAX_FEED_AGE_SEC),
+            float(getattr(cfg, "BAR_CLOSE_MAX_LATE_SEC", 45.0)),
         )
+        u_stale = u_quote is None or not u_quote.is_fresh(now, u_max_age)
         min_bars = (
             cfg.WARMUP_15M_BARS
             if profile.signal_timeframe_min == 15
@@ -230,6 +232,16 @@ class StrategyEngine:
             or u_stale
             or snap.bars_count < min_bars
         ):
+            u_age = (
+                (now - u_quote.ts).total_seconds()
+                if u_quote is not None
+                else 999.0
+            )
+            stale_detail = (
+                f"ws={int(ws_connected)} feed_age={feed_age:.1f}s "
+                f"u_age={u_age:.1f}s u_snap={int(bool(u_quote and u_quote.is_snapshot))} "
+                f"bars={snap.bars_count}/{min_bars}"
+            )
             return (
                 self._emit(
                     m.DecisionEvent(
@@ -239,6 +251,7 @@ class StrategyEngine:
                         bar.ts,
                         m.DecisionStatus.REJECTED_ELIGIBILITY,
                         "FEED_STALE",
+                        detail=stale_detail,
                     )
                 ),
                 None,
@@ -1252,12 +1265,19 @@ class StrategyEngine:
         candidate. Returns `(reject_reason, spawn_ghost_on_block)` or `(None, False)`
         when accepted.
         """
-        if q is None or not q.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
+        if q is None:
+            return "OPT_QUOTE_STALE", False
+        has_live_two_way_book = bool(
+            0 < q.bid <= q.ask and q.bid_depth and q.ask_depth
+        )
+        opt_max_age = (
+            max(float(cfg.MAX_FEED_AGE_SEC), 30.0)
+            if has_live_two_way_book
+            else float(cfg.MAX_FEED_AGE_SEC)
+        )
+        if not q.is_fresh(now, opt_max_age):
             return "OPT_QUOTE_STALE", False
         if q.ltt_ms > 0:
-            has_live_two_way_book = bool(
-                0 < q.bid <= q.ask and q.bid_depth and q.ask_depth
-            )
             max_trade_age = (
                 300.0
                 if has_live_two_way_book
@@ -1514,6 +1534,25 @@ class StrategyEngine:
                     contract=b_c,
                     quote=b_q,
                 )
+            g7_detail = ""
+            if last_g7_reason == "OPT_QUOTE_STALE":
+                parts: List[str] = []
+                for cand in candidates:
+                    cq = self.md.latest_quote(cand.instrument_key)
+                    if cq is None:
+                        parts.append(f"{cand.trading_symbol}:none")
+                    else:
+                        q_age = (now - cq.ts).total_seconds()
+                        ltt_age = (
+                            (now - cq.trade_ts).total_seconds()
+                            if cq.ltt_ms > 0
+                            else 0.0
+                        )
+                        parts.append(
+                            f"{cand.trading_symbol}:age={q_age:.1f}s "
+                            f"ltt={ltt_age:.0f}s snap={int(cq.is_snapshot)}"
+                        )
+                g7_detail = "; ".join(parts)
             return (
                 self._emit(
                     m.DecisionEvent(
@@ -1523,6 +1562,7 @@ class StrategyEngine:
                         bar.ts,
                         m.DecisionStatus.REJECTED_ELIGIBILITY,
                         last_g7_reason,
+                        detail=g7_detail,
                         shadow_tags=tuple(shadow_tags),
                     )
                 ),

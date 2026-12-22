@@ -85,9 +85,17 @@ class ExecutionEngine:
 
         oid = f"PAPER_{uuid.uuid4().hex[:10].upper()}"
         tag = f"EXP_{symbol[:8]}_{now.strftime('%H%M%S')}"[:40]
+        has_two_way_book = bool(
+            0 < quote.bid <= quote.ask and quote.bid_depth and quote.ask_depth
+        )
+        max_quote_age = (
+            max(float(cfg.MAX_FEED_AGE_SEC), 30.0)
+            if has_two_way_book
+            else float(cfg.MAX_FEED_AGE_SEC)
+        )
         raw_px = (
             book_price(quote, contract, order_side, lots)
-            if quote.is_fresh(now, cfg.MAX_FEED_AGE_SEC)
+            if quote.is_fresh(now, max_quote_age)
             else None
         )
         filled_lots = lots if raw_px is not None else 0

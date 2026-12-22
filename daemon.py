@@ -1747,7 +1747,7 @@ class ExpansionDaemon:
             quote.instrument_key in self._underlying_map
             and not self.feed_paused
             and self.feed.connected
-            and 0 <= trade_age <= cfg.MAX_FEED_AGE_SEC
+            and -5.0 <= trade_age <= cfg.MAX_FEED_AGE_SEC
             and 0 < quote.bid <= quote.ask
         ):
             return
@@ -1814,7 +1814,12 @@ class ExpansionDaemon:
             )
             return False
         eff_lots = max(1, int(lots))
-        if q.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
+        opt_max_age = (
+            max(float(cfg.MAX_FEED_AGE_SEC), 30.0)
+            if (0 < q.bid <= q.ask and q.bid_depth and q.ask_depth)
+            else float(cfg.MAX_FEED_AGE_SEC)
+        )
+        if q.is_fresh(now, opt_max_age):
             while (
                 eff_lots > 1
                 and book_price(q, sig.contract, m.OrderSide.BUY, eff_lots) is None

@@ -594,6 +594,64 @@ class TestF1ToF27Hardening(unittest.TestCase):
             rows = [json.loads(ln) for ln in dec_path.read_text().splitlines() if ln.strip()]
             self.assertTrue(any(r["reason_code"] == "BAR_CLOSE_LATE" for r in rows))
 
+    def test_v44_clock_skew_and_quiet_quote_freshness(self) -> None:
+        from strategy.strategy_engine import StrategyEngine
+
+        now = datetime(2026, 12, 22, 11, 35, 0, tzinfo=clock.IST)
+        # 1) Small Upstox-ahead NTP clock skew (-1.5s) is accepted; far-future (-15s) rejected
+        q_ahead = m.Quote("NSE_EQ|S", now + timedelta(seconds=1.5), 100.0, 99.9, 100.1)
+        self.assertTrue(q_ahead.is_fresh(now, cfg.MAX_FEED_AGE_SEC))
+        q_far = m.Quote("NSE_EQ|S", now + timedelta(seconds=15.0), 100.0, 99.9, 100.1)
+        self.assertFalse(q_far.is_fresh(now, cfg.MAX_FEED_AGE_SEC))
+        q_snap = m.Quote("NSE_EQ|S", now, 100.0, 99.9, 100.1, is_snapshot=True)
+        self.assertFalse(q_snap.is_fresh(now, cfg.MAX_FEED_AGE_SEC))
+
+        # 2) Quiet underlying (18s old quote on live WS) passes FEED_STALE; 60s old fails with detail
+        with tempfile.TemporaryDirectory() as td:
+            md = MarketDataStore()
+            res = InstrumentResolver(cache_dir=Path(td))
+            se = StrategyEngine(md, res, RiskManager(), reports_dir=Path(td))
+            ukey = "NSE_EQ|QUIET"
+            bars = [
+                m.Bar(
+                    ukey, 5, now - timedelta(minutes=5 * (26 - i)),
+                    1000.0, 1005.0, 998.0, 1002.0, 1000.0,
+                )
+                for i in range(26)
+            ]
+            md.seed_bars(ukey, 5, bars)
+            bar = bars[-1]
+            prof = cfg.PROFILES["NSE_STOCK"]
+
+            md.quotes[ukey] = m.Quote(ukey, now - timedelta(seconds=18), 1002.0, 1001.5, 1002.5)
+            ev_ok, snap_ok = se._check_eligibility_gates(
+                prof, m.Lane.NSE_STOCKS, "HDFCBANK", ukey, bar, now, True, now - timedelta(seconds=1), False
+            )
+            self.assertIsNone(ev_ok)
+            self.assertIsNotNone(snap_ok)
+
+            md.quotes[ukey] = m.Quote(ukey, now - timedelta(seconds=60), 1002.0, 1001.5, 1002.5)
+            ev_bad, _ = se._check_eligibility_gates(
+                prof, m.Lane.NSE_STOCKS, "HDFCBANK", ukey, bar, now, True, now - timedelta(seconds=1), False
+            )
+            self.assertIsNotNone(ev_bad)
+            self.assertEqual(ev_bad.reason_code, "FEED_STALE")
+            self.assertIn("u_age=60.0s", ev_bad.detail)
+
+            # 3) Quiet option (18s old) with live 2-way depth passes OPT_QUOTE_STALE
+            c = m.Contract(
+                "HDFCBANK", "NSE_FO", "NSE_FO|HDFC_OPT", "HDFCBANK26DEC1000CE",
+                m.Side.CE, 1000.0, date(2026, 12, 31), 550, 0.05,
+            )
+            q_opt = m.Quote(
+                c.instrument_key, now - timedelta(seconds=18), 35.0, 34.90, 35.00,
+                bid_depth=(m.DepthLevel(34.90, 5500),),
+                ask_depth=(m.DepthLevel(35.00, 5500),),
+                vtt=500_000, delta=0.52,
+            )
+            rsn, _ = se._check_candidate_liquidity(c, q_opt, prof, "NSE_STOCK", bar, now, [])
+            self.assertIsNone(rsn)
+
 
 if __name__ == "__main__":
     unittest.main()

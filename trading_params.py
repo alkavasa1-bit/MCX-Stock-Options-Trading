@@ -146,8 +146,8 @@ MICRO_STUB_ENTRY_FRAC = 0.05
 ACCOUNT_CAPITAL_RS = 150_000.0
 # Optional ISO date ("YYYY-MM-DD") from which prior trades compound into rolling capital; "" = all history
 ACCOUNT_CAPITAL_EPOCH_DATE = ""
-# 8% of start-of-day rolling capital (auto-scales daily)
-ACCOUNT_MAX_DAILY_LOSS_PCT = 0.08
+# 30% of start-of-day rolling capital in paper data-collection mode (unlocks 6 concurrent NSE slots + full evening MCX)
+ACCOUNT_MAX_DAILY_LOSS_PCT = 0.30
 ACCOUNT_MAX_DAILY_LOSS_RS = round(ACCOUNT_CAPITAL_RS * ACCOUNT_MAX_DAILY_LOSS_PCT, 2)
 # 5m buffer before Upstox 15:20 intraday auto square-off; after 15:15 MCX unlocks full pool
 NSE_SESSION_END_HHMM = 1515
@@ -275,18 +275,18 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "capital_rs": 110_000.0,
         "min_trade_risk_rs": 100.0,
         "max_trade_risk_rs": 5_000.0,
-        # Real per-lane cap (prevents cross-lane bleed)
-        "max_daily_loss_rs": 6_000.0,
-        "day_lock_start_rs": 4_500.0,
+        # Paper data-collection caps (let setups trade freely without mid-session halts)
+        "max_daily_loss_rs": 20_000.0,
+        "day_lock_start_rs": 50_000.0,
         "day_lock_keep_pct": 0.65,
-        "daily_profit_halt_rs": 9_000.0,
+        "daily_profit_halt_rs": 100_000.0,
         "max_lots_cap": 2,
         "max_concurrent": 1,
-        "max_daily_trades": 20,
-        "consec_loss_limit": 3,
-        "consec_loss_cooldown_min": 15,
-        "post_loss_cooldown_bars": 2,
-        "post_win_cooldown_bars": 1,
+        "max_daily_trades": 50,
+        "consec_loss_limit": 5,
+        "consec_loss_cooldown_min": 5,
+        "post_loss_cooldown_bars": 0,
+        "post_win_cooldown_bars": 0,
         "dead_trade_max_bars": 8,
     },
     "NATGASMINI": {
@@ -332,17 +332,17 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         # Unlocks Rs 450-640 1-lot setups to scale up to 2 lots while FRICTION_FEE_HIGH blocks fee traps
         "min_trade_risk_rs": 450.0,
         "max_trade_risk_rs": 3_200.0,
-        "max_daily_loss_rs": 4_000.0,                      # Real per-lane cap
-        "day_lock_start_rs": 3_000.0,
+        "max_daily_loss_rs": 15_000.0,                     # Paper data-collection cap
+        "day_lock_start_rs": 50_000.0,
         "day_lock_keep_pct": 0.65,
-        "daily_profit_halt_rs": 6_000.0,
+        "daily_profit_halt_rs": 100_000.0,
         "max_lots_cap": 2,
         "max_concurrent": 1,
-        "max_daily_trades": 20,
-        "consec_loss_limit": 2,
-        "consec_loss_cooldown_min": 15,
-        "post_loss_cooldown_bars": 2,
-        "post_win_cooldown_bars": 1,
+        "max_daily_trades": 50,
+        "consec_loss_limit": 5,
+        "consec_loss_cooldown_min": 5,
+        "post_loss_cooldown_bars": 0,
+        "post_win_cooldown_bars": 0,
         "dead_trade_max_bars": 4,
     },
     "NSE_STOCK": {
@@ -368,8 +368,8 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "adx_min": 12.0,
         "adx_lunch_min": 14.0,
         "breakout_lookback": 6,
-        # Raised to 3/symbol/day after Pillar B ghost showed +Rs 5,067 missed winners
-        "max_trades_per_symbol_day": 3,
+        # Paper data-collection mode: allow up to 10 trades/symbol/day
+        "max_trades_per_symbol_day": 10,
         "min_body_ratio": 0.30,
         "min_vol_ratio": 0.70,
         "min_premium": 10.0,
@@ -395,19 +395,18 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "capital_rs": 120_000.0,
         "min_trade_risk_rs": 100.0,
         "max_trade_risk_rs": 3_500.0,
-        # Real per-lane cap (NSE cannot shut down evening MCX)
-        "max_daily_loss_rs": 7_500.0,
-        "day_lock_start_rs": 5_000.0,
+        # Paper data-collection caps (supports all 6 concurrent slots freely)
+        "max_daily_loss_rs": 30_000.0,
+        "day_lock_start_rs": 50_000.0,
         "day_lock_keep_pct": 0.65,
-        "daily_profit_halt_rs": 10_000.0,
+        "daily_profit_halt_rs": 100_000.0,
         "max_lots_cap": 2,
         "max_concurrent": 6,
-        "max_daily_trades": 24,
-        "consec_loss_limit": 2,
-        "consec_loss_cooldown_min": 15,
-        "post_loss_cooldown_bars": 2,
-        # 10m breather after a win to avoid immediate next-strike exhaustion chases
-        "post_win_cooldown_bars": 2,
+        "max_daily_trades": 60,
+        "consec_loss_limit": 5,
+        "consec_loss_cooldown_min": 5,
+        "post_loss_cooldown_bars": 0,
+        "post_win_cooldown_bars": 0,
         "dead_trade_max_bars": 6,
     },
 }

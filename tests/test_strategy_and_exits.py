@@ -111,17 +111,17 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
             },
         )
 
-        # Real lane loss caps (no placeholder 150,000)
-        self.assertEqual(cfg.PROFILES["CRUDEOIL"].max_daily_loss_rs, 6_000.0)
-        self.assertEqual(cfg.PROFILES["NATGASMINI"].max_daily_loss_rs, 4_000.0)
-        self.assertEqual(cfg.PROFILES["NSE_STOCK"].max_daily_loss_rs, 7_500.0)
+        # Paper data-collection lane loss caps
+        self.assertEqual(cfg.PROFILES["CRUDEOIL"].max_daily_loss_rs, 20_000.0)
+        self.assertEqual(cfg.PROFILES["NATGASMINI"].max_daily_loss_rs, 15_000.0)
+        self.assertEqual(cfg.PROFILES["NSE_STOCK"].max_daily_loss_rs, 30_000.0)
 
         # Windows, tick confirm, NATGASMINI risk floor, and v4.4 caps/floors
         self.assertEqual(cfg.PROFILES["CRUDEOIL"].entry_start_hhmm, 1330)
-        self.assertEqual(cfg.PROFILES["CRUDEOIL"].consec_loss_limit, 3)
+        self.assertEqual(cfg.PROFILES["CRUDEOIL"].consec_loss_limit, 5)
         self.assertEqual(cfg.PROFILES["NATGASMINI"].min_trade_risk_rs, 450.0)
         self.assertEqual(cfg.PROFILES["NSE_STOCK"].entry_start_hhmm, 930)
-        self.assertEqual(cfg.PROFILES["NSE_STOCK"].max_trades_per_symbol_day, 3)
+        self.assertEqual(cfg.PROFILES["NSE_STOCK"].max_trades_per_symbol_day, 10)
         self.assertAlmostEqual(cfg.PROFILES["NSE_STOCK"].rung1_floor_r, 0.30, places=2)
         self.assertEqual(cfg.PROFILES["NSE_STOCK"].opt_stop_confirm_ticks, 1)
 
@@ -446,7 +446,7 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
     def test_open_risk_room_split_from_realized_daily_loss(self) -> None:
         rm = RiskManager()
         now = datetime(2026, 12, 15, 10, 30, tzinfo=clock.IST)
-        prof = cfg.PROFILES["NSE_STOCK"]  # max_concurrent=2, max_daily_loss_rs=7500
+        prof = replace(cfg.PROFILES["NSE_STOCK"], max_daily_loss_rs=7_500.0)
         c1 = m.Contract(
             "RELIANCE",
             "NSE_FO",
@@ -1125,39 +1125,34 @@ class TestTradeFlowAuditFixes(unittest.TestCase):
         from execution.risk_manager import RiskManager
 
         rm = RiskManager()
-        # Base capital 150,000 -> 8% = 12,000
+        pct = float(cfg.ACCOUNT_MAX_DAILY_LOSS_PCT)
         self.assertAlmostEqual(
             rm.rolling_capital_rs(), cfg.ACCOUNT_CAPITAL_RS, places=2
         )
         self.assertAlmostEqual(
             rm.effective_account_max_daily_loss_rs(),
-            round(cfg.ACCOUNT_CAPITAL_RS * 0.08, 2),
+            round(cfg.ACCOUNT_CAPITAL_RS * pct, 2),
             places=2,
         )
 
-        # After -23,388.89 prior drawdown -> rolling capital 126,611.11 -> 8% =
-        # 10,128.89
         rm.set_prior_realized_pnl(-23_388.89)
         self.assertAlmostEqual(rm.rolling_capital_rs(), 126_611.11, places=2)
         self.assertAlmostEqual(
-            rm.effective_account_max_daily_loss_rs(), 10_128.89, places=2
+            rm.effective_account_max_daily_loss_rs(), round(126_611.11 * pct, 2), places=2
         )
 
-        # After +50,000 prior profit -> rolling capital 200,000 -> 8% = 16,000
         rm.set_prior_realized_pnl(50_000.0)
         self.assertAlmostEqual(rm.rolling_capital_rs(), 200_000.0, places=2)
         self.assertAlmostEqual(
-            rm.effective_account_max_daily_loss_rs(), 16_000.0, places=2
+            rm.effective_account_max_daily_loss_rs(), round(200_000.0 * pct, 2), places=2
         )
 
-        # Midnight day rollover folds prior day's _lane_pnl into rolling capital
-        # automatically
         rm.reset_for_day(date(2026, 12, 15))
         rm._lane_pnl["MCX_CRUDE"] = 10_000.0
         rm.reset_for_day(date(2026, 12, 16))
         self.assertAlmostEqual(rm.rolling_capital_rs(), 210_000.0, places=2)
         self.assertAlmostEqual(
-            rm.effective_account_max_daily_loss_rs(), 16_800.0, places=2
+            rm.effective_account_max_daily_loss_rs(), round(210_000.0 * pct, 2), places=2
         )
 
         # Explicit test override on cfg.ACCOUNT_MAX_DAILY_LOSS_RS is still honored

@@ -1135,7 +1135,7 @@ class TestFullExpansionPipeline(unittest.TestCase):
         )
         from dataclasses import replace
 
-        ng_capped = replace(ng_prof, max_daily_loss_rs=4_000.0)
+        ng_capped = replace(ng_prof, max_daily_loss_rs=4_000.0, consec_loss_cooldown_min=15)
         rm.record_closed_trade(t1, ng_capped)
         rm.record_closed_trade(t2, ng_capped)
         # Immediately after -> paused

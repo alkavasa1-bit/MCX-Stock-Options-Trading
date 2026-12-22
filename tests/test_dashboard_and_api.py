@@ -577,8 +577,12 @@ class TestAuditFixes(unittest.TestCase):
             self.assertFalse(hasattr(eng, "evaluate_intrabar_ignition"))
 
     def test_risk_manager_consec_loss_3rd_pause_and_multilot_charges(self) -> None:
+        from dataclasses import replace
+
         rm = RiskManager()
-        prof = cfg.PROFILES["NSE_STOCK"]  # consec_loss_limit = 2, cooldown = 15m
+        prof = replace(
+            cfg.PROFILES["NSE_STOCK"], consec_loss_limit=2, consec_loss_cooldown_min=15
+        )
         c = m.Contract(
             "INFY",
             "NSE_FO",

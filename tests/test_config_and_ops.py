@@ -29,7 +29,7 @@ import daemon as dmod
 
 ROOT = Path(__file__).resolve().parent.parent
 PKG_DIR = ROOT
-EXCLUDE_DIRS = {"_backups", "checkpoints", "__pycache__", ".git"}
+EXCLUDE_DIRS = {"_backups", "checkpoints", "__pycache__", ".git", "audit_tmp"}
 
 
 
@@ -687,7 +687,9 @@ class TestClockAndSyntaxGuards(unittest.TestCase):
         py_files = sorted(
             fp
             for fp in PKG_DIR.rglob("*.py")
-            if not any(p in fp.parts for p in (".venv", "checkpoints", "__pycache__"))
+            if not any(
+                p in fp.parts for p in (".venv", "checkpoints", "__pycache__", "audit_tmp")
+            )
         )
         self.assertGreaterEqual(len(py_files), 15)
         for fp in py_files:

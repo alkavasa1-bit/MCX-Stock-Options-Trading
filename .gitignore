@@ -34,4 +34,5 @@ CODEBASE_AUDIT_*.md
 
 # Ephemeral audit & tool clutter
 .kilo/
+audit_tmp/
 full_trading_bundle.txt

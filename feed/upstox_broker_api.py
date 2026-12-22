@@ -29,7 +29,6 @@ UPSTOX_API_HOST = (
 )
 UPSTOX_SCHEME = "https"
 
-PATH_V2_BROKERAGE = "/v2/charges/brokerage"
 PATH_V2_MARGIN = "/v2/charges/margin"
 PATH_V3_FUNDS = "/v3/user/get-funds-and-margin"
 PATH_V2_MARKET_TIMINGS = "/v2/market/timings/{date}"
@@ -154,27 +153,6 @@ class UpstoxBrokerAPI:
             return self._http_opener(req, self._timeout_sec)
         with https_urlopen(req, timeout=self._timeout_sec) as resp:
             return json.loads(resp.read().decode("utf-8"))
-
-    def get_brokerage(
-        self,
-        instrument_token: str,
-        quantity: int,
-        product: str,
-        transaction_type: str,
-        price: float,
-    ) -> Dict[str, Any]:
-        """Queries GET /v2/charges/brokerage for exact statutory charges."""
-        url = self._build_url(
-            PATH_V2_BROKERAGE,
-            {
-                "instrument_token": instrument_token,
-                "quantity": int(quantity),
-                "product": str(product).upper(),
-                "transaction_type": str(transaction_type).upper(),
-                "price": round(float(price), 4),
-            },
-        )
-        return self._request_json(url, method="GET")
 
     def post_margin(self, instruments: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Queries POST /v2/charges/margin for official broker margin requirements."""

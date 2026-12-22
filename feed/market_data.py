@@ -422,6 +422,7 @@ class _BarSeries:
     cur_oi: float = 0.0
     cur_atp: float = 0.0
     last_closed_atp: float = 0.0
+    prev_closed_atp: float = 0.0
     sess_date: Optional[date] = None
     sess_pv: float = 0.0
     sess_vol: float = 0.0
@@ -464,8 +465,10 @@ class _BarSeries:
             self.sess_vol = 0.0
             self.sess_bar_count = 0
             self.prev_vwap = 0.0
+            self.prev_closed_atp = 0.0
         else:
             self.prev_vwap = self.vwap if self.sess_vol > 0 else 0.0
+            self.prev_closed_atp = self.last_closed_atp
 
         tp = (bar.high + bar.low + bar.close) / 3.0
         vol = max(0.0, float(bar.volume))
@@ -527,6 +530,8 @@ class _BarSeries:
 
         closed: Optional[m.Bar] = None
         if self.cur_ts is None:
+            if quote.ts >= bts + timedelta(minutes=self.tf_min):
+                return None
             self.cur_ts = bts
             self.cur_o = self.cur_h = self.cur_l = self.cur_c = quote.ltp
             self.cur_v = dv
@@ -633,17 +638,18 @@ class _BarSeries:
             and b.ts.date() != cur_date
             and abs((b.ts.hour * 60 + b.ts.minute) - cur_mod) <= 15
         ]
-        if len(tod_vols) >= 2:
-            base_v = float(statistics.median(tod_vols))
+        tod_base = float(statistics.median(tod_vols)) if len(tod_vols) >= 2 else 0.0
+        local_vols = [b.volume for b in prior[-6:] if b.volume > 0]
+        local_base = float(statistics.median(local_vols)) if local_vols else 0.0
+        if tod_base > 0 and local_base > 0:
+            base_v = min(tod_base, local_base)
+        elif tod_base > 0:
+            base_v = tod_base
+        elif local_base > 0:
+            base_v = local_base
         else:
-            # Intraday fallback: median of recent 6-bar local regime (~30m on 5m)
-            # so morning opening spikes do not starve midday breakouts.
-            local_vols = [b.volume for b in prior[-6:] if b.volume > 0]
-            if local_vols:
-                base_v = float(statistics.median(local_vols))
-            else:
-                recent_20 = [b.volume for b in prior[-20:] if b.volume > 0]
-                base_v = (sum(recent_20) / len(recent_20)) if recent_20 else 0.0
+            recent_20 = [b.volume for b in prior[-20:] if b.volume > 0]
+            base_v = (sum(recent_20) / len(recent_20)) if recent_20 else 0.0
         if base_v <= 0:
             return 1.0
         return cur.volume / base_v
@@ -968,7 +974,11 @@ class MarketDataStore:
             last_bar=last_bar,
             prev_bar=prev_bar,
             vwap=live_atp if live_atp > 0 else s.vwap,
-            prev_vwap=s.prev_vwap,
+            prev_vwap=(
+                s.prev_closed_atp
+                if (closed and live_atp > 0 and s.prev_closed_atp > 0)
+                else s.prev_vwap
+            ),
             ema_fast=s.ema_fast,
             ema_slow=s.ema_slow,
             atr14=s.atr14,

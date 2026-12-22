@@ -180,15 +180,12 @@ BOOK_EVAPORATING_BID_RATIO = 0.40
 # Filter Governance: LIVE = enforce & log ghost; SHADOW = log tag without blocking; OFF = skip
 MIN_PRE_ENTRY_DRIFT_5M_ATR = 0.35
 MAX_PRE_ENTRY_IV_SPIKE_5M_PCT = 1.5
-# v4.4 Live Paper Upgrades: Exhaustion Cap (LIVE across NSE & MCX @ 3.5 ATR); Two-Stage Intrabar disabled after -Rs 23,391 bleed (7W/20L)
+# v4.4 Live Paper Upgrades: Exhaustion Cap (LIVE across NSE & MCX @ 3.5 ATR)
 MAX_ENTRY_VWAP_DIST_ATR = 3.50
 MAX_ENTRY_DAY_RANGE_POS = 0.85
-MAX_ENTRY_OPT_DRIFT_5M_R = 0.50
+MAX_ENTRY_OPT_DRIFT_5M_R = 0.85
 SPRD_TIGHT_SHADOW_100_PCT = 0.010
 SPRD_TIGHT_SHADOW_150_PCT = 0.015
-ARMED_INTRABAR_ENABLED = False
-ARMED_INTRABAR_MAX_VWAP_ATR = 3.50
-ARMED_INTRABAR_MIN_BREAK_ATR = 0.08
 
 FILTER_ACTION: Dict[str, str] = {
     # Blocks entries with collapsing top-3 bid/ask ratio (per-profile threshold)
@@ -259,7 +256,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "min_premium": 40.0,
         "max_rel_spread": 0.05,
         "max_abs_spread": 10.00,
-        "max_opt_ltt_age_sec": 20.0,
+        "max_opt_ltt_age_sec": 60.0,
         "min_depth_lots_mult": 1,
         "min_day_vol_lots": 10,
         "delta_bounds": (0.28, 0.82),
@@ -321,7 +318,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "min_premium": 8.5,
         "max_rel_spread": 0.05,
         "max_abs_spread": 1.50,
-        "max_opt_ltt_age_sec": 20.0,
+        "max_opt_ltt_age_sec": 60.0,
         "min_depth_lots_mult": 1,
         "min_day_vol_lots": 10,
         "delta_bounds": (0.28, 0.82),
@@ -372,7 +369,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "signal_timeframe_min": 5,
         "allowed_setups": (
             "PDHL_5M",
-            "DONCHIAN_5M",
             "FAILED_BO_REV",
             "EMA_PULLBACK",
             "VWAP_RECLAIM_REV",
@@ -390,7 +386,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "min_premium": 10.0,
         "max_rel_spread": 0.05,
         "max_abs_spread": 10.00,
-        "max_opt_ltt_age_sec": 20.0,
+        "max_opt_ltt_age_sec": 60.0,
         "min_depth_lots_mult": 1,
         "min_day_vol_lots": 10,
         "delta_bounds": (0.28, 0.82),

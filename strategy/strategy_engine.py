@@ -5,7 +5,7 @@ Primary entry logic FROZEN.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime
 import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -46,27 +46,15 @@ class StrategyEngine:
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         self.shadow_lab = shadow_lab
         self._seen_keys: Set[str] = set()
-        self._seen_intrabar_rejects: Set[Tuple[str, str]] = set()
-        self._armed_setups: Dict[str, Dict[str, Any]] = {}
 
     def prune_seen_keys(self, keep_date_iso: str) -> None:
         """Clears prior-day deduplication keys during daily rollover."""
         self._seen_keys = {k for k in self._seen_keys if keep_date_iso in k}
-        self._seen_intrabar_rejects = {
-            pair for pair in self._seen_intrabar_rejects if keep_date_iso in pair[0]
-        }
-        self._armed_setups = {
-            k: v
-            for k, v in self._armed_setups.items()
-            if keep_date_iso in v["bar_ts"].isoformat()
-        }
 
-    def confirm_signal_executed(self, sig_id: str, underlying_key: str = "") -> None:
+    def confirm_signal_executed(self, sig_id: str) -> None:
         """Marks a deferred signal as executed after fill succeeds."""
         if sig_id:
             self._seen_keys.add(sig_id)
-        if underlying_key:
-            self._armed_setups.pop(underlying_key, None)
 
     def _maybe_spawn_ghost(
         self,
@@ -619,35 +607,6 @@ class StrategyEngine:
                 return [], False, (reason, setup_name)
         return [], False, None
 
-    def _detect_eligible_setup(
-        self,
-        profile: cfg.AssetProfile,
-        symbol: str,
-        bar: m.Bar,
-        ref_prev: m.Bar,
-        snap: IndicatorSnapshot,
-        dh: float,
-        dl: float,
-        adx_min: Optional[float] = None,
-        sweep_dh: float = 0.0,
-        sweep_dl: float = 0.0,
-    ) -> Tuple[Optional[m.Side], str, bool, Optional[Tuple[str, str]]]:
-        matches, low_adx, disabled_match = self._detect_all_eligible_setups(
-            profile,
-            symbol,
-            bar,
-            ref_prev,
-            snap,
-            dh,
-            dl,
-            adx_min,
-            sweep_dh=sweep_dh,
-            sweep_dl=sweep_dl,
-        )
-        if matches:
-            return matches[0][0], matches[0][1], False, None
-        return None, "", low_adx, disabled_match
-
     def _check_nse_relative_strength(
         self,
         profile_key: str,
@@ -964,19 +923,6 @@ class StrategyEngine:
             defer_commit=defer_commit,
         )
 
-    def _should_emit_reject(
-        self, sig_id: str, reason_code: str, dedupe_rejects: bool
-    ) -> bool:
-        if not dedupe_rejects:
-            return True
-        key = (sig_id, reason_code)
-        if key in self._seen_intrabar_rejects:
-            return False
-        if len(self._seen_intrabar_rejects) > 2000:
-            self._seen_intrabar_rejects.clear()
-        self._seen_intrabar_rejects.add(key)
-        return True
-
     def _build_entry_telemetry(
         self,
         profile_key: str,
@@ -1279,9 +1225,12 @@ class StrategyEngine:
         if not q.is_fresh(now, opt_max_age):
             return "OPT_QUOTE_STALE", False
         if q.ltt_ms > 0:
-            max_trade_age = float(getattr(profile, "max_opt_ltt_age_sec", 20.0))
+            cfg_ltt_age = float(getattr(profile, "max_opt_ltt_age_sec", 60.0))
+            max_trade_age = (
+                cfg_ltt_age if has_live_two_way_book else min(20.0, cfg_ltt_age)
+            )
             if (now - q.trade_ts).total_seconds() > max_trade_age:
-                return "OPT_QUOTE_STALE", False
+                return "OPT_QUOTE_STALE", has_live_two_way_book
         if q.ask < profile.min_premium:
             return "LOW_PREM", False
         if (
@@ -1470,7 +1419,6 @@ class StrategyEngine:
         open_positions: Dict[str, m.Position],
         now: datetime,
         *,
-        dedupe_rejects: bool = False,
         underlying_key: str = "",
         fut_key: Optional[str] = None,
         u_drift_5m_atr: Optional[float] = None,
@@ -1482,8 +1430,6 @@ class StrategyEngine:
             symbol, profile.min_dte_trading_days, now.date()
         )
         if expiry is None:
-            if not self._should_emit_reject(sig_id, "DTE_CUTOFF", dedupe_rejects):
-                return None, None, None
             return (
                 self._emit(
                     m.DecisionEvent(
@@ -1501,8 +1447,6 @@ class StrategyEngine:
         atm, itm1 = self.resolver.resolve_strikes(symbol, bar.close, side, expiry)
         candidates = [c for c in (atm, itm1) if c is not None]
         if not candidates:
-            if not self._should_emit_reject(sig_id, "NO_CONTRACT", dedupe_rejects):
-                return None, None, None
             return (
                 self._emit(
                     m.DecisionEvent(
@@ -1528,8 +1472,6 @@ class StrategyEngine:
             candidates, profile, profile_key, bar, now, shadow_tags, atr14=snap.atr14
         )
         if chosen_contract is None or chosen_quote is None:
-            if not self._should_emit_reject(sig_id, last_g7_reason, dedupe_rejects):
-                return None, None, None
             if last_g7_blocked is not None:
                 b_rsn, b_c, b_q = last_g7_blocked
                 self._maybe_spawn_ghost(
@@ -1654,15 +1596,18 @@ class StrategyEngine:
         u_range_pos = entry_telemetry.get("u_day_range_pos")
         opt_drift_r = entry_telemetry.get("opt_drift_5m_r")
         entry_telemetry["opt_history_ready_5m"] = opt_drift_r is not None
+        is_mcx = profile.exchange == "MCX_FO"
         vwap_extended = (
-            u_vwap_dist is not None and float(u_vwap_dist) >= max_vwap_atr
+            (not is_mcx)
+            and u_vwap_dist is not None
+            and float(u_vwap_dist) >= max_vwap_atr
         )
         drift_extreme = (
             (opt_drift_r is not None and float(opt_drift_r) >= max_opt_drift_r)
             or (
                 opt_drift_r is None
                 and u_drift_5m_atr is not None
-                and float(u_drift_5m_atr) >= 1.0 * profile.sl_atr_mult
+                and float(u_drift_5m_atr) >= 1.5 * profile.sl_atr_mult
             )
         )
         side_range_pos = (
@@ -1671,14 +1616,15 @@ class StrategyEngine:
             else None
         )
         slow_grind_extreme = (
-            side_range_pos is not None
+            (not is_mcx)
+            and side_range_pos is not None
             and side_range_pos >= 0.90
             and u_vwap_dist is not None
             and (
                 float(u_vwap_dist) >= 3.2
                 or (
                     float(u_vwap_dist) >= 2.5
-                    and (opt_drift_r is None or float(opt_drift_r) >= 0.35)
+                    and (opt_drift_r is not None and float(opt_drift_r) >= 0.35)
                 )
             )
         )
@@ -1696,10 +1642,6 @@ class StrategyEngine:
             bool(vwap_extended or range_extreme),
             chosen_shadow_tags,
         ):
-            if not self._should_emit_reject(
-                sig_id, "EXHAUSTION_EXTENDED", dedupe_rejects
-            ):
-                return None, None, None
             self._maybe_spawn_ghost(
                 "EXHAUSTION_EXTENDED",
                 profile_key,
@@ -1776,10 +1718,6 @@ class StrategyEngine:
             True,
             chosen_shadow_tags,
         ):
-            if not self._should_emit_reject(
-                sig_id, "IV_SPIKE_PRE5M", dedupe_rejects
-            ):
-                return None, None, None
             self._maybe_spawn_ghost(
                 "IV_SPIKE_PRE5M",
                 profile_key,
@@ -1846,7 +1784,6 @@ class StrategyEngine:
             chosen_shadow_tags,
             open_positions,
             now,
-            dedupe_rejects,
             defer_commit=defer_commit,
         )
 
@@ -1866,7 +1803,6 @@ class StrategyEngine:
         chosen_shadow_tags: List[str],
         open_positions: Dict[str, m.Position],
         now: datetime,
-        dedupe_rejects: bool,
         defer_commit: bool = False,
     ) -> Tuple[Optional[m.DecisionEvent], Optional[m.Signal], Optional[m.RiskVerdict]]:
         buy_chg = compute_order_charges(
@@ -1879,10 +1815,6 @@ class StrategyEngine:
             sig, profile, open_positions, buy_chg + sell_chg, now
         )
         if not verdict.approved:
-            if not self._should_emit_reject(
-                sig_id, verdict.reason_code, dedupe_rejects
-            ):
-                return None, None, verdict
             self._maybe_spawn_ghost(
                 f"RISK_{verdict.reason_code}",
                 profile_key,
@@ -1916,10 +1848,6 @@ class StrategyEngine:
             and chosen_quote.abs_spread > 0
             and (chosen_quote.abs_spread / sig.opt_risk_pts) > 0.35
         ):
-            if not self._should_emit_reject(
-                sig_id, "FRICTION_SPREAD_HIGH", dedupe_rejects
-            ):
-                return None, None, verdict
             return (
                 self._emit(
                     m.DecisionEvent(
@@ -1948,10 +1876,6 @@ class StrategyEngine:
         )
         fee_frac = (verdict.est_charges_rs / total_1r_inr) if total_1r_inr > 0 else 0.0
         if fee_frac > 0.20:
-            if not self._should_emit_reject(
-                sig_id, "FRICTION_FEE_HIGH", dedupe_rejects
-            ):
-                return None, None, verdict
             return (
                 self._emit(
                     m.DecisionEvent(
@@ -1973,10 +1897,6 @@ class StrategyEngine:
                 verdict,
             )
         if (spread_frac + fee_frac) > 0.42:
-            if not self._should_emit_reject(
-                sig_id, "FRICTION_TOTAL_HIGH", dedupe_rejects
-            ):
-                return None, None, verdict
             return (
                 self._emit(
                     m.DecisionEvent(
@@ -2054,8 +1974,6 @@ class StrategyEngine:
                 else:
                     price_ran_away = True
         if price_ran_away:
-            if not self._should_emit_reject(sig_id, "PRICE_RAN_AWAY", dedupe_rejects):
-                return None, None, verdict
             self._maybe_spawn_ghost(
                 "PRICE_RAN_AWAY",
                 profile_key,
@@ -2104,348 +2022,3 @@ class StrategyEngine:
         )
         return ev, sig, verdict
 
-    def arm_from_closed_bar(
-        self,
-        profile_key: str,
-        symbol: str,
-        underlying_key: str,
-        bar: m.Bar,
-        now: datetime,
-        ws_connected: bool,
-        last_tick_ts: Optional[datetime],
-        *,
-        feed_paused: bool = False,
-    ) -> Optional[Dict[str, Any]]:
-        """Stage 1 of Two-Stage ARMED -> FIRING intrabar trigger.
-        Arms on a closed pullback/coil 5m bar that is trend-aligned and non-extended,
-        setting an exact live underlying trigger level for immediate intrabar firing.
-        """
-        self._armed_setups.pop(underlying_key, None)
-        if not bool(getattr(cfg, "ARMED_INTRABAR_ENABLED", True)):
-            return None
-        profile = cfg.PROFILES[profile_key]
-        lane = m.Lane(profile.lane)
-        elig_ev, snap = self._check_eligibility_gates(
-            profile,
-            lane,
-            symbol,
-            underlying_key,
-            bar,
-            now,
-            ws_connected,
-            last_tick_ts,
-            feed_paused,
-        )
-        if elig_ev is not None or snap is None or snap.atr14 <= 0 or snap.vwap <= 0:
-            return None
-
-        tf = profile.signal_timeframe_min
-        allowed = set(profile.allowed_setups)
-        blocked_for_sym = set(
-            getattr(cfg, "SYMBOL_BLOCKED_SETUPS", {}).get(symbol, ())
-        )
-        eff_adx_min = self._effective_adx_min(profile, now)
-        max_vwap_atr = float(cfg.ARMED_INTRABAR_MAX_VWAP_ATR)
-        min_break_atr = float(cfg.ARMED_INTRABAR_MIN_BREAK_ATR)
-        break_buf = min_break_atr * snap.atr14
-
-        armed_side: Optional[m.Side] = None
-        armed_setup = ""
-        trigger_px = 0.0
-
-        pdhl_name = f"PDHL_{tf}M"
-        if (
-            (not allowed or pdhl_name in allowed)
-            and pdhl_name not in blocked_for_sym
-            and snap.adx14 >= eff_adx_min
-        ):
-            if (
-                snap.pdh > 0
-                and snap.ema_fast > snap.ema_slow
-                and bar.close <= snap.pdh
-                and (snap.pdh - bar.close) <= 0.60 * snap.atr14
-                and bar.close >= snap.vwap
-                and ((snap.pdh - snap.vwap) / snap.atr14) <= max_vwap_atr
-            ):
-                armed_side = m.Side.CE
-                armed_setup = "INTRABAR_PDHL"
-                trigger_px = snap.pdh + break_buf
-            elif (
-                snap.pdl > 0
-                and snap.ema_fast < snap.ema_slow
-                and bar.close >= snap.pdl
-                and (bar.close - snap.pdl) <= 0.60 * snap.atr14
-                and bar.close <= snap.vwap
-                and ((snap.vwap - snap.pdl) / snap.atr14) <= max_vwap_atr
-            ):
-                armed_side = m.Side.PE
-                armed_setup = "INTRABAR_PDHL"
-                trigger_px = snap.pdl - break_buf
-
-        if (
-            armed_side is None
-            and (not allowed or "EMA_PULLBACK" in allowed)
-            and "EMA_PULLBACK" not in blocked_for_sym
-            and snap.adx14 >= eff_adx_min
-            and bar.bar_range <= 1.8 * snap.atr14
-        ):
-            if (
-                snap.ema_fast > snap.ema_slow
-                and bar.low <= max(snap.ema_fast, snap.vwap) + 0.15 * snap.atr14
-                and bar.close >= snap.vwap
-                and (bar.high + break_buf) > max(snap.ema_fast, snap.vwap)
-                and ((bar.high - snap.vwap) / snap.atr14) <= max_vwap_atr
-            ):
-                armed_side = m.Side.CE
-                armed_setup = "INTRABAR_EMA_PB"
-                trigger_px = bar.high + break_buf
-            elif (
-                snap.ema_fast < snap.ema_slow
-                and bar.high >= min(snap.ema_fast, snap.vwap) - 0.15 * snap.atr14
-                and bar.close <= snap.vwap
-                and (bar.low - break_buf) < min(snap.ema_fast, snap.vwap)
-                and ((snap.vwap - bar.low) / snap.atr14) <= max_vwap_atr
-            ):
-                armed_side = m.Side.PE
-                armed_setup = "INTRABAR_EMA_PB"
-                trigger_px = bar.low - break_buf
-
-        donchian_name = f"DONCHIAN_{tf}M"
-        if (
-            armed_side is None
-            and (not allowed or donchian_name in allowed)
-            and donchian_name not in blocked_for_sym
-            and snap.adx14 >= eff_adx_min
-        ):
-            dh, dl = self.md.donchian_levels(
-                underlying_key, tf, profile.breakout_lookback, include_latest=False
-            )
-            if (
-                snap.ema_fast > snap.ema_slow
-                and dh > 0
-                and bar.close >= snap.vwap
-                and dh > snap.vwap
-                and bar.close <= dh
-                and (dh - bar.close) <= 0.60 * snap.atr14
-                and ((dh - snap.vwap) / snap.atr14) <= max_vwap_atr
-            ):
-                armed_side = m.Side.CE
-                armed_setup = "INTRABAR_DONCHIAN"
-                trigger_px = dh + break_buf
-            elif (
-                snap.ema_fast < snap.ema_slow
-                and dl > 0
-                and bar.close <= snap.vwap
-                and dl < snap.vwap
-                and bar.close >= dl
-                and (bar.close - dl) <= 0.60 * snap.atr14
-                and ((snap.vwap - dl) / snap.atr14) <= max_vwap_atr
-            ):
-                armed_side = m.Side.PE
-                armed_setup = "INTRABAR_DONCHIAN"
-                trigger_px = dl - break_buf
-
-        if armed_side is None or trigger_px <= 0:
-            return None
-        armed = {
-            "profile_key": profile_key,
-            "symbol": symbol,
-            "underlying_key": underlying_key,
-            "side": armed_side,
-            "setup_reason": armed_setup,
-            "trigger_px": round(trigger_px, 4),
-            "bar_ts": bar.ts,
-            "expires_ts": bar.ts + timedelta(minutes=2 * tf),
-            "atr14": snap.atr14,
-            "ref_close": bar.close,
-            "snap": snap,
-        }
-        self._armed_setups[underlying_key] = armed
-        return armed
-
-    def evaluate_armed_intrabar_trigger(
-        self,
-        profile_key: str,
-        symbol: str,
-        underlying_key: str,
-        quote: m.Quote,
-        now: datetime,
-        ws_connected: bool,
-        last_tick_ts: Optional[datetime],
-        open_positions: Dict[str, m.Position],
-        *,
-        feed_paused: bool = False,
-        fut_key: Optional[str] = None,
-        defer_commit: bool = False,
-    ) -> Tuple[Optional[m.DecisionEvent], Optional[m.Signal], Optional[m.RiskVerdict]]:
-        """Stage 2 of Two-Stage ARMED -> FIRING intrabar trigger.
-        Fires immediately on live underlying ticks breaking the armed level with
-        active traded volume and non-negative 60s underlying tape delta.
-        """
-        if not bool(getattr(cfg, "ARMED_INTRABAR_ENABLED", True)):
-            return None, None, None
-        armed = self._armed_setups.get(underlying_key)
-        if armed is None:
-            return None, None, None
-        if now >= armed["expires_ts"]:
-            self._armed_setups.pop(underlying_key, None)
-            return None, None, None
-        if (
-            feed_paused
-            or not ws_connected
-            or quote.ltp <= 0
-            or not quote.is_fresh(now, cfg.MAX_FEED_AGE_SEC)
-        ):
-            return None, None, None
-        feed_age = (now - last_tick_ts).total_seconds() if last_tick_ts else 999.0
-        if feed_age > cfg.MAX_FEED_AGE_SEC:
-            return None, None, None
-
-        profile = cfg.PROFILES[profile_key]
-        lane = m.Lane(profile.lane)
-        hm = clock.hhmm(now)
-        entry_start, entry_end = clock.effective_entry_window(profile, now)
-        if hm < entry_start or hm > entry_end:
-            return None, None, None
-
-        side: m.Side = armed["side"]
-        trigger_px = float(armed["trigger_px"])
-        if side == m.Side.CE and quote.ltp < trigger_px:
-            return None, None, None
-        if side == m.Side.PE and quote.ltp > trigger_px:
-            return None, None, None
-
-        u_ms = self.md.microstructure(underlying_key, now=now)
-        trade_age_sec = (
-            (now - quote.trade_ts).total_seconds() if quote.ltt_ms > 0 else 0.0
-        )
-        fresh_ltt_trade = quote.ltq > 0 and (quote.ltt_ms == 0 or trade_age_sec <= 5.0)
-        if u_ms.ticks_seen >= 2:
-            has_trade_activity = fresh_ltt_trade and (
-                u_ms.last_trade_qty > 0 or u_ms.tape_delta_15s != 0.0
-            )
-        else:
-            has_trade_activity = fresh_ltt_trade
-        if not has_trade_activity:
-            return None, None, None
-
-        if u_ms.ticks_seen >= 2:
-            # Allow early coil ignition when 15s tape or OFI confirms breakout direction;
-            # only block when both short-window (15s) and 60s tape oppose the breakout.
-            if side == m.Side.CE:
-                short_ok = u_ms.tape_delta_15s > 0.0 or (
-                    u_ms.ofi_ready and u_ms.ofi_z >= 0.5
-                )
-                if not short_ok and u_ms.tape_delta_60s < 0.0:
-                    return None, None, None
-                if u_ms.ofi_ready and u_ms.ofi_z <= -1.0:
-                    return None, None, None
-            else:
-                short_ok = u_ms.tape_delta_15s < 0.0 or (
-                    u_ms.ofi_ready and u_ms.ofi_z <= -0.5
-                )
-                if not short_ok and u_ms.tape_delta_60s > 0.0:
-                    return None, None, None
-                if u_ms.ofi_ready and u_ms.ofi_z >= 1.0:
-                    return None, None, None
-
-        tf = max(1, profile.signal_timeframe_min)
-        bucket_ts = now.replace(
-            minute=(now.minute // tf) * tf, second=0, microsecond=0
-        )
-        ref_close = float(armed["ref_close"])
-        synth_bar = m.Bar(
-            instrument_key=underlying_key,
-            timeframe_min=tf,
-            ts=bucket_ts,
-            open=ref_close,
-            high=max(ref_close, quote.ltp),
-            low=min(ref_close, quote.ltp),
-            close=quote.ltp,
-            volume=0.0,
-        )
-        if self._check_event_blackouts(profile, lane, symbol, synth_bar, now) is not None:
-            self._armed_setups.pop(underlying_key, None)
-            return None, None, None
-
-        live_snap = self.md.snapshot(underlying_key, tf, closed=False)
-        snap: IndicatorSnapshot = (
-            live_snap
-            if (live_snap is not None and live_snap.atr14 > 0 and live_snap.vwap > 0)
-            else armed["snap"]
-        )
-        if snap.vwap > 0:
-            if side == m.Side.CE and quote.ltp <= snap.vwap:
-                return None, None, None
-            if side == m.Side.PE and quote.ltp >= snap.vwap:
-                return None, None, None
-        intrabar_shadow_tags: List[str] = []
-        if profile.exchange == "NSE_FO":
-            rs_ev = self._check_nse_relative_strength(
-                profile_key,
-                lane,
-                symbol,
-                underlying_key,
-                side,
-                synth_bar,
-                snap,
-                now,
-                shadow_tags=intrabar_shadow_tags,
-            )
-            if rs_ev is not None:
-                self._armed_setups.pop(underlying_key, None)
-                return rs_ev, None, None
-
-        ref_prev_bar = m.Bar(
-            instrument_key=underlying_key,
-            timeframe_min=tf,
-            ts=armed["bar_ts"],
-            open=ref_close,
-            high=ref_close,
-            low=ref_close,
-            close=ref_close,
-            volume=0.0,
-        )
-        drift_ev, u_drift_5m_atr = self._check_pre_entry_drift(
-            profile_key,
-            lane,
-            symbol,
-            side,
-            synth_bar,
-            ref_prev_bar,
-            snap,
-            intrabar_shadow_tags,
-            now,
-        )
-        if drift_ev is not None:
-            self._armed_setups.pop(underlying_key, None)
-            return drift_ev, None, None
-
-        sig_id = f"{lane.value}:{symbol}:{side.value}:{bucket_ts.isoformat()}"
-        if sig_id in self._seen_keys:
-            self._armed_setups.pop(underlying_key, None)
-            return None, None, None
-        ev, sig, verdict = self._finalize_entry(
-            profile_key,
-            symbol,
-            side,
-            synth_bar,
-            snap,
-            str(armed["setup_reason"]),
-            sig_id,
-            intrabar_shadow_tags,
-            open_positions,
-            now,
-            dedupe_rejects=True,
-            underlying_key=underlying_key,
-            fut_key=fut_key,
-            u_drift_5m_atr=u_drift_5m_atr,
-            defer_commit=defer_commit,
-        )
-        if (sig is not None and not defer_commit) or (
-            ev is not None
-            and ev.reason_code
-            in ("EXHAUSTION_EXTENDED", "IV_SPIKE_PRE5M", "DTE_CUTOFF", "NO_CONTRACT")
-        ):
-            self._armed_setups.pop(underlying_key, None)
-        return ev, sig, verdict

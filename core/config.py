@@ -151,7 +151,7 @@ class AssetProfile:
     min_opt_risk_pct: float = 0.08
     allowed_setups: Tuple[str, ...] = ()
     evaporating_bid_ratio: float = 0.40
-    max_opt_ltt_age_sec: float = 20.0
+    max_opt_ltt_age_sec: float = 60.0
     rung05_arm_r: float = 0.50
     rung15_arm_r: float = 1.15
     rung15_floor_r: float = 0.70
@@ -314,10 +314,6 @@ def _validate_entry_limits(pm: Any) -> None:
         raise ConfigValidationError("MAX_ENTRY_DAY_RANGE_POS must be in (0.5, 1.0]")
     if float(pm.MAX_ENTRY_OPT_DRIFT_5M_R) <= 0.0:
         raise ConfigValidationError("MAX_ENTRY_OPT_DRIFT_5M_R must be > 0")
-    if float(pm.ARMED_INTRABAR_MAX_VWAP_ATR) <= 0.0:
-        raise ConfigValidationError("ARMED_INTRABAR_MAX_VWAP_ATR must be > 0")
-    if float(pm.ARMED_INTRABAR_MIN_BREAK_ATR) < 0.0:
-        raise ConfigValidationError("ARMED_INTRABAR_MIN_BREAK_ATR must be >= 0")
     sprd_100 = float(getattr(pm, "SPRD_TIGHT_SHADOW_100_PCT", 0.010))
     sprd_150 = float(getattr(pm, "SPRD_TIGHT_SHADOW_150_PCT", 0.015))
     if not (0.0 < sprd_100 < sprd_150 <= 0.20):

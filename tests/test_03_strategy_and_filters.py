@@ -164,23 +164,14 @@ class TestV44StrategyAndFilters(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_armed_intrabar_is_disabled_in_v44(self) -> None:
+    def test_dead_armed_intrabar_path_is_pruned(self) -> None:
         md = MarketDataStore()
         res = _FakeResolver([])
         rm = RiskManager()
         eng = StrategyEngine(md, res, rm, reports_dir=self.reports_dir)
-        now = datetime(2026, 12, 22, 15, 0, 0, tzinfo=clock.IST)
-        bar = m.Bar("MCX_FO|CRUDE_FUT", 5, now - timedelta(minutes=5), 6000, 6010, 5995, 6008, 1500)
-        self.assertIsNone(
-            eng.arm_from_closed_bar("CRUDEOIL", "CRUDEOIL", "MCX_FO|CRUDE_FUT", bar, now, True, now)
-        )
-        q = _mk_quote("MCX_FO|CRUDE_FUT", 6015.0, 6014.0, 6016.0, now)
-        dec, sig, verd = eng.evaluate_armed_intrabar_trigger(
-            "CRUDEOIL", "CRUDEOIL", "MCX_FO|CRUDE_FUT", q, now, True, now, {}
-        )
-        self.assertIsNone(dec)
-        self.assertIsNone(sig)
-        self.assertIsNone(verd)
+        self.assertFalse(hasattr(eng, "arm_from_closed_bar"))
+        self.assertFalse(hasattr(eng, "evaluate_armed_intrabar_trigger"))
+        self.assertFalse(hasattr(eng, "_should_emit_reject"))
 
     def test_closed_bar_breakout_emits_signal_and_tags_tight_spread_shadow(self) -> None:
         """0->100: clean CRUDEOIL 5m Donchian breakout produces Signal + SPRD_TIGHT_SHADOW tag when spread > 1.0%."""
@@ -228,34 +219,50 @@ class TestV44StrategyAndFilters(unittest.TestCase):
         self.assertGreater(sig.opt_risk_pts, 0.0)
         self.assertLess(sig.underlying_sl, sig.underlying_price)
 
-    def test_stale_option_ltt_over_20s_rejects_contract(self) -> None:
-        """v4.4 max_opt_ltt_age_sec=20.0 must reject stale option prints as OPT_QUOTE_STALE."""
-        md = MarketDataStore()
-        u_key = "MCX_FO|CRUDE_FUT"
-        opt_key = "MCX_FO|CRUDE_6100CE"
-        start_ts = datetime(2026, 12, 22, 13, 30, 0, tzinfo=clock.IST)
-        last_bar = _seed_breakout_5m_bars(md, u_key, start_ts, base_px=6000.0, step=1.0, bar_pad=5.0, breakout_jump=12.0)
-        now = last_bar.ts + timedelta(minutes=5, seconds=3)
+    def test_option_ltt_60s_live_book_passes_35s_and_rejects_65s(self) -> None:
+        """Live two-way book passes 35s coiled print age (<=60s) and rejects 65s print age as OPT_QUOTE_STALE."""
+        for ltt_age_sec, expect_pass in ((35, True), (65, False)):
+            md = MarketDataStore()
+            u_key = "MCX_FO|CRUDE_FUT"
+            opt_key = "MCX_FO|CRUDE_6100CE"
+            start_ts = datetime(2026, 12, 22, 13, 30, 0, tzinfo=clock.IST)
+            last_bar = _seed_breakout_5m_bars(
+                md, u_key, start_ts, base_px=6000.0, step=1.0, bar_pad=5.0, breakout_jump=12.0
+            )
+            now = last_bar.ts + timedelta(minutes=5, seconds=3)
 
-        md.set_daily_levels(u_key, pdh=6100.0, pdl=5950.0, daily_close=6000.0, daily_ema20=5990.0)
-        md.on_tick(_mk_quote(u_key, last_bar.close, last_bar.close - 0.5, last_bar.close + 0.5, now))
+            md.set_daily_levels(u_key, pdh=6100.0, pdl=5950.0, daily_close=6000.0, daily_ema20=5990.0)
+            md.on_tick(
+                _mk_quote(
+                    u_key,
+                    last_bar.close,
+                    last_bar.close - 0.5,
+                    last_bar.close + 0.5,
+                    now,
+                    session_high=last_bar.close + 25.0,
+                    session_low=5990.0,
+                )
+            )
 
-        c = _mk_contract("CRUDEOIL", opt_key, strike=6050.0, lot_size=100)
-        stale_ltt = int((now - timedelta(seconds=35)).timestamp() * 1000)
-        opt_q = _mk_quote(opt_key, 150.0, 149.5, 150.5, now, ltt_ms=stale_ltt)
-        md.on_tick(opt_q)
+            c = _mk_contract("CRUDEOIL", opt_key, strike=6050.0, lot_size=100)
+            ltt_ms = int((now - timedelta(seconds=ltt_age_sec)).timestamp() * 1000)
+            opt_q = _mk_quote(opt_key, 150.0, 149.5, 150.5, now, ltt_ms=ltt_ms)
+            md.on_tick(opt_q)
 
-        rm = RiskManager()
-        rm.reset_for_day(now.date())
-        eng = StrategyEngine(md, _FakeResolver([c]), rm, reports_dir=self.reports_dir)
-        dec, sig, _verd = eng.evaluate_bar_close(
-            "CRUDEOIL", "CRUDEOIL", u_key, last_bar, now, True, now, {}
-        )
-        self.assertIsNotNone(dec)
-        self.assertIsNone(sig)
-        self.assertEqual(dec.status, m.DecisionStatus.REJECTED_ELIGIBILITY)
-        self.assertEqual(dec.reason_code, "OPT_QUOTE_STALE")
-        self.assertIn("ltt=35s", dec.detail)
+            rm = RiskManager()
+            rm.reset_for_day(now.date())
+            eng = StrategyEngine(md, _FakeResolver([c]), rm, reports_dir=self.reports_dir)
+            dec, sig, _verd = eng.evaluate_bar_close(
+                "CRUDEOIL", "CRUDEOIL", u_key, last_bar, now, True, now, {}
+            )
+            self.assertIsNotNone(dec)
+            if expect_pass:
+                self.assertIsNotNone(sig, f"Expected 35s live-book print to pass, got {dec}")
+            else:
+                self.assertIsNone(sig)
+                self.assertEqual(dec.status, m.DecisionStatus.REJECTED_ELIGIBILITY)
+                self.assertEqual(dec.reason_code, "OPT_QUOTE_STALE")
+                self.assertIn("ltt=65s", dec.detail)
 
     def test_evaporating_bid_blocks_crude_live_but_off_on_natgas(self) -> None:
         """CRUDEOIL has EVAPORATING_BID=LIVE (blocks); NATGASMINI has EVAPORATING_BID=OFF (passes)."""
@@ -308,8 +315,8 @@ class TestV44StrategyAndFilters(unittest.TestCase):
                 self.assertIsNotNone(sig, f"NATGASMINI should not block on EVAPORATING_BID, got {dec}")
 
     def test_exhaustion_extended_allows_zero_chase_trend_but_blocks_blowoff_chase(self) -> None:
-        """v4.4 Phase 2: day-range high (>=0.85) with moderate VWAP (<2.5 ATR) passes on 0R opt drift, blocks on >=0.50R chase."""
-        for spike_5m, expect_blocked in ((0.0, False), (25.0, True)):
+        """Day-range high (>=0.85) passes on 0R opt drift and fresh strike (None), blocks on >=0.85R blowoff chase."""
+        for spike_5m, expect_blocked in ((None, False), (0.0, False), (35.0, True)):
             md = MarketDataStore()
             u_key = "MCX_FO|CRUDE_FUT"
             opt_key = "MCX_FO|CRUDE_6200CE"
@@ -319,7 +326,7 @@ class TestV44StrategyAndFilters(unittest.TestCase):
             )
             now = last_bar.ts + timedelta(minutes=5, seconds=2)
             md.set_daily_levels(u_key, pdh=6100.0, pdl=5950.0, daily_close=6000.0, daily_ema20=5990.0)
-            # Day-range position >= 0.95 (making new highs) while VWAP dist is ~1.8 ATR (< 2.5)
+            # Day-range position >= 0.95 (making new highs) while VWAP dist is ~1.8 ATR (< 3.5)
             md.on_tick(
                 _mk_quote(
                     u_key,
@@ -333,9 +340,16 @@ class TestV44StrategyAndFilters(unittest.TestCase):
             )
 
             c = _mk_contract("CRUDEOIL", opt_key, strike=6050.0, lot_size=100)
-            md.on_tick(
-                _mk_quote(opt_key, 150.0 - spike_5m, 149.5 - spike_5m, 150.5 - spike_5m, now - timedelta(minutes=5))
-            )
+            if spike_5m is not None:
+                md.on_tick(
+                    _mk_quote(
+                        opt_key,
+                        150.0 - spike_5m,
+                        149.5 - spike_5m,
+                        150.5 - spike_5m,
+                        now - timedelta(minutes=5),
+                    )
+                )
             md.on_tick(_mk_quote(opt_key, 150.0, 149.5, 150.5, now, bid_qty=800, ask_qty=800, delta=0.50))
 
             rm = RiskManager()
@@ -348,7 +362,55 @@ class TestV44StrategyAndFilters(unittest.TestCase):
                 self.assertIsNone(sig, "Expected EXHAUSTION_EXTENDED blowoff chase block")
                 self.assertEqual(dec.reason_code, "EXHAUSTION_EXTENDED")
             else:
-                self.assertIsNotNone(sig, f"Expected zero-chase trend day to pass, got {dec}")
+                self.assertIsNotNone(sig, f"Expected spike_5m={spike_5m} trend day to pass, got {dec}")
+
+    def test_mcx_trend_day_high_vwap_dist_passes_without_5m_chase_while_nse_blocks(self) -> None:
+        """MCX ignores lagging 09:00-anchored full-day VWAP distance (>3.5 ATR) when 5m chase < 0.85R; NSE still blocks."""
+        for pk, sym, exch, u_key, opt_key, start_hr, lot, expect_pass in (
+            ("CRUDEOIL", "CRUDEOIL", "MCX_FO", "MCX_FO|CRUDE_FUT", "MCX_FO|CRUDE_6200CE", 13, 100, True),
+            ("NSE_STOCK", "RELIANCE", "NSE_FO", "NSE_EQ|REL", "NSE_FO|REL_1500CE", 9, 500, False),
+        ):
+            md = MarketDataStore()
+            start_ts = datetime(2026, 12, 22, start_hr, 30, 0, tzinfo=clock.IST)
+            # Strong steady trend: 28 bars rising 2.0/bar pushes close > 4.5 ATR above session VWAP
+            last_bar = _seed_breakout_5m_bars(
+                md, u_key, start_ts, base_px=6000.0 if exch == "MCX_FO" else 1500.0,
+                step=3.0 if exch == "MCX_FO" else 1.5,
+                bar_pad=2.0 if exch == "MCX_FO" else 1.0,
+                breakout_jump=10.0 if exch == "MCX_FO" else 5.0,
+            )
+            now = last_bar.ts + timedelta(minutes=5, seconds=2)
+            base_lo = 5995.0 if exch == "MCX_FO" else 1495.0
+            # For NSE_STOCK (where DONCHIAN_5M is disabled), set pdh just below breakout close so PDHL_5M triggers
+            pdh_val = (last_bar.close + 50) if exch == "MCX_FO" else (last_bar.close - 2.0)
+            md.set_daily_levels(u_key, pdh=pdh_val, pdl=base_lo, daily_close=base_lo, daily_ema20=base_lo)
+            md.on_tick(
+                _mk_quote(
+                    u_key,
+                    last_bar.close,
+                    last_bar.close - 0.5,
+                    last_bar.close + 0.5,
+                    now,
+                    atp=base_lo + 10.0,  # lagging full-day ATP/VWAP -> vwap_atr >> 3.5
+                    session_high=last_bar.close + 0.5,
+                    session_low=base_lo,
+                )
+            )
+            c = _mk_contract(sym, opt_key, strike=round(last_bar.close), lot_size=lot, exchange=exch)
+            opt_px = 150.0 if exch == "MCX_FO" else 40.0
+            # Modest 5m option drift (~0.2R, well below 0.85R blowoff cap)
+            md.on_tick(_mk_quote(opt_key, opt_px - 2.0, opt_px - 2.5, opt_px - 1.5, now - timedelta(minutes=5), bid_qty=5000, ask_qty=5000, vtt=50000))
+            md.on_tick(_mk_quote(opt_key, opt_px, opt_px - 0.5, opt_px + 0.5, now, bid_qty=5000, ask_qty=5000, vtt=50000, delta=0.50))
+
+            rm = RiskManager()
+            rm.reset_for_day(now.date())
+            eng = StrategyEngine(md, _FakeResolver([c]), rm, reports_dir=self.reports_dir)
+            dec, sig, _verd = eng.evaluate_bar_close(pk, sym, u_key, last_bar, now, True, now, {})
+            if expect_pass:
+                self.assertIsNotNone(sig, f"Expected {pk} smooth trend with lagging VWAP to pass, got {dec}")
+            else:
+                self.assertIsNone(sig, f"Expected {pk} extended VWAP to remain blocked")
+                self.assertEqual(dec.reason_code, "EXHAUSTION_EXTENDED")
 
     def test_outside_entry_window_rejected(self) -> None:
         md = MarketDataStore()

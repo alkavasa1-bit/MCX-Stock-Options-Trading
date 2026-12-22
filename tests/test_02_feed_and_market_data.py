@@ -68,7 +68,8 @@ class TestV3FeedClient(unittest.TestCase):
         client = UpstoxV3FeedClient(q)
 
         t1_ms = int(datetime(2026, 12, 22, 14, 0, 0, tzinfo=clock.IST).timestamp() * 1000)
-        t2_ms = t1_ms + 25_000
+        t2_ms = t1_ms + 3_000
+        t3_ms = t1_ms + 9_000
 
         def _build_frame(ts_ms: int, feed_type: int) -> bytes:
             fr = pb2.FeedResponse()
@@ -91,6 +92,38 @@ class TestV3FeedClient(unittest.TestCase):
         self.assertEqual(client.deduped_quotes, 1)
         self.assertIsNotNone(client.last_tick_ts)
         self.assertGreater(client.last_tick_ts, first_ts)
+
+        out3 = client.decode_protobuf_frame(_build_frame(t3_ms, pb2.live_feed))
+        self.assertEqual(len(out3), 1)
+        self.assertFalse(out3[0].is_snapshot)
+
+    def test_snapshot_to_live_identical_quote_not_deduped(self) -> None:
+        """Snapshot-Lock Dedup regression: first live_feed matching initial snapshot must emit."""
+        pb2 = _load_pb2_readonly()
+        q: asyncio.Queue = asyncio.Queue()
+        client = UpstoxV3FeedClient(q)
+
+        t1_ms = int(datetime(2026, 12, 22, 14, 0, 0, tzinfo=clock.IST).timestamp() * 1000)
+        t2_ms = t1_ms + 2_000
+
+        def _build_frame(ts_ms: int, feed_type: int) -> bytes:
+            fr = pb2.FeedResponse()
+            fr.type = feed_type
+            fr.currentTs = ts_ms
+            fd = fr.feeds["MCX_FO|55555"]
+            ltpc = fd.fullFeed.marketFF.ltpc
+            ltpc.ltp = 200.0
+            ltpc.ltt = t1_ms
+            ltpc.cp = 198.0
+            return fr.SerializeToString()
+
+        snap_out = client.decode_protobuf_frame(_build_frame(t1_ms, pb2.initial_feed))
+        self.assertEqual(len(snap_out), 1)
+        self.assertTrue(snap_out[0].is_snapshot)
+
+        live_out = client.decode_protobuf_frame(_build_frame(t2_ms, pb2.live_feed))
+        self.assertEqual(len(live_out), 1)
+        self.assertFalse(live_out[0].is_snapshot)
 
     def test_market_info_segment_status_callback(self) -> None:
         pb2 = _load_pb2_readonly()
@@ -224,6 +257,47 @@ class TestMarketDataStore(unittest.TestCase):
         self.assertEqual(classify_oi_regime(-5.0, 200), "SHORT_BUILDUP")
         self.assertEqual(classify_oi_regime(5.0, -200), "SHORT_COVERING")
         self.assertEqual(classify_oi_regime(-5.0, -200), "LONG_UNWINDING")
+
+    def test_vol_ratio_uses_min_of_tod_and_local_regime(self) -> None:
+        """Prior-day TOD spike must not starve a genuine 2x local intraday breakout."""
+        md = MarketDataStore()
+        ser = md.ensure_series("MCX_FO|FUT", 5)
+        for day_offset in (2, 1):
+            base = datetime(2026, 12, 22 - day_offset, 14, 0, 0, tzinfo=clock.IST)
+            ser.ingest_closed_bar(m.Bar("MCX_FO|FUT", 5, base, 6000, 6010, 5995, 6005, 8000))
+        today = datetime(2026, 12, 22, 13, 30, 0, tzinfo=clock.IST)
+        for i in range(6):
+            ser.ingest_closed_bar(
+                m.Bar("MCX_FO|FUT", 5, today + timedelta(minutes=5 * i), 6000, 6005, 5998, 6002, 500)
+            )
+        ser.ingest_closed_bar(
+            m.Bar("MCX_FO|FUT", 5, datetime(2026, 12, 22, 14, 0, 0, tzinfo=clock.IST), 6002, 6020, 6001, 6018, 1000)
+        )
+        self.assertAlmostEqual(ser.vol_ratio, 2.0, places=2)
+
+    def test_stale_ltt_tick_does_not_open_expired_bucket(self) -> None:
+        """A tick whose trade_ts is in an already-elapsed bucket must not open a stale cur_ts."""
+        md = MarketDataStore()
+        ser = md.ensure_series("MCX_FO|FUT", 5)
+        now = datetime(2026, 12, 22, 14, 10, 5, tzinfo=clock.IST)
+        old_ltt_ms = int(datetime(2026, 12, 22, 14, 4, 50, tzinfo=clock.IST).timestamp() * 1000)
+        q = _mk_quote(ikey="MCX_FO|FUT", ltp=6000.0, vtt=100, ts=now, ltt_ms=old_ltt_ms)
+        self.assertIsNone(ser.update_from_tick(q, 10))
+        self.assertIsNone(ser.cur_ts)
+
+    def test_closed_snapshot_prev_vwap_uses_prev_closed_atp_parity(self) -> None:
+        """Closed snapshot vwap and prev_vwap must both come from exchange ATP series."""
+        md = MarketDataStore()
+        md.ensure_series("MCX_FO|FUT", 5)
+        t1 = datetime(2026, 12, 22, 14, 0, 10, tzinfo=clock.IST)
+        t2 = datetime(2026, 12, 22, 14, 5, 10, tzinfo=clock.IST)
+        t3 = datetime(2026, 12, 22, 14, 10, 10, tzinfo=clock.IST)
+        md.on_tick(_mk_quote(ikey="MCX_FO|FUT", ltp=6000.0, atp=5990.0, vtt=100, ts=t1))
+        md.on_tick(_mk_quote(ikey="MCX_FO|FUT", ltp=6005.0, atp=5995.0, vtt=200, ts=t2))
+        md.on_tick(_mk_quote(ikey="MCX_FO|FUT", ltp=6010.0, atp=6002.0, vtt=300, ts=t3))
+        snap = md.snapshot("MCX_FO|FUT", 5, closed=True)
+        self.assertAlmostEqual(snap.vwap, 5995.0, places=2)
+        self.assertAlmostEqual(snap.prev_vwap, 5990.0, places=2)
 
 
 class TestBrokerApiCandleFetcherAndResolver(unittest.TestCase):

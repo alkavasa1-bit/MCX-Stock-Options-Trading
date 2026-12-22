@@ -579,7 +579,12 @@ class UpstoxV3FeedClient:
             session_high=float(fields.get("session_high", 0.0)),
             session_low=float(fields.get("session_low", 0.0)),
         )
-        if prev is None or not quote.same_market_state(prev):
+        if (
+            prev is None
+            or (prev.is_snapshot and not quote.is_snapshot)
+            or (not quote.is_snapshot and (quote.ts - prev.ts).total_seconds() >= 8.0)
+            or not quote.same_market_state(prev)
+        ):
             self._previous[ikey] = quote
             return quote
         self.deduped_quotes += 1

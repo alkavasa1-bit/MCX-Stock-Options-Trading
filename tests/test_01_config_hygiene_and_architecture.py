@@ -64,7 +64,8 @@ class TestV44ConfigAndValidators(unittest.TestCase):
         self.assertEqual(cfg.STRATEGY_VERSION, "v4.4")
         self.assertTrue(cfg.PAPER_ONLY_LOCK)
         self.assertEqual(cfg.EXECUTION_MODE, "PAPER")
-        self.assertFalse(cfg.ARMED_INTRABAR_ENABLED)
+        self.assertFalse(hasattr(tp, "ARMED_INTRABAR_ENABLED"))
+        self.assertAlmostEqual(cfg.MAX_ENTRY_OPT_DRIFT_5M_R, 0.85)
         self.assertAlmostEqual(cfg.SPRD_TIGHT_SHADOW_100_PCT, 0.010)
         self.assertAlmostEqual(cfg.SPRD_TIGHT_SHADOW_150_PCT, 0.015)
 
@@ -72,7 +73,7 @@ class TestV44ConfigAndValidators(unittest.TestCase):
             self.assertTrue(prof.paper_only, f"{pk} must remain paper_only")
             self.assertEqual(prof.post_loss_cooldown_bars, 1, f"{pk} post-loss cooldown")
             self.assertEqual(prof.post_win_cooldown_bars, 0, f"{pk} post-win cooldown")
-            self.assertEqual(prof.max_opt_ltt_age_sec, 20.0, f"{pk} max_opt_ltt_age_sec")
+            self.assertEqual(prof.max_opt_ltt_age_sec, 60.0, f"{pk} max_opt_ltt_age_sec")
             self.assertEqual(prof.signal_timeframe_min, 5, f"{pk} signal_timeframe_min")
 
         # Validate filter governance modes

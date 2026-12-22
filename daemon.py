@@ -2117,21 +2117,6 @@ class ExpansionDaemon:
                     ),
                 )
             )
-            arm_grace_sec = min(120.0, float(bar.timeframe_min) * 30.0)
-            if (
-                close_age <= arm_grace_sec
-                and bool(getattr(cfg, "ARMED_INTRABAR_ENABLED", True))
-            ):
-                self.strategy.arm_from_closed_bar(
-                    profile_key=prof_key,
-                    symbol=sym,
-                    underlying_key=bar.instrument_key,
-                    bar=bar,
-                    now=now,
-                    ws_connected=self.feed.connected,
-                    last_tick_ts=self.feed.last_tick_ts,
-                    feed_paused=self.feed_paused,
-                )
             return
 
         ev, sig, verdict = self.strategy.evaluate_bar_close(
@@ -2148,33 +2133,12 @@ class ExpansionDaemon:
             defer_commit=True,
         )
         if sig is None or verdict is None or not verdict.approved:
-            if (
-                sig is None
-                and (
-                    ev is None
-                    or ev.reason_code
-                    in ("NO_TRIGGER", "SETUP_DISABLED", "SYMBOL_SETUP_BLOCKED")
-                )
-                and bool(getattr(cfg, "ARMED_INTRABAR_ENABLED", True))
-            ):
-                self.strategy.arm_from_closed_bar(
-                    profile_key=prof_key,
-                    symbol=sym,
-                    underlying_key=bar.instrument_key,
-                    bar=bar,
-                    now=now,
-                    ws_connected=self.feed.connected,
-                    last_tick_ts=self.feed.last_tick_ts,
-                    feed_paused=self.feed_paused,
-                )
             return
         filled = self._execute_immediate_paper_entry(
             sig, prof, verdict.lots, now, sub_to_add, fill_mode="IMMEDIATE"
         )
         if filled:
-            self.strategy.confirm_signal_executed(
-                sig.signal_id, underlying_key=bar.instrument_key
-            )
+            self.strategy.confirm_signal_executed(sig.signal_id)
 
     async def _tick_router(self) -> None:
         while not self._stop_event.is_set():
@@ -2202,44 +2166,6 @@ class ExpansionDaemon:
                     for bar in closed_bars:
                         if bar.instrument_key in self._underlying_map:
                             self._handle_closed_underlying_bar(bar, now, sub_to_add)
-                    if (
-                        quote.instrument_key in self._underlying_map
-                        and bool(getattr(cfg, "ARMED_INTRABAR_ENABLED", True))
-                    ):
-                        ib_prof_key, ib_sym = self._underlying_map[quote.instrument_key]
-                        _ev_ib, sig_ib, verdict_ib = (
-                            self.strategy.evaluate_armed_intrabar_trigger(
-                                profile_key=ib_prof_key,
-                                symbol=ib_sym,
-                                underlying_key=quote.instrument_key,
-                                quote=quote,
-                                now=now,
-                                ws_connected=self.feed.connected,
-                                last_tick_ts=self.feed.last_tick_ts,
-                                open_positions=self.positions.open_positions,
-                                feed_paused=self.feed_paused,
-                                fut_key=self._symbol_to_futkey.get(ib_sym),
-                                defer_commit=True,
-                            )
-                        )
-                        if (
-                            sig_ib is not None
-                            and verdict_ib is not None
-                            and verdict_ib.approved
-                        ):
-                            filled_ib = self._execute_immediate_paper_entry(
-                                sig_ib,
-                                cfg.PROFILES[ib_prof_key],
-                                verdict_ib.lots,
-                                now,
-                                sub_to_add,
-                                fill_mode="IMMEDIATE_INTRABAR",
-                            )
-                            if filled_ib:
-                                self.strategy.confirm_signal_executed(
-                                    sig_ib.signal_id,
-                                    underlying_key=quote.instrument_key,
-                                )
 
                 if self._dashboard_notify is not None:
                     now_m = time.monotonic()
@@ -2437,18 +2363,19 @@ class ExpansionDaemon:
                 )
                 sub_to_add: List[str] = []
                 with self._state_lock:
-                    if market_active and self.feed.connected and not self.feed_paused:
+                    if market_active:
                         flushed_bars = self.md.flush_completed_bars(
                             now, timeframes=(5, 15)
                         )
                         if flushed_bars:
                             if any(b.timeframe_min == 5 for b in flushed_bars):
                                 self._evaluate_5m_clock_guards(now)
-                            for bar in flushed_bars:
-                                if bar.instrument_key in self._underlying_map:
-                                    self._handle_closed_underlying_bar(
-                                        bar, now, sub_to_add
-                                    )
+                            if self.feed.connected and not self.feed_paused:
+                                for bar in flushed_bars:
+                                    if bar.instrument_key in self._underlying_map:
+                                        self._handle_closed_underlying_bar(
+                                            bar, now, sub_to_add
+                                        )
                     self._run_watchdog_clock_exits(now, today_iso, hm)
                     has_active_work = bool(
                         self.positions.open_positions

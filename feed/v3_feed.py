@@ -99,11 +99,13 @@ class UpstoxV3FeedClient:
         env_path: Optional[Path] = None,
         on_alert: Optional[Callable[[str, str, str], None]] = None,
         priority_keys_fn: Optional[Callable[[], Set[str]]] = None,
+        on_market_info: Optional[Callable[[Dict[str, str], datetime], None]] = None,
     ) -> None:
         self.tick_queue = tick_queue
         self.env_path = env_path or cfg.ENV_FILE_PATH
         self._on_alert = on_alert
         self._priority_keys_fn = priority_keys_fn
+        self._on_market_info = on_market_info
         self._pb2 = _load_pb2_readonly()
         self._subscribed: Set[str] = set()
         self._needs_snapshot_keys: Set[str] = set()
@@ -122,6 +124,8 @@ class UpstoxV3FeedClient:
         self.reconnect_count: int = 0
         self.dropped_ticks: int = 0
         self.out_of_order_frames: int = 0
+        self.segment_status: Dict[str, str] = {}
+        self.last_market_info_ts: Optional[datetime] = None
         self._last_queue_alert_mono: float = 0.0
         self._last_token_alert_mono: float = 0.0
 
@@ -241,13 +245,17 @@ class UpstoxV3FeedClient:
                 )
             room = max(0, self._max_subscriptions - len(self._subscribed))
             if len(new_keys) > room:
+                prio_new = [k for k in new_keys if k in priority_keys]
+                other_new = [k for k in new_keys if k not in priority_keys]
+                ordered_new = prio_new + other_new
                 log.warning(
-                    "WS subscription cap (%d): truncating %d -> %d new keys",
+                    "WS subscription cap (%d): truncating %d -> %d new keys (priority_kept=%d)",
                     self._max_subscriptions,
                     len(new_keys),
                     room,
+                    min(len(prio_new), room),
                 )
-                new_keys = new_keys[:room]
+                new_keys = ordered_new[:room]
             if not new_keys:
                 return
         self._subscribed.update(new_keys)
@@ -308,11 +316,38 @@ class UpstoxV3FeedClient:
             "last_disconnect_ts": self.last_disconnect_ts.isoformat()
             if self.last_disconnect_ts
             else None,
+            "segment_status": dict(self.segment_status),
         }
+
+    def _update_market_info(self, feed_resp: Any, frame_ts: datetime) -> None:
+        if not feed_resp.HasField("marketInfo"):
+            return
+        raw_seg = getattr(feed_resp.marketInfo, "segmentStatus", None)
+        if not raw_seg:
+            return
+        parsed: Dict[str, str] = {}
+        enum_cls = getattr(self._pb2, "MarketStatus", None)
+        for seg, status_val in raw_seg.items():
+            if enum_cls is not None:
+                try:
+                    status_name = enum_cls.Name(int(status_val))
+                except Exception:
+                    status_name = str(status_val)
+            else:
+                status_name = str(status_val)
+            parsed[str(seg)] = status_name
+        if parsed:
+            self.segment_status.update(parsed)
+            self.last_market_info_ts = frame_ts
+            if self._on_market_info is not None:
+                try:
+                    self._on_market_info(dict(self.segment_status), frame_ts)
+                except Exception as exc:
+                    log.debug("marketInfo callback failed: %s", exc)
 
     def decode_protobuf_frame(self, raw_bytes: bytes) -> List[m.Quote]:
         """Decodes binary Upstox V3 FeedResponse into normalized Quote objects (drops
-        out-of-order ticks).
+        out-of-order ticks) and captures WS marketInfo.segmentStatus updates.
         """
         if self._pb2 is None:
             return []
@@ -327,6 +362,7 @@ class UpstoxV3FeedClient:
             if feed_resp.currentTs
             else now_ist()
         )
+        self._update_market_info(feed_resp, frame_ts)
         quotes: List[m.Quote] = []
 
         is_snapshot = feed_resp.type == self._pb2.initial_feed

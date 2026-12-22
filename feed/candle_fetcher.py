@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime, timedelta
 import json
 import logging
 import secrets
+import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional
 import urllib.error
 import urllib.parse
 
@@ -21,6 +23,53 @@ log = logging.getLogger("feed.candle_fetcher")
 _SYS_RNG = secrets.SystemRandom()
 
 
+class _CandleRateLimiter:
+    """Thread-safe pacing guard keeping candle REST calls well below Upstox's
+    50 req/sec and 2,000 req / 30 min standard API caps.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_per_sec: int = 15,
+        max_per_30m: int = 1500,
+    ) -> None:
+        self._max_per_sec = max(1, int(max_per_sec))
+        self._max_per_30m = max(1, int(max_per_30m))
+        self._lock = threading.Lock()
+        self._sec_ts: Deque[float] = deque()
+        self._win_ts: Deque[float] = deque()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._sec_ts.clear()
+            self._win_ts.clear()
+
+    def acquire(self) -> bool:
+        """Waits for per-second pacing if needed. Returns False if 30-min budget is
+        exhausted so callers abort cleanly instead of breaching Upstox quotas.
+        """
+        while True:
+            sleep_for = 0.0
+            with self._lock:
+                now = time.monotonic()
+                while self._win_ts and (now - self._win_ts[0]) >= 1800.0:
+                    self._win_ts.popleft()
+                if len(self._win_ts) >= self._max_per_30m:
+                    return False
+                while self._sec_ts and (now - self._sec_ts[0]) >= 1.0:
+                    self._sec_ts.popleft()
+                if len(self._sec_ts) < self._max_per_sec:
+                    self._sec_ts.append(now)
+                    self._win_ts.append(now)
+                    return True
+                sleep_for = max(0.02, 1.0 - (now - self._sec_ts[0]))
+            time.sleep(sleep_for)
+
+
+_RATE_LIMITER = _CandleRateLimiter(max_per_sec=15, max_per_30m=1500)
+
+
 def fetch_v3_candles(
     instrument_key: str,
     unit: str,
@@ -30,7 +79,7 @@ def fetch_v3_candles(
     on_alert: Optional[Callable[[str, str, str], None]] = None,
 ) -> List[m.Bar]:
     """Read-only Upstox V3 historical + intraday candle seeder with HTTP 429 exponential
-    backoff.
+    backoff, per-second/30-min rate-limit pacing, and daily-unit intraday skip.
     """
     token = read_access_token_readonly()
     headers = {
@@ -45,10 +94,21 @@ def fetch_v3_candles(
 
     urls = [
         f"https://api.upstox.com/v3/historical-candle/{ek}/{unit}/{interval}/{to_dt.isoformat()}/{from_dt.isoformat()}",
-        f"https://api.upstox.com/v3/historical-candle/intraday/{ek}/{unit}/{interval}",
     ]
+    if str(unit).lower() != "days":
+        urls.append(
+            f"https://api.upstox.com/v3/historical-candle/intraday/{ek}/{unit}/{interval}"
+        )
     for url in urls:
         for attempt in range(3):
+            if not _RATE_LIMITER.acquire():
+                log.warning(
+                    "Candle seed 30-min REST budget exhausted; skipping %s (%s %s)",
+                    instrument_key,
+                    unit,
+                    interval,
+                )
+                return []
             try:
                 req = https_request(url, headers=headers)
                 with https_urlopen(req, timeout=15) as resp:

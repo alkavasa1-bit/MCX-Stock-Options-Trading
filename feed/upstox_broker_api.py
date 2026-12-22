@@ -47,6 +47,16 @@ class LiveDataUnavailableError(RuntimeError):
     """
 
 
+class BrokerForbiddenError(RuntimeError):
+    """Raised when an Upstox REST endpoint returns HTTP 403 Forbidden so callers can
+    circuit-break without repeating forbidden requests.
+    """
+
+    def __init__(self, message: str, *, status_code: int = 403) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code)
+
+
 def is_funds_maintenance_window(now: Optional[datetime] = None) -> bool:
     """Returns True during Upstox's daily 00:00-05:30 IST settlement/maintenance window
     (HTTP 423).
@@ -225,18 +235,41 @@ class UpstoxBrokerAPI:
 
     def get_market_timings(self, date_iso: str) -> Dict[str, Any]:
         """Queries GET /v2/market/timings/{date} for official exchange session windows.
+        Raises BrokerForbiddenError cleanly on HTTP 403 so callers can circuit-break.
         """
         path = PATH_V2_MARKET_TIMINGS.format(
             date=urllib.parse.quote(str(date_iso), safe="")
         )
-        return self._request_json(self._build_url(path), method="GET")
+        try:
+            return self._request_json(self._build_url(path), method="GET")
+        except urllib.error.HTTPError as exc:
+            try:
+                if exc.code == 403:
+                    raise BrokerForbiddenError(
+                        f"HTTP 403 Forbidden on {path}", status_code=403
+                    ) from exc
+                raise
+            finally:
+                exc.close()
 
     def get_market_status(self, exchange: str) -> Dict[str, Any]:
-        """Queries GET /v2/market/status/{exchange} (e.g. NSE, NFO, MCX)."""
+        """Queries GET /v2/market/status/{exchange} (e.g. NSE, NFO, MCX).
+        Raises BrokerForbiddenError cleanly on HTTP 403 so callers can circuit-break.
+        """
         path = PATH_V2_MARKET_STATUS.format(
             exchange=urllib.parse.quote(str(exchange).upper(), safe="")
         )
-        return self._request_json(self._build_url(path), method="GET")
+        try:
+            return self._request_json(self._build_url(path), method="GET")
+        except urllib.error.HTTPError as exc:
+            try:
+                if exc.code == 403:
+                    raise BrokerForbiddenError(
+                        f"HTTP 403 Forbidden on {path}", status_code=403
+                    ) from exc
+                raise
+            finally:
+                exc.close()
 
     def get_option_greek(self, instrument_keys: Iterable[str]) -> Dict[str, Any]:
         """Queries GET /v3/market-quote/option-greek with strict 2-second zero-fallback

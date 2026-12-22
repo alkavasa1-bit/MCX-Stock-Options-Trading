@@ -49,7 +49,7 @@ from execution.risk_manager import RiskManager
 from feed.candle_fetcher import fetch_v3_candles
 from feed.instrument_resolver import InstrumentResolver
 from feed.market_data import IndicatorSnapshot, MarketDataStore
-from feed.upstox_broker_api import UpstoxBrokerAPI
+from feed.upstox_broker_api import BrokerForbiddenError, UpstoxBrokerAPI
 from feed.v3_feed import UpstoxV3FeedClient
 from shadow.shadow_evaluator import ShadowEvaluator
 from shadow.shadow_lab import (
@@ -274,6 +274,10 @@ class ExpansionDaemon:
         self._bootstrap_day: Optional[str] = None
         self._bootstrap_needs_retry: bool = False
         self._bootstrap_last_attempt_mono: float = 0.0
+        self._bootstrap_retry_count: int = 0
+        self._seeded_candle_cache_day: Optional[str] = None
+        self._seeded_candle_cache: Dict[tuple[str, str, str, int], List[m.Bar]] = {}
+        self._broker_market_rest_403_day: Optional[str] = None
         self._nse_shadow_flattened_day: Optional[str] = None
         self._mcx_shadow_flattened_day: Optional[str] = None
         self._eod_summary_written_day: Optional[str] = None
@@ -297,6 +301,7 @@ class ExpansionDaemon:
             self.tick_queue,
             on_alert=self._emit_feed_alert,
             priority_keys_fn=self._priority_instrument_keys,
+            on_market_info=self._on_ws_market_info,
         )
 
     @staticmethod
@@ -445,6 +450,7 @@ class ExpansionDaemon:
                     )
                     if self._bootstrap_needs_retry:
                         self._bootstrap_last_attempt_mono = 0.0
+                        self._bootstrap_retry_count = 0
                     if self._feed_alert_sent:
                         self._feed_alert_sent = False
                         send_desktop_alert(
@@ -488,38 +494,107 @@ class ExpansionDaemon:
             log.warning("Nightly Quant Brief generation warning (%s): %s", day, exc)
         return out_path
 
+    def _ws_exchange_statuses(self) -> Dict[str, Optional[Any]]:
+        seg = getattr(self.feed, "segment_status", None) or {}
+        nse_st = seg.get("NSE_FO") or seg.get("NSE_EQ")
+        mcx_st = seg.get("MCX_FO")
+        return {
+            "NSE": {"exchange": "NSE", "status": nse_st, "source": "WS_MARKET_INFO"}
+            if nse_st
+            else None,
+            "MCX": {"exchange": "MCX", "status": mcx_st, "source": "WS_MARKET_INFO"}
+            if mcx_st
+            else None,
+        }
+
+    def _on_ws_market_info(
+        self, segment_status: Dict[str, str], frame_ts: datetime
+    ) -> None:
+        ws_statuses = self._ws_exchange_statuses()
+        with self._state_lock:
+            cur = dict(self._broker_market_telemetry)
+            cur_status = dict(cur.get("status") or {"NSE": None, "MCX": None})
+            for exch in ("NSE", "MCX"):
+                if ws_statuses[exch] is not None:
+                    cur_status[exch] = ws_statuses[exch]
+            cur["date"] = frame_ts.date().isoformat()
+            cur["status"] = cur_status
+            cur["ws_segment_status"] = dict(segment_status)
+            cur["last_checked_ts"] = frame_ts.isoformat()
+            self._broker_market_telemetry = cur
+
     def _refresh_broker_market_telemetry(
         self, now: Optional[datetime] = None
     ) -> Dict[str, Any]:
         """Refreshes live Upstox market timings & exchange status (read-only; returns
-        None
-        on error, zero fabrication).
+        None on error, zero fabrication). Circuit-breaks REST market endpoints for the
+        session on first HTTP 403 and falls back to WS marketInfo.segmentStatus.
         """
         dt = now or clock.now_ist()
         today_iso = dt.date().isoformat()
         timings: Optional[Any] = None
-        statuses: Dict[str, Optional[Any]] = {"NSE": None, "MCX": None}
-        try:
-            resp = self.broker_api.get_market_timings(today_iso)
-            timings = resp.get("data", resp) if isinstance(resp, dict) else resp
-        except Exception as exc:
-            log.warning("Upstox market timings fetch failed (%s); leaving None", exc)
-        for exch in ("NSE", "MCX"):
+        statuses: Dict[str, Optional[Any]] = self._ws_exchange_statuses()
+        rest_blocked = self._broker_market_rest_403_day == today_iso
+        if not rest_blocked:
             try:
-                sresp = self.broker_api.get_market_status(exch)
-                statuses[exch] = (
-                    sresp.get("data", sresp) if isinstance(sresp, dict) else sresp
+                resp = self.broker_api.get_market_timings(today_iso)
+                timings = resp.get("data", resp) if isinstance(resp, dict) else resp
+            except BrokerForbiddenError as exc:
+                self._broker_market_rest_403_day = today_iso
+                rest_blocked = True
+                log.warning(
+                    "Upstox market REST endpoints returned HTTP 403 (%s); circuit-breaking REST polls for %s and using WS marketInfo",
+                    exc,
+                    today_iso,
                 )
             except Exception as exc:
-                log.warning(
-                    "Upstox market status(%s) fetch failed (%s); leaving None",
-                    exch,
-                    exc,
-                )
+                if getattr(exc, "code", None) == 403:
+                    self._broker_market_rest_403_day = today_iso
+                    rest_blocked = True
+                    log.warning(
+                        "Upstox market timings returned HTTP 403; circuit-breaking REST polls for %s",
+                        today_iso,
+                    )
+                else:
+                    log.warning(
+                        "Upstox market timings fetch failed (%s); leaving None", exc
+                    )
+        if not rest_blocked:
+            for exch in ("NSE", "MCX"):
+                try:
+                    sresp = self.broker_api.get_market_status(exch)
+                    statuses[exch] = (
+                        sresp.get("data", sresp) if isinstance(sresp, dict) else sresp
+                    )
+                except BrokerForbiddenError as exc:
+                    self._broker_market_rest_403_day = today_iso
+                    log.warning(
+                        "Upstox market status(%s) returned HTTP 403 (%s); circuit-breaking REST polls for %s",
+                        exch,
+                        exc,
+                        today_iso,
+                    )
+                    break
+                except Exception as exc:
+                    if getattr(exc, "code", None) == 403:
+                        self._broker_market_rest_403_day = today_iso
+                        log.warning(
+                            "Upstox market status(%s) returned HTTP 403; circuit-breaking REST polls for %s",
+                            exch,
+                            today_iso,
+                        )
+                        break
+                    log.warning(
+                        "Upstox market status(%s) fetch failed (%s); leaving None",
+                        exch,
+                        exc,
+                    )
         self._broker_market_telemetry = {
             "date": today_iso,
             "timings": timings,
             "status": statuses,
+            "rest_403_circuit_open": self._broker_market_rest_403_day == today_iso,
+            "ws_segment_status": dict(getattr(self.feed, "segment_status", None) or {}),
             "last_checked_ts": dt.isoformat(),
         }
         return dict(self._broker_market_telemetry)
@@ -1371,18 +1446,48 @@ class ExpansionDaemon:
             mcx_entries,
             fetch_specs,
         ) = self._collect_bootstrap_targets(today, nse_open, mcx_open)
-        candle_cache = self._fetch_candle_cache(fetch_specs)
+        if self._seeded_candle_cache_day != today_iso:
+            self._seeded_candle_cache = {}
+            self._seeded_candle_cache_day = today_iso
+            self._bootstrap_retry_count = 0
+        missing_specs = [
+            spec for spec in fetch_specs if not self._seeded_candle_cache.get(spec)
+        ]
+        if missing_specs:
+            fresh_cache = self._fetch_candle_cache(missing_specs)
+            for spec, bars in fresh_cache.items():
+                if bars:
+                    self._seeded_candle_cache[spec] = bars
+        candle_cache = {
+            spec: self._seeded_candle_cache.get(spec, []) for spec in fetch_specs
+        }
 
+        hm = clock.hhmm(now_ist)
+
+        def _spec_exchange_open(spec: tuple[str, str, str, int]) -> bool:
+            ikey = spec[0]
+            if ikey.startswith("MCX_"):
+                return hm >= 900
+            return hm >= 915
+
+        required_specs = [spec for spec in fetch_specs if _spec_exchange_open(spec)]
         seeded_series = sum(1 for bars in candle_cache.values() if bars)
+        seeded_required = sum(
+            1 for spec in required_specs if candle_cache.get(spec)
+        )
         nifty_spec = (cfg.NIFTY_SPOT_KEY, "minutes", "15", 7)
-        nifty_ok = (nifty_spec not in candle_cache) or bool(
+        nifty_ok = (nifty_spec not in required_specs) or bool(
             candle_cache.get(nifty_spec)
         )
         min_expected_series = (
-            max(1, int(len(fetch_specs) * 0.85)) if fetch_specs else 0
+            max(1, int(len(required_specs) * 0.85)) if required_specs else 0
         )
-        bootstrap_complete = (not fetch_specs) or (
-            nifty_ok and seeded_series >= min_expected_series
+        all_exchanges_ready = (not nse_open or hm >= 915) and (
+            not mcx_open or hm >= 900
+        )
+        bootstrap_complete = all_exchanges_ready and (
+            (not required_specs)
+            or (nifty_ok and seeded_required >= min_expected_series)
         )
 
         with self._state_lock:
@@ -1390,8 +1495,10 @@ class ExpansionDaemon:
             if bootstrap_complete:
                 self._bootstrap_day = today_iso
                 self._bootstrap_needs_retry = False
+                self._bootstrap_retry_count = 0
             else:
                 self._bootstrap_needs_retry = True
+                self._bootstrap_retry_count += 1
             self._underlying_map = new_underlying_map
             self._symbol_to_ukey = new_symbol_to_ukey
             self._symbol_to_futkey = new_symbol_to_futkey
@@ -2107,7 +2214,11 @@ class ExpansionDaemon:
             and not should_auto_shutdown(now)
         )
         if need_bootstrap and self._bootstrap_needs_retry:
-            retry_cooldown = 15.0 if self.feed.connected else 60.0
+            # Exponential backoff: 30s -> 60s -> 120s -> 240s -> 300s cap
+            exp_idx = max(0, min(self._bootstrap_retry_count - 1, 4))
+            retry_cooldown = min(300.0, 30.0 * (2**exp_idx))
+            if not self.feed.connected or hm < 900:
+                retry_cooldown = max(60.0, retry_cooldown)
             if (time.monotonic() - self._bootstrap_last_attempt_mono) < retry_cooldown:
                 return
         if not need_bootstrap:

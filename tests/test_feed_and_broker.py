@@ -1119,7 +1119,133 @@ class TestFeedRunner(unittest.TestCase):
         self.assertEqual(alerts[0][2], "CRITICAL")
         self.assertIn("401", alerts[0][1])
 
+    def test_fetch_v3_candles_skips_intraday_for_days_unit(self) -> None:
+        from feed import candle_fetcher as runner
 
+        seen_urls: list[str] = []
+
+        class _FakeResp:
+            def read(self) -> bytes:
+                return json.dumps(
+                    {"data": {"candles": [["2026-12-18T00:00:00+05:30", 100, 105, 98, 104, 1000]]}}
+                ).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        def _fake_urlopen(req, timeout=15):
+            seen_urls.append(req.full_url)
+            return _FakeResp()
+
+        with (
+            patch.object(runner, "read_access_token_readonly", return_value="TOK"),
+            patch.object(runner, "https_urlopen", side_effect=_fake_urlopen),
+        ):
+            bars = runner.fetch_v3_candles("MCX_FO|CRD", "days", "1", days_back=10)
+
+        self.assertEqual(len(bars), 1)
+        self.assertEqual(len(seen_urls), 1)
+        self.assertNotIn("/intraday/", seen_urls[0])
+
+    def test_ws_market_info_and_403_circuit_breaker(self) -> None:
+        d = daemon_mod.ExpansionDaemon(check_env_exists=False)
+        now = datetime(2026, 12, 22, 9, 20, 0, tzinfo=clock.IST)
+        pb = d.feed._pb2
+        frame = pb.FeedResponse(
+            currentTs=int(now.timestamp() * 1000),
+            type=pb.market_info,
+        )
+        frame.marketInfo.segmentStatus["NSE_FO"] = pb.NORMAL_OPEN
+        frame.marketInfo.segmentStatus["MCX_FO"] = pb.NORMAL_OPEN
+        quotes = d.feed.decode_protobuf_frame(frame.SerializeToString())
+        self.assertEqual(quotes, [])
+        self.assertEqual(d.feed.segment_status["NSE_FO"], "NORMAL_OPEN")
+        self.assertEqual(d.feed.segment_status["MCX_FO"], "NORMAL_OPEN")
+
+        calls = {"timings": 0, "status": 0}
+
+        def _forbid_timings(_day):
+            calls["timings"] += 1
+            raise urllib.error.HTTPError(
+                "https://api.upstox.com", 403, "Forbidden", Message(), io.BytesIO(b"")
+            )
+
+        def _forbid_status(_exch):
+            calls["status"] += 1
+            raise urllib.error.HTTPError(
+                "https://api.upstox.com", 403, "Forbidden", Message(), io.BytesIO(b"")
+            )
+
+        with (
+            patch.object(d.broker_api, "get_market_timings", side_effect=_forbid_timings),
+            patch.object(d.broker_api, "get_market_status", side_effect=_forbid_status),
+        ):
+            t1 = d._refresh_broker_market_telemetry(now)
+            t2 = d._refresh_broker_market_telemetry(now + timedelta(minutes=5))
+
+        self.assertEqual(calls["timings"], 1)
+        self.assertEqual(calls["status"], 0)
+        self.assertTrue(t1["rest_403_circuit_open"])
+        self.assertTrue(t2["rest_403_circuit_open"])
+        self.assertEqual(t2["status"]["NSE"]["status"], "NORMAL_OPEN")
+        self.assertEqual(t2["status"]["MCX"]["status"], "NORMAL_OPEN")
+
+    def test_ws_subscribe_preserves_tail_priority_keys_under_cap(self) -> None:
+        async def _run():
+            tq: asyncio.Queue = asyncio.Queue(maxsize=10)
+            prio = {"NSE_FO|KEY_1599", "MCX_FO|OPEN_POS"}
+            feed = UpstoxV3FeedClient(tq, priority_keys_fn=lambda: prio)
+            keys = [f"NSE_FO|KEY_{i}" for i in range(1600)] + ["MCX_FO|OPEN_POS"]
+            await feed.subscribe(keys)
+            return feed._subscribed
+
+        subs = asyncio.run(_run())
+        self.assertEqual(len(subs), int(cfg.MAX_WS_SUBSCRIPTIONS))
+        self.assertIn("NSE_FO|KEY_1599", subs)
+        self.assertIn("MCX_FO|OPEN_POS", subs)
+
+    def test_bootstrap_caches_seeded_series_across_retries(self) -> None:
+        d = daemon_mod.ExpansionDaemon(check_env_exists=False)
+        now = datetime(2026, 12, 22, 9, 20, 0, tzinfo=clock.IST)
+        spec_a = ("NSE_EQ|A", "minutes", "5", 5)
+        spec_b = ("NSE_EQ|B", "minutes", "5", 5)
+        spec_c = ("NSE_EQ|C", "minutes", "5", 5)
+        bar_a = m.Bar("NSE_EQ|A", 5, now - timedelta(minutes=5), 100, 101, 99, 100.5, 50)
+        fetched_specs_calls: list[list] = []
+
+        def _fake_fetch(specs):
+            fetched_specs_calls.append(list(specs))
+            out = {}
+            for sp in specs:
+                if sp == spec_a:
+                    out[sp] = [bar_a]
+                else:
+                    out[sp] = []
+            return out
+
+        with (
+            patch.object(clock, "now_ist", return_value=now),
+            patch.object(d.resolver, "refresh_holidays_from_upstox", return_value=None),
+            patch.object(d.resolver, "refresh_bod_master", return_value=10),
+            patch.object(d.resolver, "refresh_ban_and_earnings", return_value=None),
+            patch.object(d, "_refresh_broker_market_telemetry", return_value={}),
+            patch.object(
+                d,
+                "_collect_bootstrap_targets",
+                return_value=({}, {}, {}, [], [], [], [spec_a, spec_b, spec_c]),
+            ),
+            patch.object(d, "_fetch_candle_cache", side_effect=_fake_fetch),
+        ):
+            d._bootstrap_instruments_and_candles()
+            d._bootstrap_instruments_and_candles()
+
+        self.assertEqual(fetched_specs_calls[0], [spec_a, spec_b, spec_c])
+        self.assertEqual(fetched_specs_calls[1], [spec_b, spec_c])
+        self.assertTrue(d._bootstrap_needs_retry)
+        self.assertEqual(d._bootstrap_retry_count, 2)
 
 
 if __name__ == "__main__":

@@ -120,7 +120,7 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
         self.assertEqual(cfg.PROFILES["CRUDEOIL"].entry_start_hhmm, 930)
         self.assertEqual(cfg.PROFILES["CRUDEOIL"].consec_loss_limit, 3)
         self.assertEqual(cfg.PROFILES["NATGASMINI"].min_trade_risk_rs, 650.0)
-        self.assertEqual(cfg.PROFILES["NSE_STOCK"].entry_start_hhmm, 945)
+        self.assertEqual(cfg.PROFILES["NSE_STOCK"].entry_start_hhmm, 930)
         self.assertEqual(cfg.PROFILES["NSE_STOCK"].max_trades_per_symbol_day, 3)
         self.assertAlmostEqual(cfg.PROFILES["NSE_STOCK"].rung1_floor_r, 0.25, places=2)
         self.assertEqual(cfg.PROFILES["NSE_STOCK"].opt_stop_confirm_ticks, 1)

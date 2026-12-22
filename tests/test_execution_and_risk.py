@@ -786,7 +786,7 @@ class TestFullExpansionPipeline(unittest.TestCase):
                     }
                 ]
             )
-            t_close = datetime(2026, 12, 8, 9, 40)
+            t_close = datetime(2026, 12, 8, 9, 25)
             bars = []
             for i in range(26):
                 bt = t_close - timedelta(minutes=5 * (25 - i))
@@ -812,7 +812,7 @@ class TestFullExpansionPipeline(unittest.TestCase):
                 daily_ema20=1274.0,
             )
 
-            now_open = datetime(2026, 12, 8, 9, 45, 1)
+            now_open = datetime(2026, 12, 8, 9, 30, 1)
             md.quotes["NSE_FO|ICICIBANK_CE"] = m.Quote(
                 instrument_key="NSE_FO|ICICIBANK_CE",
                 ts=now_open,
@@ -829,7 +829,7 @@ class TestFullExpansionPipeline(unittest.TestCase):
                 profile_key="NSE_STOCK",
                 symbol="ICICIBANK",
                 underlying_key="NSE_EQ|ICICIBANK",
-                bar=bars[-1],  # bar.ts is 09:40, closing at now=09:45:01
+                bar=bars[-1],  # bar.ts is 09:25, closing at now=09:30:01
                 now=now_open,
                 ws_connected=True,
                 last_tick_ts=now_open,

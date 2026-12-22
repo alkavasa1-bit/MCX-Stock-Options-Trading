@@ -654,8 +654,8 @@ class TestClockAndSyntaxGuards(unittest.TestCase):
         self.assertEqual(effective_entry_window(crude, winter), (930, 2230))
         self.assertEqual(effective_entry_window(ng, summer), (1330, 2230))
         self.assertEqual(effective_entry_window(ng, winter), (1330, 2300))
-        self.assertEqual(effective_entry_window(nse, summer), (945, 1445))
-        self.assertEqual(effective_entry_window(nse, winter), (945, 1445))
+        self.assertEqual(effective_entry_window(nse, summer), (930, 1445))
+        self.assertEqual(effective_entry_window(nse, winter), (930, 1445))
 
     def test_auto_shutdown_and_trading_day_guards(self) -> None:
         # Summer (July, US DST active -> MCX shutdown 23:40 IST)

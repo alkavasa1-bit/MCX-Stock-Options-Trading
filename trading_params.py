@@ -345,8 +345,8 @@ PROFILE_CONFIGS: Dict[str, dict] = {
     "NSE_STOCK": {
         "lane": "NSE_STOCKS",
         "exchange": "NSE_FO",
-        # Skip 09:30-09:45 opening chop
-        "entry_start_hhmm": 945,
+        # Skip 09:15-09:30 opening chop
+        "entry_start_hhmm": 930,
         "entry_end_hhmm": 1445,
         # 5m buffer before Upstox 15:20 intraday auto square-off
         "eod_flatten_hhmm_summer": 1515,

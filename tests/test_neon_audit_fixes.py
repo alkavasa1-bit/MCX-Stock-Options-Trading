@@ -1502,12 +1502,14 @@ class TestPhase2EntryAndFilterFixes(unittest.TestCase):
                 assert ev is not None
                 return ev.reason_code
 
-            # Low-IV +0.25 vpt noise passes for both CE and PE
-            self.assertEqual(_eval_side(m.Side.CE, 14.00, 14.25), "ALL_GATES_PASSED")
-            self.assertEqual(_eval_side(m.Side.PE, 14.00, 14.25), "ALL_GATES_PASSED")
-            # Real +0.60 vpt spike blocks both CE and PE symmetrically
-            self.assertEqual(_eval_side(m.Side.CE, 20.00, 20.60), "IV_SPIKE_PRE5M")
-            self.assertEqual(_eval_side(m.Side.PE, 20.00, 20.60), "IV_SPIKE_PRE5M")
+            # Low-IV +0.25 vpt noise passes for both CE and PE; real +0.60 vpt spike blocks when LIVE
+            with patch.dict(
+                cfg.FILTER_ACTION_BY_PROFILE["NSE_STOCK"], {"IV_SPIKE_PRE5M": "LIVE"}
+            ):
+                self.assertEqual(_eval_side(m.Side.CE, 14.00, 14.25), "ALL_GATES_PASSED")
+                self.assertEqual(_eval_side(m.Side.PE, 14.00, 14.25), "ALL_GATES_PASSED")
+                self.assertEqual(_eval_side(m.Side.CE, 20.00, 20.60), "IV_SPIKE_PRE5M")
+                self.assertEqual(_eval_side(m.Side.PE, 20.00, 20.60), "IV_SPIKE_PRE5M")
 
     def test_additive_friction_cap_blocks_combined_spread_plus_fee_over_42pct(self) -> None:
         """Spread=34% (<=35%) + fee=12% (<=20%) = 46% (>42% cap) -> FRICTION_TOTAL_HIGH."""

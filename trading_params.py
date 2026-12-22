@@ -18,7 +18,7 @@ from typing import Dict, Tuple
 # 1. DESK RUNTIME, PAPER-ONLY LOCK, AUTO-SCHEDULE & FEED RESILIENCE
 # =============================================================================
 STRATEGY_VERSION = "v4.4"
-STRATEGY_CHECKPOINT = "cp_20261222_v44_bar_flush_runner_unlock"
+STRATEGY_CHECKPOINT = "cp_20261222_v44_nse_unblock"
 # Live paper observation window after v4.4 clock bar-flush, intrabar disable & runner unlock
 CODE_FREEZE_UNTIL = "2027-01-12"
 # Hard-locked PAPER mode for data gathering (blocks LIVE orders)
@@ -221,9 +221,9 @@ FILTER_ACTION_BY_PROFILE: Dict[str, Dict[str, str]] = {
     },
     "NSE_STOCK":  {
         "EVAPORATING_BID": "LIVE",
-        "OPT_BELOW_ATP": "LIVE",
+        "OPT_BELOW_ATP": "SHADOW",
         "EXHAUSTION_EXTENDED": "LIVE",
-        "IV_SPIKE_PRE5M": "LIVE",
+        "IV_SPIKE_PRE5M": "SHADOW",
     },
 }
 
@@ -354,10 +354,11 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         # 5m buffer before Upstox 15:20 intraday auto square-off
         "eod_flatten_hhmm_summer": 1515,
         "eod_flatten_hhmm_winter": 1515,
-        "min_dte_trading_days": 5,  # stay clear of E-4/E-3 physical-settlement margin ramp
+        "min_dte_trading_days": 3,  # intraday 15:15 flatten stays clear of E-2..E-0 expiry week without rolling a full week early
         "signal_timeframe_min": 5,
         "allowed_setups": (
             "PDHL_5M",
+            "DONCHIAN_5M",
             "FAILED_BO_REV",
             "EMA_PULLBACK",
             "VWAP_RECLAIM_REV",
@@ -394,7 +395,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "paper_only": True,
         "capital_rs": 120_000.0,
         "min_trade_risk_rs": 100.0,
-        "max_trade_risk_rs": 3_500.0,
+        "max_trade_risk_rs": 4_500.0,
         # Paper data-collection caps (supports all 6 concurrent slots freely)
         "max_daily_loss_rs": 30_000.0,
         "day_lock_start_rs": 50_000.0,

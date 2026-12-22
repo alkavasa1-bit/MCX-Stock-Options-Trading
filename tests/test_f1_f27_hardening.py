@@ -33,7 +33,7 @@ class TestF1ToF27Hardening(unittest.TestCase):
         self.assertEqual(tp.NSE_SESSION_END_HHMM, 1515)
         self.assertEqual(cfg.PROFILES["NSE_STOCK"].eod_flatten_hhmm_summer, 1515)
         self.assertEqual(cfg.PROFILES["NSE_STOCK"].eod_flatten_hhmm_winter, 1515)
-        self.assertEqual(cfg.PROFILES["NSE_STOCK"].min_dte_trading_days, 5)
+        self.assertEqual(cfg.PROFILES["NSE_STOCK"].min_dte_trading_days, 3)
         self.assertTrue(bool(getattr(tp, "CODE_FREEZE_UNTIL", "")))
         cfg.validate_config(check_env_exists=False)
 
@@ -651,6 +651,68 @@ class TestF1ToF27Hardening(unittest.TestCase):
             )
             rsn, _ = se._check_candidate_liquidity(c, q_opt, prof, "NSE_STOCK", bar, now, [])
             self.assertIsNone(rsn)
+
+    def test_v44_multilot_downsize_before_price_ran_away_and_exit_shadow_freshness(self) -> None:
+        from core.pricing import shadow_entry_price
+        from strategy.strategy_engine import StrategyEngine
+
+        now = datetime(2026, 12, 22, 11, 40, 0, tzinfo=clock.IST)
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            c = m.Contract(
+                "RELIANCE", "NSE_FO", "NSE_FO|REL_OPT_DS", "RELIANCE26DEC1400CE",
+                m.Side.CE, 1400.0, date(2026, 12, 29), 500, 0.05,
+            )
+            prof = cfg.PROFILES["NSE_STOCK"]
+            # 1) 2-lot approved signal with only 1-lot top ask depth -> downsizes to 1 lot cleanly
+            md = MarketDataStore()
+            res = InstrumentResolver(cache_dir=rdir)
+            se = StrategyEngine(md, res, RiskManager(), reports_dir=rdir)
+            q_1lot = m.Quote(
+                c.instrument_key, now, 30.0, bid=29.90, ask=30.00,
+                bid_depth=(m.DepthLevel(29.90, 2000),),
+                ask_depth=(m.DepthLevel(30.00, 500), m.DepthLevel(33.00, 2000)),
+            )
+            md.quotes[c.instrument_key] = q_1lot
+            bar = m.Bar("NSE_EQ|REL", 5, now - timedelta(minutes=5), 1400.0, 1410.0, 1399.0, 1409.0, 200_000)
+            snap = md.snapshot("NSE_EQ|REL", 5)
+            sig = m.Signal(
+                "SIG_DS1", m.Lane.NSE_STOCKS, "NSE_STOCK", "RELIANCE", m.Side.CE,
+                bar.ts, 1409.0, 8.0, "DONCHIAN_5M", c, 30.0, 0.52, 3.0, 1397.0,
+            )
+            ev, sig_out, verdict_out = se._evaluate_risk_and_chase(
+                sig, prof, "NSE_STOCK", m.Lane.NSE_STOCKS, "RELIANCE", m.Side.CE,
+                bar, snap, "SIG_DS1", c, q_1lot, [], {}, now, False,
+            )
+            self.assertIsNotNone(sig_out, ev)
+            self.assertIsNotNone(verdict_out)
+            assert verdict_out is not None
+            self.assertEqual(verdict_out.lots, 1)
+
+            # 2) shadow_entry_price accepts 18s-old 2-way book, rejects 18s-old quote without depth
+            q_quiet = m.Quote(
+                c.instrument_key, now - timedelta(seconds=18), 30.0, bid=29.90, ask=30.00,
+                bid_depth=(m.DepthLevel(29.90, 2000),),
+                ask_depth=(m.DepthLevel(30.00, 2000),),
+            )
+            self.assertEqual(shadow_entry_price(prof, c, q_quiet, now), 30.0)
+            q_quiet_no_depth = m.Quote(c.instrument_key, now - timedelta(seconds=18), 30.0, bid=29.90, ask=30.00)
+            self.assertIsNone(shadow_entry_price(prof, c, q_quiet_no_depth, now))
+
+            # 3) _execute_exit closes cleanly on 18s-old 2-way book quote
+            d = ExpansionDaemon(check_env_exists=False)
+            d.positions = PositionManager(reports_dir=rdir)
+            d.execution.reports_dir = rdir
+            pos = m.Position(
+                trade_id="T_EX_QUIET", lane=m.Lane.NSE_STOCKS, profile_key="NSE_STOCK",
+                symbol="RELIANCE", contract=c, lots=1, entry_ts=now - timedelta(minutes=5),
+                entry_fill=30.0, initial_opt_sl=27.0, current_opt_sl=27.0, opt_risk_pts=3.0,
+                underlying_entry=1400.0, underlying_sl=1390.0, peak_bid=31.0, last_live_bid=30.0,
+            )
+            d.positions.open_positions[pos.trade_id] = pos
+            d.md.quotes[c.instrument_key] = q_quiet
+            d._execute_exit(pos.trade_id, "EXIT_MANUAL", now)
+            self.assertNotIn(pos.trade_id, d.positions.open_positions)
 
 
 if __name__ == "__main__":

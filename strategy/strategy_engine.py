@@ -1993,19 +1993,57 @@ class StrategyEngine:
         max_chase_px = sig.signal_ask + cfg.MAX_CHASE_TICKS * chosen_contract.tick_size
         price_ran_away = live_q is None or live_q.ask > max_chase_px
         if not price_ran_away and live_q is not None and live_q.ask_depth:
-            fill_vwap = book_price(
-                live_q, chosen_contract, m.OrderSide.BUY, verdict.lots
-            )
-            if (
-                fill_vwap is None
-                or fill_vwap > max_chase_px
-                or (
+            def _vwap_ok(cand_lots: int) -> bool:
+                vwap = book_price(
+                    live_q, chosen_contract, m.OrderSide.BUY, cand_lots
+                )
+                if vwap is None or vwap > max_chase_px:
+                    return False
+                if (
                     live_q.bid > 0
                     and sig.opt_risk_pts > 0
-                    and (fill_vwap - live_q.bid) > 0.40 * sig.opt_risk_pts
-                )
-            ):
-                price_ran_away = True
+                    and (vwap - live_q.bid) > 0.40 * sig.opt_risk_pts
+                ):
+                    return False
+                return True
+
+            if not _vwap_ok(verdict.lots):
+                downsized_verdict: Optional[m.RiskVerdict] = None
+                for cand_lots in range(verdict.lots - 1, 0, -1):
+                    if not _vwap_ok(cand_lots):
+                        continue
+                    cand_units = cand_lots * chosen_contract.lot_size
+                    cand_1r = sig.opt_risk_pts * cand_units
+                    if cand_1r < profile.min_trade_risk_rs or cand_1r <= 0:
+                        continue
+                    cand_buy_chg = compute_order_charges(
+                        profile.exchange, "BUY", cand_units, chosen_quote.ask
+                    )["total"]
+                    cand_sell_chg = compute_order_charges(
+                        profile.exchange, "SELL", cand_units, chosen_quote.ask
+                    )["total"]
+                    cand_chg = round(cand_buy_chg + cand_sell_chg, 2)
+                    cand_fee_frac = cand_chg / cand_1r
+                    if cand_fee_frac > 0.20 or (spread_frac + cand_fee_frac) > 0.42:
+                        continue
+                    slip_pts = (
+                        profile.entry_slip_ticks + profile.exit_slip_ticks
+                    ) * chosen_contract.tick_size
+                    cand_max_risk = round(
+                        (sig.opt_risk_pts + slip_pts) * cand_units + cand_chg, 2
+                    )
+                    downsized_verdict = m.RiskVerdict(
+                        approved=True,
+                        reason_code=verdict.reason_code,
+                        lots=cand_lots,
+                        est_risk_rs=cand_max_risk,
+                        est_charges_rs=cand_chg,
+                    )
+                    break
+                if downsized_verdict is not None:
+                    verdict = downsized_verdict
+                else:
+                    price_ran_away = True
         if price_ran_away:
             if not self._should_emit_reject(sig_id, "PRICE_RAN_AWAY", dedupe_rejects):
                 return None, None, verdict

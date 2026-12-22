@@ -135,7 +135,7 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
         )
         self.assertEqual(
             set(cfg.PROFILES["NSE_STOCK"].allowed_setups),
-            {"PDHL_5M", "FAILED_BO_REV", "EMA_PULLBACK", "VWAP_RECLAIM_REV"},
+            {"PDHL_5M", "DONCHIAN_5M", "FAILED_BO_REV", "EMA_PULLBACK", "VWAP_RECLAIM_REV"},
         )
         self.assertIn(
             "VWAP_RECLAIM_REV", cfg.SYMBOL_BLOCKED_SETUPS.get("BHARTIARTL", ())
@@ -277,16 +277,21 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
                     )
             md.seed_bars("NSE_EQ|REL_D", 5, bars_don)
             md.quotes["NSE_EQ|REL_D"] = m.Quote("NSE_EQ|REL_D", now, bars_don[-1].close, bars_don[-1].close, bars_don[-1].close)
-            ev_d, sig_d, _ = strat.evaluate_bar_close(
-                "NSE_STOCK",
-                "RELIANCE",
-                "NSE_EQ|REL_D",
-                bars_don[-1],
-                now,
-                True,
-                now,
-                {},
+            prof_no_don = replace(
+                cfg.PROFILES["NSE_STOCK"],
+                allowed_setups=("PDHL_5M", "FAILED_BO_REV", "EMA_PULLBACK", "VWAP_RECLAIM_REV"),
             )
+            with patch.dict(cfg.PROFILES, {"NSE_STOCK": prof_no_don}):
+                ev_d, sig_d, _ = strat.evaluate_bar_close(
+                    "NSE_STOCK",
+                    "RELIANCE",
+                    "NSE_EQ|REL_D",
+                    bars_don[-1],
+                    now,
+                    True,
+                    now,
+                    {},
+                )
             if ev_d is None:
                 self.fail("expected DecisionEvent")
             self.assertEqual(ev_d.reason_code, "SETUP_DISABLED")
@@ -328,6 +333,10 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
             md.seed_bars("NSE_EQ|HDFC_MF", 5, bars_nse)
             snap_nse = md.snapshot("NSE_EQ|HDFC_MF", 5)
             nse_prof = cfg.PROFILES["NSE_STOCK"]
+            nse_prof_no_don = replace(
+                nse_prof,
+                allowed_setups=("PDHL_5M", "FAILED_BO_REV", "EMA_PULLBACK", "VWAP_RECLAIM_REV"),
+            )
             dh_nse, dl_nse = md.donchian_levels("NSE_EQ|HDFC_MF", 5, nse_prof.breakout_lookback)
             assert snap_nse.prev_bar is not None
             self.assertEqual(
@@ -335,7 +344,7 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
                 m.Side.CE,
             )
             res_nse = strat._detect_eligible_setup(
-                nse_prof, "HDFCBANK", bars_nse[-1], snap_nse.prev_bar, snap_nse, dh_nse, dl_nse
+                nse_prof_no_don, "HDFCBANK", bars_nse[-1], snap_nse.prev_bar, snap_nse, dh_nse, dl_nse
             )
             self.assertEqual(res_nse[1], "EMA_PULLBACK")
             self.assertEqual(res_nse[0], m.Side.CE)
@@ -710,18 +719,21 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
                     ),
                 )
             )
-            ev_blow, sig_blow, _ = StrategyEngine(
-                md_blow, res, RiskManager(), reports_dir=rdir
-            ).evaluate_bar_close(
-                "NSE_STOCK",
-                "RELIANCE",
-                "NSE_EQ|REL_IV_BLOW",
-                bars_blow[-1],
-                now,
-                True,
-                now,
-                {},
-            )
+            with patch.dict(
+                cfg.FILTER_ACTION_BY_PROFILE["NSE_STOCK"], {"IV_SPIKE_PRE5M": "LIVE"}
+            ):
+                ev_blow, sig_blow, _ = StrategyEngine(
+                    md_blow, res, RiskManager(), reports_dir=rdir
+                ).evaluate_bar_close(
+                    "NSE_STOCK",
+                    "RELIANCE",
+                    "NSE_EQ|REL_IV_BLOW",
+                    bars_blow[-1],
+                    now,
+                    True,
+                    now,
+                    {},
+                )
             self.assertIsNotNone(ev_blow)
             assert ev_blow is not None
             self.assertEqual(ev_blow.reason_code, "IV_SPIKE_PRE5M")

@@ -1461,7 +1461,15 @@ class ExpansionDaemon:
             self.positions.persist_open_positions()
         eff_reason = pos.pending_exit_reason or exit_reason
         profile = cfg.PROFILES[pos.profile_key]
-        if q is None or not q.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
+        has_two_way_book = bool(
+            q is not None and 0 < q.bid <= q.ask and q.bid_depth and q.ask_depth
+        )
+        exit_max_age = (
+            max(float(cfg.MAX_FEED_AGE_SEC), 30.0)
+            if has_two_way_book
+            else float(cfg.MAX_FEED_AGE_SEC)
+        )
+        if q is None or not q.is_fresh(now, exit_max_age):
             if not force_mark:
                 return
             mark_px = (

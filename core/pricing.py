@@ -113,8 +113,16 @@ def book_price(
 def shadow_entry_price(
     profile: cfg.AssetProfile, contract: m.Contract, quote: m.Quote, now: datetime
 ) -> Optional[float]:
+    has_two_way_book = bool(
+        0 < quote.bid <= quote.ask and quote.bid_depth and quote.ask_depth
+    )
+    max_age = (
+        max(float(cfg.MAX_FEED_AGE_SEC), 30.0)
+        if has_two_way_book
+        else float(cfg.MAX_FEED_AGE_SEC)
+    )
     if (
-        not quote.is_fresh(now, cfg.MAX_FEED_AGE_SEC)
+        not quote.is_fresh(now, max_age)
         or quote.ask < profile.min_premium
         or quote.abs_spread > profile.max_abs_spread
         or quote.rel_spread > profile.max_rel_spread

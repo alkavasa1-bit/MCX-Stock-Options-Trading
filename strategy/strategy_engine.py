@@ -1290,6 +1290,17 @@ class StrategyEngine:
             or q.abs_spread > profile.max_abs_spread
         ):
             return "SPRD_WIDE", False
+        sprd_100 = float(getattr(cfg, "SPRD_TIGHT_SHADOW_100_PCT", 0.010))
+        sprd_150 = float(getattr(cfg, "SPRD_TIGHT_SHADOW_150_PCT", 0.015))
+        if self._apply_filter(
+            "SPRD_TIGHT_SHADOW", profile_key, q.rel_spread > sprd_100, cand_tags
+        ):
+            return "SPRD_TIGHT_SHADOW", True
+        if (
+            q.rel_spread > sprd_150
+            and cfg.filter_action("SPRD_TIGHT_SHADOW", profile_key) == "SHADOW"
+        ):
+            cand_tags.append("SPRD_TIGHT_150")
         qty_mult = 1 if profile.exchange == "MCX_FO" else cand.lot_size
         if q.top5_ask_qty < profile.min_depth_lots_mult * qty_mult:
             return "THIN_BOOK", False

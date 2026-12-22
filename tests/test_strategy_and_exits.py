@@ -108,6 +108,7 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
                 "EXHAUSTION_EXTENDED",
                 "IV_SPIKE_PRE5M",
                 "COUNTER_NIFTY_WEAK_RS",
+                "SPRD_TIGHT_SHADOW",
             },
         )
 
@@ -2186,6 +2187,54 @@ class TestClockGuardsAndTelemetry(unittest.TestCase):
                 [],
             )
             self.assertEqual(reason, "OPT_QUOTE_STALE")
+
+    def test_phase3_spread_tight_shadow_tags_and_post_loss_cooldown(self) -> None:
+        for pkey in ("CRUDEOIL", "NATGASMINI", "NSE_STOCK"):
+            self.assertEqual(cfg.PROFILES[pkey].post_loss_cooldown_bars, 1)
+            self.assertEqual(cfg.PROFILES[pkey].post_win_cooldown_bars, 0)
+        self.assertEqual(cfg.filter_action("SPRD_TIGHT_SHADOW", "NSE_STOCK"), "SHADOW")
+        self.assertEqual(cfg.filter_action("LOW_PRE_ENTRY_DRIFT", "NSE_STOCK"), "SHADOW")
+        self.assertEqual(cfg.filter_action("COUNTER_NIFTY_WEAK_RS", "NSE_STOCK"), "SHADOW")
+
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            contract = _make_contract("RELIANCE", "NSE_FO", m.Side.CE)
+            md = MarketDataStore()
+            res = _StubRes(contract, cache_dir=rdir)
+            se = StrategyEngine(md, res, RiskManager(), reports_dir=rdir)
+            now = datetime(2026, 12, 22, 10, 30, 0, tzinfo=clock.IST)
+            dummy_bar = m.Bar("NSE_EQ|REL", 5, now - timedelta(minutes=5), 2500.0, 2505.0, 2499.0, 2504.0, 1000.0)
+            # 1.2% relative spread (bid=99.4, ask=100.6, mid=100.0) -> SPRD_TIGHT_SHADOW only, non-blocking
+            q_12 = m.Quote(
+                contract.instrument_key, now, 100.0, 99.4, 100.6,
+                vtt=50_000, atp=100.0, delta=0.50,
+                ltt_ms=int(now.timestamp() * 1000),
+                bid_depth=(m.DepthLevel(99.4, 2000),),
+                ask_depth=(m.DepthLevel(100.6, 2000),),
+            )
+            tags_12: list[str] = []
+            rsn_12, _ = se._check_candidate_liquidity(
+                contract, q_12, cfg.PROFILES["NSE_STOCK"], "NSE_STOCK", dummy_bar, now, tags_12
+            )
+            self.assertIsNone(rsn_12)
+            self.assertIn("SPRD_TIGHT_SHADOW", tags_12)
+            self.assertNotIn("SPRD_TIGHT_150", tags_12)
+
+            # 2.0% relative spread (bid=99.0, ask=101.0) -> both SPRD_TIGHT_SHADOW and SPRD_TIGHT_150, non-blocking
+            q_20 = m.Quote(
+                contract.instrument_key, now, 100.0, 99.0, 101.0,
+                vtt=50_000, atp=100.0, delta=0.50,
+                ltt_ms=int(now.timestamp() * 1000),
+                bid_depth=(m.DepthLevel(99.0, 2000),),
+                ask_depth=(m.DepthLevel(101.0, 2000),),
+            )
+            tags_20: list[str] = []
+            rsn_20, _ = se._check_candidate_liquidity(
+                contract, q_20, cfg.PROFILES["NSE_STOCK"], "NSE_STOCK", dummy_bar, now, tags_20
+            )
+            self.assertIsNone(rsn_20)
+            self.assertIn("SPRD_TIGHT_SHADOW", tags_20)
+            self.assertIn("SPRD_TIGHT_150", tags_20)
 
 
 if __name__ == "__main__":

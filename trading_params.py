@@ -184,6 +184,8 @@ MAX_PRE_ENTRY_IV_SPIKE_5M_PCT = 1.5
 MAX_ENTRY_VWAP_DIST_ATR = 3.50
 MAX_ENTRY_DAY_RANGE_POS = 0.85
 MAX_ENTRY_OPT_DRIFT_5M_R = 0.50
+SPRD_TIGHT_SHADOW_100_PCT = 0.010
+SPRD_TIGHT_SHADOW_150_PCT = 0.015
 ARMED_INTRABAR_ENABLED = False
 ARMED_INTRABAR_MAX_VWAP_ATR = 3.50
 ARMED_INTRABAR_MIN_BREAK_ATR = 0.08
@@ -204,6 +206,8 @@ FILTER_ACTION: Dict[str, str] = {
     "IV_SPIKE_PRE5M":        "SHADOW",
     # Tags NSE counter-NIFTY weak-RS entries without blocking (3/3 ghosts won +Rs 3,780)
     "COUNTER_NIFTY_WEAK_RS": "SHADOW",
+    # Shadow-only tight relative-spread calibration (>1.0% / >1.5%) while live max_rel_spread stays 5%
+    "SPRD_TIGHT_SHADOW":     "SHADOW",
 }
 
 FILTER_ACTION_BY_PROFILE: Dict[str, Dict[str, str]] = {
@@ -286,7 +290,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "max_daily_trades": 50,
         "consec_loss_limit": 5,
         "consec_loss_cooldown_min": 5,
-        "post_loss_cooldown_bars": 0,
+        "post_loss_cooldown_bars": 1,
         "post_win_cooldown_bars": 0,
         "dead_trade_max_bars": 8,
     },
@@ -343,7 +347,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "max_daily_trades": 50,
         "consec_loss_limit": 5,
         "consec_loss_cooldown_min": 5,
-        "post_loss_cooldown_bars": 0,
+        "post_loss_cooldown_bars": 1,
         "post_win_cooldown_bars": 0,
         "dead_trade_max_bars": 4,
     },
@@ -409,7 +413,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "max_daily_trades": 60,
         "consec_loss_limit": 5,
         "consec_loss_cooldown_min": 5,
-        "post_loss_cooldown_bars": 0,
+        "post_loss_cooldown_bars": 1,
         "post_win_cooldown_bars": 0,
         "dead_trade_max_bars": 6,
     },

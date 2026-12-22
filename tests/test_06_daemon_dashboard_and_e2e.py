@@ -138,6 +138,83 @@ class TestDashboardAPIAndSecurity(unittest.TestCase):
         self.assertIn("v4.4", content)
         self.assertNotIn("v4.3", content)
 
+    def test_advisor_shadow_race_today_and_2w_cumulative(self) -> None:
+        from datetime import date
+        import json
+
+        shadow_path = self.reports_dir / "shadow_trades.jsonl"
+        records = [
+            # Pre-window trade (2026-12-20) -> must be excluded from 2-week race
+            {
+                "trade_id": "pre_win_1",
+                "lane": "MCX_CRUDE",
+                "exit_time": "2026-12-20T15:00:00+05:30",
+                "variants": {
+                    "V0_BASELINE": {"exit_reason": "EXIT_RUNG2_FLOOR", "net_pnl_inr": 5000.0},
+                    "V1_CLASSIC_3RUNG": {"exit_reason": "EXIT_RUNG2_FLOOR", "net_pnl_inr": 5000.0},
+                    "V2_INR_GEAR1_TRAIL": {"exit_reason": "EXIT_GEAR1_TRAIL_FLOOR", "net_pnl_inr": 9000.0},
+                    "V3_INR_GEAR2_STEP500": {"exit_reason": "EXIT_GEAR2_STEP_FLOOR", "net_pnl_inr": 9500.0},
+                },
+            },
+            # Day 1 trade (2026-12-22, MCX_CRUDE) -> in 2W cumulative only
+            {
+                "trade_id": "day1_crude",
+                "lane": "MCX_CRUDE",
+                "exit_time": "2026-12-22T18:10:00+05:30",
+                "variants": {
+                    "V0_BASELINE": {"exit_reason": "EXIT_RUNG2_FLOOR", "net_pnl_inr": 2000.0},
+                    "V1_CLASSIC_3RUNG": {"exit_reason": "EXIT_RUNG2_FLOOR", "net_pnl_inr": 2000.0},
+                    "V2_INR_GEAR1_TRAIL": {"exit_reason": "EXIT_GEAR1_TRAIL_FLOOR", "net_pnl_inr": 2600.0},
+                    "V3_INR_GEAR2_STEP500": {"exit_reason": "EXIT_GEAR2_STEP_FLOOR", "net_pnl_inr": 3100.0},
+                },
+            },
+            # Day 2 trade (2026-12-23, NSE_STOCKS) -> in both Today and 2W cumulative
+            {
+                "trade_id": "day2_stock",
+                "lane": "NSE_STOCKS",
+                "exit_time": "2026-12-23T14:20:00+05:30",
+                "variants": {
+                    "V0_BASELINE": {"exit_reason": "EXIT_RUNG2_FLOOR", "net_pnl_inr": 1500.0},
+                    "V1_CLASSIC_3RUNG": {"exit_reason": "EXIT_RUNG2_FLOOR", "net_pnl_inr": 1500.0},
+                    "V2_INR_GEAR1_TRAIL": {"exit_reason": "EXIT_GEAR1_TRAIL_FLOOR", "net_pnl_inr": 1900.0},
+                    "V3_INR_GEAR2_STEP500": {"exit_reason": "EXIT_GEAR2_STEP_FLOOR", "net_pnl_inr": 2400.0},
+                },
+            },
+        ]
+        shadow_path.write_text(
+            "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+        )
+
+        with patch.object(clock, "today_ist", return_value=date(2026, 12, 23)):
+            r_all = self.client.get("/api/advisor")
+            self.assertEqual(r_all.status_code, 200)
+            race = r_all.get_json()["shadow_race"]
+            self.assertEqual(race["day_num"], 2)
+            self.assertEqual(race["start_date"], "2026-12-22")
+            self.assertEqual(race["end_date"], "2027-01-05")
+            self.assertEqual(race["leader_id"], "V3_INR_GEAR2_STEP500")
+            self.assertEqual(race["leader_delta_inr"], 2000.0)
+
+            by_id = {v["id"]: v for v in race["variants"]}
+            self.assertEqual(list(by_id.keys()), ["V0_BASELINE", "V2_INR_GEAR1_TRAIL", "V3_INR_GEAR2_STEP500"])
+            self.assertEqual(by_id["V0_BASELINE"]["today_trades"], 1)
+            self.assertEqual(by_id["V0_BASELINE"]["today_net_pnl_inr"], 1500.0)
+            self.assertEqual(by_id["V0_BASELINE"]["trades"], 2)
+            self.assertEqual(by_id["V0_BASELINE"]["net_pnl_inr"], 3500.0)
+            self.assertEqual(by_id["V2_INR_GEAR1_TRAIL"]["today_delta_vs_live_inr"], 400.0)
+            self.assertEqual(by_id["V2_INR_GEAR1_TRAIL"]["delta_vs_live_inr"], 1000.0)
+            self.assertEqual(by_id["V3_INR_GEAR2_STEP500"]["today_delta_vs_live_inr"], 900.0)
+            self.assertEqual(by_id["V3_INR_GEAR2_STEP500"]["delta_vs_live_inr"], 2000.0)
+
+            r_lane = self.client.get("/api/advisor?lane=MCX_CRUDE")
+            self.assertEqual(r_lane.status_code, 200)
+            crude_race = r_lane.get_json()["shadow_race"]
+            self.assertEqual(crude_race["lane"], "MCX_CRUDE")
+            c_by_id = {v["id"]: v for v in crude_race["variants"]}
+            self.assertEqual(c_by_id["V3_INR_GEAR2_STEP500"]["today_trades"], 0)
+            self.assertEqual(c_by_id["V3_INR_GEAR2_STEP500"]["trades"], 1)
+            self.assertEqual(c_by_id["V3_INR_GEAR2_STEP500"]["delta_vs_live_inr"], 1100.0)
+
 
 class TestExpansionDaemonWiring(unittest.TestCase):
     def test_daemon_state_and_5m_clock_guards_pass_now(self) -> None:

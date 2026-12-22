@@ -7,7 +7,7 @@ from __future__ import annotations
 import ast
 import csv
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import difflib
 import hashlib
 import hmac
@@ -780,6 +780,132 @@ def _summarize_shadow(
             else round(totals.get(vid, 0.0) - paired_base.get(vid, 0.0), 2),
         }
         for vid in sorted(totals.keys() | censored.keys() | tracking.keys())
+    }
+
+
+_SHADOW_RACE_SPECS: List[Tuple[str, str, str, bool]] = [
+    (
+        "V0_BASELINE",
+        "Live v4.4 (Active)",
+        "R0.5 → R1 → R1.5 → R2 · 0.35R trail · R3 3.0R",
+        True,
+    ),
+    (
+        "V2_INR_GEAR1_TRAIL",
+        "Gear 1 · ₹1k Cap Trail",
+        "Post-R2 trail min(0.35R, ₹1,000) · R3 3.5R",
+        False,
+    ),
+    (
+        "V3_INR_GEAR2_STEP500",
+        "Gear 2 · ₹500 Big-Winner",
+        "Gear 1 + ≥₹5k/2R → ₹500 ratchet (≥0.15R floor)",
+        False,
+    ),
+]
+
+
+def _empty_shadow_buckets() -> Dict[str, Dict[str, Any]]:
+    return {
+        "totals": {},
+        "paired_base_totals": {},
+        "counts": {},
+        "wins": {},
+        "censored": {},
+        "tracking": {},
+    }
+
+
+def _build_shadow_race_summary(
+    path: Path,
+    lane_filter: str = "",
+    *,
+    start_date: str = "2026-12-22",
+    duration_days: int = 14,
+) -> Dict[str, Any]:
+    start_d = date.fromisoformat(start_date)
+    end_d = start_d + timedelta(days=duration_days)
+    end_date = end_d.isoformat()
+    today_d = clock.today_ist()
+    today_date = today_d.isoformat()
+    day_num = 0 if today_d < start_d else min(duration_days, (today_d - start_d).days + 1)
+    lf = lane_filter.strip().upper()
+    race_vids = {spec[0] for spec in _SHADOW_RACE_SPECS}
+    cum_buckets = _empty_shadow_buckets()
+    today_buckets = _empty_shadow_buckets()
+
+    if path.is_file():
+        for ln in path.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                rec = json.loads(ln)
+            except Exception as exc:
+                _record_parse_error(path, exc)
+                continue
+            if lf and lf != "ALL" and str(rec.get("lane", "")).upper() != lf:
+                continue
+            rec_dt = str(rec.get("exit_time") or rec.get("entry_time") or "")[:10]
+            if len(rec_dt) != 10 or not (start_date <= rec_dt <= end_date):
+                continue
+            variants = rec.get("variants", {}) or {}
+            _accumulate_shadow_variants(variants, race_vids, cum_buckets)
+            if rec_dt == today_date:
+                _accumulate_shadow_variants(variants, race_vids, today_buckets)
+
+    rows: List[Dict[str, Any]] = []
+    for vid, label, rule_short, is_live in _SHADOW_RACE_SPECS:
+        c_cnt = int(cum_buckets["counts"].get(vid, 0))
+        c_wins = int(cum_buckets["wins"].get(vid, 0))
+        c_tot = float(cum_buckets["totals"].get(vid, 0.0))
+        c_base = float(cum_buckets["paired_base_totals"].get(vid, 0.0))
+        t_cnt = int(today_buckets["counts"].get(vid, 0))
+        t_tot = float(today_buckets["totals"].get(vid, 0.0))
+        t_base = float(today_buckets["paired_base_totals"].get(vid, 0.0))
+        rows.append(
+            {
+                "id": vid,
+                "label": label,
+                "rule_short": rule_short,
+                "is_live": is_live,
+                "today_trades": t_cnt,
+                "today_net_pnl_inr": round(t_tot, 2),
+                "today_delta_vs_live_inr": 0.0 if is_live else round(t_tot - t_base, 2),
+                "trades": c_cnt,
+                "win_rate_pct": round((c_wins / c_cnt) * 100.0, 1) if c_cnt > 0 else 0.0,
+                "net_pnl_inr": round(c_tot, 2),
+                "avg_pnl_inr": round(c_tot / c_cnt, 2) if c_cnt > 0 else 0.0,
+                "delta_vs_live_inr": 0.0 if is_live else round(c_tot - c_base, 2),
+                "tracking_open": int(cum_buckets["tracking"].get(vid, 0)),
+                "censored": int(cum_buckets["censored"].get(vid, 0)),
+            }
+        )
+
+    active_rows = [r for r in rows if r["trades"] > 0]
+    if active_rows:
+        leader = max(
+            active_rows,
+            key=lambda r: (r["delta_vs_live_inr"], r["net_pnl_inr"], 1 if r["is_live"] else 0),
+        )
+        leader_id = str(leader["id"])
+        leader_label = str(leader["label"])
+        leader_delta = float(leader["delta_vs_live_inr"])
+    else:
+        leader_id = ""
+        leader_label = "Awaiting paired trades"
+        leader_delta = 0.0
+
+    return {
+        "start_date": start_date,
+        "end_date": end_date,
+        "today_date": today_date,
+        "day_num": day_num,
+        "duration_days": duration_days,
+        "lane": lf or "ALL",
+        "leader_id": leader_id,
+        "leader_label": leader_label,
+        "leader_delta_inr": leader_delta,
+        "variants": rows,
     }
 
 
@@ -3190,6 +3316,9 @@ def _route_api_advisor(ctx: _DashboardCtx):
                 "pillar_a": s_strats,
                 "pillar_b": s_ghosts,
                 "pillar_c": s_vars,
+                "shadow_race": _build_shadow_race_summary(
+                    ctx.rdir / "shadow_trades.jsonl", lane_filter=lane_q
+                ),
                 "filter_governance": fg,
                 "filter_alerts": fg.get("alerts") or [],
                 "active_experiments": (fg.get("experiments") or {}).get("active") or {},

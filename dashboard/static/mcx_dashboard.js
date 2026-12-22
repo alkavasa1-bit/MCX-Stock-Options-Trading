@@ -42,6 +42,8 @@
     EXIT_RUNG15_FLOOR: "Rung 1.5 Floor",
     EXIT_RUNG2_FLOOR: "Rung 2 Floor",
     EXIT_RUNG3_TARGET: "Rung 3 Target",
+    EXIT_GEAR1_TRAIL_FLOOR: "Gear 1 Trail Floor",
+    EXIT_GEAR2_STEP_FLOOR: "Gear 2 ₹500 Step",
     EXIT_OPT_SL: "Option Stop",
     EXIT_UNDERLYING_SL: "Underlying Stop",
     EXIT_DEAD_TRADE: "Dead Trade Exit",
@@ -3072,8 +3074,83 @@
   // =========================================================================
   // TAB 5: ACTION PLAN (FOCUSED LINEAR/RAMP DECISION WORK QUEUE)
   // =========================================================================
+  function renderShadowRaceCard(race) {
+    const winPill = $("shadowRaceWindowPill");
+    const leadPill = $("shadowRaceLeaderPill");
+    const body = $("shadowRaceBody");
+    if (!winPill || !leadPill || !body) return;
+    if (!race || !Array.isArray(race.variants)) {
+      body.innerHTML = '<tr><td colspan="9" class="empty-cell">No paired shadow trades in the 2-week window yet.</td></tr>';
+      return;
+    }
+    const dayNum = Number(race.day_num || 0);
+    const dur = Number(race.duration_days || 14);
+    const laneSuffix = race.lane && race.lane !== "ALL" ? ` · ${race.lane}` : "";
+    winPill.textContent = `Day ${dayNum} / ${dur} · ${race.start_date || ""} → ${race.end_date || ""}${laneSuffix}`;
+
+    if (race.leader_id) {
+      const isLiveLeader = race.leader_id === "V0_BASELINE";
+      const delta = Number(race.leader_delta_inr || 0);
+      leadPill.textContent = isLiveLeader
+        ? `Leader: ${race.leader_label}`
+        : `Leader: ${race.leader_label} (${fmtInr(delta, true)} vs Live)`;
+      leadPill.className = `pill ${!isLiveLeader && delta > 0 ? "pill-green" : isLiveLeader ? "pill-blue" : "pill-muted"}`;
+    } else {
+      leadPill.textContent = race.leader_label || "Awaiting paired trades";
+      leadPill.className = "pill pill-muted";
+    }
+
+    body.innerHTML = race.variants
+      .map((v) => {
+        const isLive = !!v.is_live;
+        const isLeader = !!race.leader_id && race.leader_id === v.id && Number(v.trades || 0) > 0;
+        const badges = [];
+        if (isLive) badges.push('<span class="pill pill-blue">Active</span>');
+        if (isLeader) badges.push('<span class="pill pill-green">Leader</span>');
+        const tCnt = Number(v.today_trades || 0);
+        const tNet = Number(v.today_net_pnl_inr || 0);
+        const tDelta = Number(v.today_delta_vs_live_inr || 0);
+        const cCnt = Number(v.trades || 0);
+        const cNet = Number(v.net_pnl_inr || 0);
+        const cAvg = Number(v.avg_pnl_inr || 0);
+        const cDelta = Number(v.delta_vs_live_inr || 0);
+        const openTrack = Number(v.tracking_open || 0);
+        const trackTag = openTrack > 0 ? ` <span class="pill pill-blue">${openTrack} live</span>` : "";
+        const tDeltaHtml = isLive
+          ? '<span class="muted">Baseline</span>'
+          : tCnt > 0
+            ? `<span class="${pnlCls(tDelta)}">${fmtInr(tDelta, true)}</span>`
+            : '<span class="muted">—</span>';
+        const cDeltaHtml = isLive
+          ? '<span class="muted">Baseline</span>'
+          : cCnt > 0
+            ? `<span class="${pnlCls(cDelta)}">${fmtInr(cDelta, true)}</span>`
+            : '<span class="muted">—</span>';
+        return `
+          <tr>
+            <td>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <strong>${esc(v.label || v.id)}</strong>${badges.join("")}
+              </div>
+              <div class="sub-cell">${esc(v.rule_short || "")}</div>
+            </td>
+            <td class="num">${tCnt}</td>
+            <td class="num ${tCnt > 0 ? pnlCls(tNet) : "muted"}">${tCnt > 0 ? fmtInr(tNet, true) : "—"}</td>
+            <td class="num">${tDeltaHtml}</td>
+            <td class="num">${cCnt}${trackTag}</td>
+            <td class="num">${cCnt > 0 ? `${Number(v.win_rate_pct || 0).toFixed(1)}%` : "—"}</td>
+            <td class="num ${cCnt > 0 ? pnlCls(cNet) : "muted"}">${cCnt > 0 ? fmtInr(cNet, true) : "—"}</td>
+            <td class="num ${cCnt > 0 ? pnlCls(cAvg) : "muted"}">${cCnt > 0 ? fmtInr(cAvg, true) : "—"}</td>
+            <td class="num">${cDeltaHtml}</td>
+          </tr>
+        `;
+      })
+      .join("");
+  }
+
   function renderActionPlan(data) {
     if (!data) return;
+    renderShadowRaceCard(data.shadow_race);
     if (Array.isArray(data.filter_alerts)) renderFilterAlertBanner(data.filter_alerts);
     const allCards = data.cards || [];
 

@@ -412,6 +412,8 @@ def apply_dynamic_ofi_floor_to_pos(
     objects. STAGE1_OFI_SHIELD sets ofi_shield_armed without incrementing active_rung
     so evaluate_classic_three_rung can still upgrade to rung1_floor_r (+0.25R).
     """
+    if not bool(getattr(opt_micro, "ofi_ready", True)):
+        return None
     dyn_stage, dyn_sl = compute_dynamic_microstructure_floor(
         entry_fill=float(getattr(pos, "entry_fill", 0.0)),
         confirmed_peak_bid=float(getattr(pos, "peak_bid", 0.0)),

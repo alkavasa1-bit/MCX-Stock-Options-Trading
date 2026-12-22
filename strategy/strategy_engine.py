@@ -19,7 +19,6 @@ from core.pricing import (
     compute_opt_risk_pts,
     compute_order_charges,
     compute_structural_risk_pts,
-    round_to_tick,
     shadow_entry_price,
 )
 from execution.risk_manager import RiskManager

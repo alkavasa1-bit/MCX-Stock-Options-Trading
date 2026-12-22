@@ -1,0 +1,212 @@
+"""v4.4 Shadow Strategy Lab, Shadow Evaluator & Filter Governance Suite."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+from pathlib import Path
+import tempfile
+import unittest
+
+from core import clock
+from core import models as m
+from dashboard import filter_governance as fg
+from feed.market_data import MarketDataStore
+from shadow.shadow_evaluator import ShadowEvaluator
+from shadow.shadow_lab import ShadowStrategyLab, summarize_shadow_ghosts
+
+
+def _mk_contract(
+    symbol: str = "CRUDEOIL",
+    ikey: str = "MCX_FO|CRUDE_6000CE",
+    lot_size: int = 100,
+    exchange: str = "MCX_FO",
+) -> m.Contract:
+    return m.Contract(
+        symbol=symbol,
+        exchange=exchange,
+        instrument_key=ikey,
+        trading_symbol=f"{symbol}_6000CE",
+        side=m.Side.CE,
+        strike=6000.0,
+        expiry=date(2027, 1, 15),
+        lot_size=lot_size,
+        tick_size=0.10 if exchange == "MCX_FO" else 0.05,
+        freeze_qty=10000,
+    )
+
+
+def _mk_closed_trade_with_trail(
+    exit_ts: datetime,
+    *,
+    entry_fill: float = 100.0,
+    opt_risk_pts: float = 20.0,
+    exit_fill: float = 106.0,
+    exit_reason: str = "EXIT_STAGNATION",
+) -> m.ClosedTrade:
+    entry_ts = exit_ts - timedelta(minutes=10)
+    trail = [
+        [int((entry_ts + timedelta(seconds=10)).timestamp()), 104.0, 6008.0],
+        [int((entry_ts + timedelta(seconds=90)).timestamp()), 106.0, 6012.0],
+    ]
+    return m.ClosedTrade(
+        trade_id=f"TR_{int(exit_ts.timestamp())}",
+        lane=m.Lane.MCX_CRUDE,
+        profile_key="CRUDEOIL",
+        symbol="CRUDEOIL",
+        contract_key="MCX_FO|CRUDE_6000CE",
+        trading_symbol="CRUDEOIL_6000CE",
+        side=m.Side.CE,
+        lot_size=100,
+        lots=1,
+        entry_ts=entry_ts,
+        exit_ts=exit_ts,
+        entry_fill=entry_fill,
+        exit_fill=exit_fill,
+        initial_opt_risk_pts=opt_risk_pts,
+        exit_reason=exit_reason,
+        gross_pnl_inr=(exit_fill - entry_fill) * 100,
+        charges_inr=80.0,
+        net_pnl_inr=(exit_fill - entry_fill) * 100 - 80.0,
+        net_r=((exit_fill - entry_fill) * 100 - 80.0) / (opt_risk_pts * 100),
+        mfe_r=0.30,
+        mae_r=0.05,
+        bars_held=2,
+        active_rung_reached=0,
+        exit_stage="OPEN_RISK",
+        setup_reason="DONCHIAN_5M",
+        tick_trail=trail,
+        tick_size=0.10,
+        underlying_sl=5960.0,
+        underlying_entry=6000.0,
+    )
+
+
+class TestShadowStrategyLab(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.reports_dir = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_spawn_ghost_floor_cap_sync_and_iv_crush_wiring(self) -> None:
+        lab = ShadowStrategyLab(reports_dir=self.reports_dir)
+        now = datetime(2026, 12, 22, 16, 0, 0, tzinfo=clock.IST)
+        c = _mk_contract()
+        q = m.Quote(
+            instrument_key=c.instrument_key,
+            ts=now,
+            ltp=150.0,
+            bid=149.5,
+            ask=150.5,
+            bid_depth=[m.DepthLevel(149.5, 500, 2)],
+            ask_depth=[m.DepthLevel(150.5, 500, 2)],
+            delta=0.50,
+            iv=40.0,
+            vega=2.5,
+        )
+        sp = lab.spawn_blocked_ghost(
+            "EVAPORATING_BID",
+            "CRUDEOIL",
+            "CRUDEOIL",
+            m.Side.CE,
+            now - timedelta(minutes=5),
+            6000.0,
+            25.0,
+            c,
+            q,
+            now,
+        )
+        self.assertIsNotNone(sp)
+        self.assertEqual(sp.entry_iv, 40.0)
+        self.assertEqual(sp.entry_vega, 2.5)
+        self.assertLess(sp.underlying_sl, 6000.0)
+        self.assertGreater(sp.opt_risk_pts, 0.0)
+
+        closed = []
+        for b in range(1, 4):
+            res = lab.on_5m_bar_close(
+                c.instrument_key,
+                148.0,
+                now + timedelta(minutes=5 * b),
+                live_iv=30.0,
+                shadow_id=sp.shadow_id,
+            )
+            closed.extend(res)
+        self.assertEqual(len(closed), 1)
+        self.assertEqual(closed[0]["exit_reason"], "EXIT_IV_CRUSH_STALL")
+
+        summary = summarize_shadow_ghosts(reports_dir=self.reports_dir)
+        self.assertIn("GHOST:EVAPORATING_BID", summary)
+        self.assertEqual(summary["GHOST:EVAPORATING_BID"]["trades"], 1)
+
+
+class TestShadowEvaluator(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.reports_dir = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_four_variant_replay_and_stale_underlying_micro_stub_parity(self) -> None:
+        """Bug #3 regression: ShadowEvaluator pending variants must ignore 1-tick micro-stub when underlying_ltp <= 0."""
+        ev = ShadowEvaluator(reports_dir=self.reports_dir)
+        t0 = datetime(2026, 12, 22, 16, 10, 0, tzinfo=clock.IST)
+        tr = _mk_closed_trade_with_trail(t0)
+        ev.evaluate_closed_trade(tr, track_open=True)
+        self.assertTrue(len(ev.active_contract_keys()) >= 1)
+
+        # 1-tick micro-stub with stale underlying (0.0) must NOT prematurely stop out pending variants
+        ev.on_tick("MCX_FO|CRUDE_6000CE", 0.05, t0 + timedelta(seconds=5), underlying_ltp=0.0)
+        self.assertTrue(
+            len(ev.active_contract_keys()) >= 1,
+            "Pending variants were falsely stopped out by 1-tick micro-stub with stale underlying",
+        )
+
+        # Clean target/EOD flatten
+        md = MarketDataStore()
+        ev.flatten_all("EXIT_EOD_FLATTEN", md, t0 + timedelta(hours=2), force_mark=True)
+        self.assertEqual(len(ev.active_contract_keys()), 0)
+
+
+class TestFilterGovernance(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.reports_dir = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_experiment_lock_and_graduation_lifecycle(self) -> None:
+        now = datetime(2026, 12, 22, 16, 0, 0, tzinfo=clock.IST)
+        prev_g = {"EVAPORATING_BID": "LIVE", "SPRD_TIGHT_SHADOW": "SHADOW"}
+        new_g = {"EVAPORATING_BID": "LIVE", "SPRD_TIGHT_SHADOW": "LIVE"}
+        state = fg.record_filter_change_experiments(
+            self.reports_dir, prev_g, new_g, {}, {}, checkpoint_id="cp_test", now_ist=now
+        )
+        active = state.get("active") or {}
+        self.assertEqual(len(active), 1)
+        exp_id = next(iter(active.values()))["experiment_id"]
+
+        # Promoting a second concurrent filter to LIVE while one is ACTIVE must be locked
+        lock_err = fg.check_experiment_lock(
+            self.reports_dir,
+            {**new_g, "OPT_BELOW_ATP": "SHADOW"},
+            {**new_g, "OPT_BELOW_ATP": "LIVE"},
+            {},
+            {},
+        )
+        self.assertIsNotNone(lock_err)
+
+        ok, _msg, grad = fg.graduate_experiment(self.reports_dir, exp_id, now_ist=now)
+        self.assertTrue(ok)
+        self.assertIsNotNone(grad)
+
+        gov = fg.evaluate_filter_governance(self.reports_dir, [], [], now_ist=now)
+        self.assertIn("filter_audit", gov)
+        self.assertIn("experiments", gov)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -450,6 +450,8 @@ FILTER_DISPLAY: Dict[str, str] = {
     "LOW_PRE_ENTRY_DRIFT": "Low 5m Drift",
     "EXHAUSTION_EXTENDED": "Extended / Exhausted",
     "IV_SPIKE_PRE5M": "Pre-Entry IV Spike",
+    "COUNTER_NIFTY_WEAK_RS": "Counter-NIFTY Weak RS",
+    "SPRD_TIGHT_SHADOW": "Tight Spread (1.0%)",
 }
 _FILTER_DISPLAY = FILTER_DISPLAY
 
@@ -1323,7 +1325,7 @@ def generate_daily_quant_brief(
     ops_status = "CLEAN" if err_alerts == 0 else f"ATTN ({err_alerts} errors)"
 
     freeze_until = str(getattr(cfg, "CODE_FREEZE_UNTIL", "") or "N/A")
-    ver = str(getattr(cfg, "STRATEGY_VERSION", "v4.3"))
+    ver = str(getattr(cfg, "STRATEGY_VERSION", "v4.4"))
     ckpt = str(getattr(cfg, "STRATEGY_CHECKPOINT", ""))
 
     lines: List[str] = [f"# Nightly Quant Brief — {day}", ""]

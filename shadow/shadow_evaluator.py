@@ -1,5 +1,5 @@
 """4-variant counterfactual shadow evaluator powered by shared execution/exits.py math
-(v4.3 Post-Exit Continuation).
+(v4.4 Post-Exit Continuation).
 """
 
 from __future__ import annotations
@@ -76,6 +76,7 @@ class _PendingExitVariant:
         underlying_ltp: float = 0.0,
     ) -> bool:
         profile = self._profile()
+        u_stale = underlying_ltp <= 0
         if underlying_ltp > 0 and self.underlying_sl > 0 and self.side:
             u_breached = (
                 self.side == "CE" and underlying_ltp <= self.underlying_sl
@@ -87,14 +88,20 @@ class _PendingExitVariant:
             u_healthy = False
         repeated_stub = bool(
             prev_bid
-            and exits.is_micro_stub_glitch(prev_bid, self.entry_fill, u_healthy)
+            and exits.is_micro_stub_glitch(
+                prev_bid, self.entry_fill, u_healthy, underlying_stale=u_stale
+            )
         )
         if exits.is_catastrophic_opt_breach(
-            bid, self.entry_fill, self.r_pts, u_healthy and not repeated_stub
+            bid,
+            self.entry_fill,
+            self.r_pts,
+            u_healthy and not repeated_stub,
+            underlying_stale=u_stale and not repeated_stub,
         ):
             return True
         if bid <= eff_sl and not exits.is_micro_stub_glitch(
-            bid, self.entry_fill, u_healthy
+            bid, self.entry_fill, u_healthy, underlying_stale=u_stale
         ):
             self.sl_breach_ticks += 1
             req_ticks = (
@@ -108,6 +115,7 @@ class _PendingExitVariant:
                 self.r_pts,
                 self.entry_fill,
                 u_healthy and not repeated_stub,
+                underlying_stale=u_stale and not repeated_stub,
             )
             if self.sl_breach_ticks >= req_ticks or deep:
                 return True

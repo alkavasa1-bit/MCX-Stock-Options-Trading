@@ -1,6 +1,6 @@
 """Incremental O(1) multi-timeframe bar builder, ignition ER, and orderbook flow
 analytics
-(v4.3).
+(v4.4).
 """
 
 from __future__ import annotations
@@ -216,7 +216,8 @@ class _MicroTracker:
             win.popleft()
 
     def on_tick(self, q: m.Quote, trade_qty: int) -> None:
-        self.ticks_seen += 1
+        if not q.is_snapshot:
+            self.ticks_seen += 1
         self.last_trade_qty = int(max(0, trade_qty))
         ts_s = q.ts.timestamp()
         if q.atp > 0:

@@ -1,4 +1,4 @@
-"""Isolated Asyncio Supervisor for MCX Energy & NSE Top-10 Single-Stock Options (v4.3
+"""Isolated Asyncio Supervisor for MCX Energy & NSE Top-10 Single-Stock Options (v4.4
 Paper + 3-Pillar Shadow Lab).
 """
 
@@ -1710,7 +1710,7 @@ class ExpansionDaemon:
                 live_bid = q.bid if q.bid > 0 else 0.0
             else:
                 live_bid = pos.last_live_bid if (pos.last_live_bid or 0.0) > 0 else 0.0
-            live_iv = self.md.microstructure(pos.contract.instrument_key).iv
+            live_iv = self.md.microstructure(pos.contract.instrument_key, now=now).iv
             holding_trend, u_ofi_z = self._underlying_trend_context(
                 pos.symbol, pos.profile_key, pos.contract.side, now
             )
@@ -1743,7 +1743,7 @@ class ExpansionDaemon:
                 )
             else:
                 s_bid = sp.last_live_bid if (sp.last_live_bid or 0.0) > 0 else 0.0
-            live_iv = self.md.microstructure(sp.contract.instrument_key).iv
+            live_iv = self.md.microstructure(sp.contract.instrument_key, now=now).iv
             holding_trend, u_ofi_z = self._underlying_trend_context(
                 sp.symbol, sp.profile_key, sp.contract.side, now
             )

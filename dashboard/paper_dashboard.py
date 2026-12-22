@@ -1,5 +1,5 @@
 """Local 6-Tab Interactive Decision-Cockpit Paper Trading Dashboard on 127.0.0.1:8501
-(v4.3).
+(v4.4).
 """
 
 from __future__ import annotations
@@ -7,7 +7,7 @@ from __future__ import annotations
 import ast
 import csv
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import datetime
 import difflib
 import hashlib
 import hmac
@@ -2827,6 +2827,7 @@ def _route_health(ctx: _DashboardCtx):
             "open_positions": len(st.get("open_positions", [])),
             "open_shadows": int(st.get("open_shadows_count", 0)),
             "parse_errors": get_parse_errors(),
+            "ingress_telemetry": st.get("ingress_telemetry", {}),
         }
     )
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
@@ -3682,6 +3683,15 @@ def _standalone_state_provider(rdir: Optional[Path] = None) -> Dict[str, Any]:
         "subscribed_keys": 0,
         "last_tick_ts": None,
         "tick_age_sec": None,
+        "ingress_telemetry": {
+            "dropped_stale_ticks": 0,
+            "dropped_future_ticks": 0,
+            "dropped_ooo_ticks": 0,
+            "seeded_snapshots": 0,
+            "deduped_quotes": 0,
+            "bar_close_late_count": 0,
+            "bar_close_late_post_reconnect": 0,
+        },
         "tickers": [
             default_ticker_row("CRUDEOIL", "CRUDE", "MCX_FO"),
             default_ticker_row("NATGASMINI", "NATGAS", "MCX_FO"),

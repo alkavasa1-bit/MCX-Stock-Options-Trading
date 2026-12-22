@@ -1,5 +1,5 @@
 # MCX & Stock Options Trading — Architecture, Governance & Node Map
-Updated: 2026-12-22 IST | Active Python modules: 39 (29 production + 10 tests) | Strategy: `v4.4` (4 shadow variants) | Frontend assets: 4 (`mcx_dashboard.html`, `mcx_helpers.js`, `mcx_dashboard.js`, `mcx_dashboard.css`)
+Updated: 2026-12-22 IST | Active Python modules: 35 (29 production + 6 tests) | Strategy: `v4.4` (4 shadow variants) | Frontend assets: 4 (`mcx_dashboard.html`, `mcx_helpers.js`, `mcx_dashboard.js`, `mcx_dashboard.css`)
 
 > **Single Authoritative Architecture & Dependency Reference:** Read this file first before editing any module, constant, schema, route, or ops script. Do not create a duplicate `ARCHITECTURE.md` or `AGENTS.md` — keep all governance rules, data flows, and cross-file blast-radius contracts unified here.
 
@@ -45,15 +45,15 @@ Whenever you edit a file on the left, **always check and update all correlated f
 
 | If You Edit... | Check & Keep in Sync... |
 | :--- | :--- |
-| `trading_params.py` | `core/config.py` (validators & `AssetProfile`), `dashboard/paper_dashboard.py` (`_EDITABLE_SCALARS`, `_EDITABLE_PROFILE_KEYS`, params renderer), `dashboard/filter_governance.py`, `tests/test_config_and_ops.py`, `tests/test_strategy_and_exits.py` |
+| `trading_params.py` | `core/config.py` (validators & `AssetProfile`), `dashboard/paper_dashboard.py` (`_EDITABLE_SCALARS`, `_EDITABLE_PROFILE_KEYS`, params renderer), `dashboard/filter_governance.py`, `tests/test_01_config_hygiene_and_architecture.py`, `tests/test_03_strategy_and_filters.py` |
 | `core/models.py` (`Quote`, `Bar`, `Contract`, `Position`, `ClosedTrade`) | `daemon.py`, `feed/market_data.py`, `feed/v3_feed.py`, `strategy/strategy_engine.py`, `execution/position_manager.py`, `execution/execution_engine.py`, `shadow/shadow_lab.py`, `dashboard/paper_dashboard.py` |
 | `core/clock.py` (DST/EIA/session windows) | `daemon.py`, `feed/instrument_resolver.py`, `strategy/strategy_engine.py`, `execution/position_manager.py`, `shadow/shadow_evaluator.py`, `shadow/shadow_lab.py`, `dashboard/paper_dashboard.py` |
-| `execution/exits.py` (stops, rungs, OFI shield, stall guards) | `execution/position_manager.py`, `shadow/shadow_evaluator.py`, `shadow/shadow_lab.py`, `dashboard/paper_dashboard.py` (`describe_exit_milestones`), `dashboard/analytics.py`, `tests/test_strategy_and_exits.py`, `tests/test_neon_audit_fixes.py` |
-| `core/pricing.py` (charges, `round_to_tick`, `book_price`, `shadow_entry_price`) | `execution/execution_engine.py`, `execution/exits.py`, `execution/risk_manager.py`, `execution/position_manager.py`, `strategy/strategy_engine.py`, `shadow/shadow_evaluator.py`, `shadow/shadow_lab.py`, `daemon.py`, `dashboard/paper_dashboard.py`, `tests/test_execution_and_risk.py` |
-| `daemon.py` (`_build_dashboard_state_unlocked` payload / SSE events) | `dashboard/paper_dashboard.py`, `dashboard/static/mcx_dashboard.js`, `tests/test_dashboard_and_api.py`, `tests/test_execution_and_risk.py` |
-| `dashboard/paper_dashboard.py` (routes, JSON payloads, CSRF/freeze) | `dashboard/static/mcx_dashboard.js`, `dashboard/templates/mcx_dashboard.html`, `dashboard/analytics.py`, `dashboard/filter_governance.py`, `tests/test_dashboard_and_api.py`, `tests/test_config_and_ops.py` |
+| `execution/exits.py` (stops, rungs, OFI shield, stall guards) | `execution/position_manager.py`, `shadow/shadow_evaluator.py`, `shadow/shadow_lab.py`, `dashboard/paper_dashboard.py` (`describe_exit_milestones`), `dashboard/analytics.py`, `tests/test_04_risk_execution_and_exits.py`, `tests/test_05_shadow_and_governance.py` |
+| `core/pricing.py` (charges, `round_to_tick`, `book_price`, `shadow_entry_price`) | `execution/execution_engine.py`, `execution/exits.py`, `execution/risk_manager.py`, `execution/position_manager.py`, `strategy/strategy_engine.py`, `shadow/shadow_evaluator.py`, `shadow/shadow_lab.py`, `daemon.py`, `dashboard/paper_dashboard.py`, `tests/test_04_risk_execution_and_exits.py` |
+| `daemon.py` (`_build_dashboard_state_unlocked` payload / SSE events) | `dashboard/paper_dashboard.py`, `dashboard/static/mcx_dashboard.js`, `tests/test_06_daemon_dashboard_and_e2e.py` |
+| `dashboard/paper_dashboard.py` (routes, JSON payloads, CSRF/freeze) | `dashboard/static/mcx_dashboard.js`, `dashboard/templates/mcx_dashboard.html`, `dashboard/analytics.py`, `dashboard/filter_governance.py`, `tests/test_01_config_hygiene_and_architecture.py`, `tests/test_06_daemon_dashboard_and_e2e.py` |
 | `dashboard/static/mcx_helpers.js` (`window.MCXHelpers`) | `dashboard/templates/mcx_dashboard.html` (`<script>` load order), `dashboard/static/mcx_dashboard.js` (line 6 destructuring) |
-| `ops/com.titanium.mcx.paper.plist` / `ops/start_detached.sh` / `ops/install_launchagent.sh` | `core/config.py` (env vars & lock path), `dashboard/paper_dashboard.py` (`/api/logs`, `/api/restart`), `tests/test_config_and_ops.py`, `tests/test_strategy_and_exits.py` |
+| `ops/com.titanium.mcx.paper.plist` / `ops/start_detached.sh` / `ops/install_launchagent.sh` | `core/config.py` (env vars & lock path), `dashboard/paper_dashboard.py` (`/api/logs`, `/api/restart`), `tests/test_01_config_hygiene_and_architecture.py` |
 
 ---
 
@@ -99,14 +99,10 @@ Whenever you edit a file on the left, **always check and update all correlated f
 - **`ops/install_launchagent.sh`** — validates & bootstraps LaunchAgent
 - **`ops/start_detached.sh`** — detached POSIX fallback launcher / LaunchAgent kickstarter
 
-### Test Modules (10 — 242 `unittest` Cases)
-- `tests/test_config_and_ops.py` (25t)
-- `tests/test_dashboard_and_api.py` (31t)
-- `tests/test_execution_and_risk.py` (44t)
-- `tests/test_feed_and_broker.py` (19t)
-- `tests/test_shadow_and_governance.py` (11t)
-- `tests/test_strategy_and_exits.py` (25t)
-- `tests/test_f1_f27_hardening.py` (16t)
-- `tests/test_audit_baseline.py` (6t)
-- `tests/test_neon_audit_fixes.py` (33t)
-- `tests/test_mistral_audit_fixes.py` (17t)
+### Test Modules (6 — 43 `unittest` Cases, Clean `v4.4` 0→100 & 100→0 Suite)
+- `tests/test_01_config_hygiene_and_architecture.py` (9t) — `v4.4` SSOT, `FILTER_ACTION`↔`FILTER_DISPLAY` parity, validators, 1-way package DAG, AST hygiene, JS↔Flask/DOM parity, LaunchAgent plist, `NODE_MAP.md` inventory parity
+- `tests/test_02_feed_and_market_data.py` (11t) — `UpstoxV3FeedClient` dedup heartbeat, `marketInfo`, rolled-back `ltt_ms` clamping, priority cap, `MarketDataStore` snapshot/OFI/flush/OOO, broker API 403/423/retry, candle fetcher, resolver
+- `tests/test_03_strategy_and_filters.py` (6t) — disabled intrabar, closed-bar breakout + `SPRD_TIGHT_SHADOW`, 20s stale print gate, per-profile `EVAPORATING_BID`, chase-gated `EXHAUSTION_EXTENDED`, entry window
+- `tests/test_04_risk_execution_and_exits.py` (8t) — `RiskManager` cooldowns & 0.20R win-streak reset, `PAPER_ONLY_LOCK`, depth-walk & statutory charges, `ofi_ready` guard, 3-rung progression, micro-stub & dead-trade/IV-crush guards
+- `tests/test_05_shadow_and_governance.py` (3t) — `ShadowStrategyLab` ghost FLOOR+CAP & IV-crush, `ShadowEvaluator` stale-underlying micro-stub parity, `filter_governance` experiment lock & graduation
+- `tests/test_06_daemon_dashboard_and_e2e.py` (6t) — `ExpansionDaemon` state & 5m clock `now=now`, `/health` `ingress_telemetry`, Flask read/mutation routes, CSRF/Origin enforcement, params preview, `v4.4` Quant Brief

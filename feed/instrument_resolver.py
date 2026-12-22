@@ -1,5 +1,5 @@
 """Upstox BOD JSON instrument resolver, per-exchange live holidays, DTE calculator, and
-NSE F&O ban/earnings loader (v4.3).
+NSE F&O ban/earnings loader (v4.4).
 """
 
 from __future__ import annotations

@@ -368,6 +368,9 @@ class UpstoxV3FeedClient:
         quotes: List[m.Quote] = []
 
         is_snapshot = feed_resp.type == self._pb2.initial_feed
+        if (not is_snapshot) and feed_resp.feeds:
+            if self.last_tick_ts is None or frame_ts > self.last_tick_ts:
+                self.last_tick_ts = frame_ts
         for ikey, feed in feed_resp.feeds.items():
             quote = self._decode_single_feed(ikey, feed, frame_ts, is_snapshot)
             if quote is not None:

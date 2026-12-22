@@ -1,5 +1,5 @@
 """
-dashboard/filter_governance.py — Clean v4.3 Filter Governance, 6-Gate Promotion Scorer,
+dashboard/filter_governance.py — Clean v4.4 Filter Governance, 6-Gate Promotion Scorer,
 Per-Lane Override Support, Single-Slot Sequential Experiment Lock & Alert Engine.
 
 Design principles:

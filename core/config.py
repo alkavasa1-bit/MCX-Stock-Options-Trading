@@ -1,5 +1,5 @@
 """Dynamic SSOT Config Loader & Startup Validator for MCX & NSE Stock Options Desk
-(v4.3).
+(v4.4).
 
 All editable trading parameters live strictly in root `trading_params.py`. This module
 dynamically exposes every constant from `trading_params.py` via `__getattr__` so adding
@@ -314,6 +314,12 @@ def _validate_entry_limits(pm: Any) -> None:
         raise ConfigValidationError("ARMED_INTRABAR_MAX_VWAP_ATR must be > 0")
     if float(pm.ARMED_INTRABAR_MIN_BREAK_ATR) < 0.0:
         raise ConfigValidationError("ARMED_INTRABAR_MIN_BREAK_ATR must be >= 0")
+    sprd_100 = float(getattr(pm, "SPRD_TIGHT_SHADOW_100_PCT", 0.010))
+    sprd_150 = float(getattr(pm, "SPRD_TIGHT_SHADOW_150_PCT", 0.015))
+    if not (0.0 < sprd_100 < sprd_150 <= 0.20):
+        raise ConfigValidationError(
+            f"Invalid SPRD_TIGHT_SHADOW bounds ({sprd_100}, {sprd_150})"
+        )
 
 
 def _validate_profile_core(name: str, p: AssetProfile) -> None:
@@ -385,6 +391,10 @@ def _validate_profile_bounds(name: str, p: AssetProfile) -> None:
     if p.max_opt_ltt_age_sec <= 0.0:
         raise ConfigValidationError(
             f"{name}: max_opt_ltt_age_sec must be > 0, got {p.max_opt_ltt_age_sec}"
+        )
+    if p.post_loss_cooldown_bars < 0 or p.post_win_cooldown_bars < 0:
+        raise ConfigValidationError(
+            f"{name}: post_loss_cooldown_bars and post_win_cooldown_bars must be >= 0"
         )
 
 

@@ -346,14 +346,14 @@ class TestFullExpansionPipeline(unittest.TestCase):
             # SL
             t1 = now + timedelta(minutes=3)
             self.assertIsNone(
-                pm.on_tick(pos.trade_id, pos.entry_fill + 0.65 * r_pts, 1408.0, t1)
+                pm.on_tick(pos.trade_id, pos.entry_fill + 0.85 * r_pts, 1408.0, t1)
             )
             # 1st tick alone must not arm (2-tick peak confirmation)
             self.assertEqual(pos.active_rung, 0)
             self.assertIsNone(
                 pm.on_tick(
                     pos.trade_id,
-                    pos.entry_fill + 0.70 * r_pts,
+                    pos.entry_fill + 0.90 * r_pts,
                     1409.0,
                     t1 + timedelta(seconds=1),
                 )
@@ -364,9 +364,9 @@ class TestFullExpansionPipeline(unittest.TestCase):
             self.assertGreater(s1_sl, pos.entry_fill)
 
             # Verify Stage 2 adaptive trail ratchets SL monotonically on 2-tick
-            # confirmed runner peak (+1.30R, below 1.50R+ hard TP)
+            # confirmed runner peak (+1.50R, below 2.75R hard TP)
             t2 = now + timedelta(minutes=15)
-            r2_bid = round_to_tick(pos.entry_fill + 1.30 * r_pts, 0.05)
+            r2_bid = round_to_tick(pos.entry_fill + 1.50 * r_pts, 0.05)
             self.assertIsNone(pm.on_tick(pos.trade_id, r2_bid, 1420.0, t2))
             self.assertIsNone(
                 pm.on_tick(
@@ -1566,7 +1566,7 @@ class TestFullExpansionPipeline(unittest.TestCase):
             self.assertTrue(ls["stepdown_active"])
             self.assertGreater(ls["cooldown_remaining_min"], 0.0)
             self.assertEqual(ls["max_daily_loss_rs"], prof_c.max_daily_loss_rs)
-            self.assertEqual(ls["entry_window"], "0930-2230")
+            self.assertEqual(ls["entry_window"], "1330-2230")
 
 
 class TestAudit20261215Repro(unittest.TestCase):
@@ -2540,41 +2540,41 @@ class TestRiskAndPositionPersistence(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             rdir = Path(td)
             pm = PositionManager(reports_dir=rdir)
-            # Use CRUDEOIL (opt_stop_confirm_ticks=3) to verify multi-tick breach
+            # Use NATGASMINI (opt_stop_confirm_ticks=2) to verify multi-tick breach
             # persistence across restart
             c = m.Contract(
-                "CRUDEOIL",
+                "NATGASMINI",
                 "MCX_FO",
-                "MCX_FO|CRD_PERS",
-                "CRUDE6000CE",
+                "MCX_FO|NG_PERS",
+                "NATGASMINI300CE",
                 m.Side.CE,
-                6000.0,
+                300.0,
                 date(2026, 12, 29),
-                100,
-                0.10,
+                250,
+                0.05,
             )
             now = datetime(2026, 12, 9, 18, 30, tzinfo=clock.IST)
             sig = m.Signal(
                 "S_PERS",
-                m.Lane.MCX_CRUDE,
-                "CRUDEOIL",
-                "CRUDEOIL",
+                m.Lane.MCX_NATGAS,
+                "NATGASMINI",
+                "NATGASMINI",
                 m.Side.CE,
                 now,
-                6000.0,
-                20.0,
+                300.0,
+                5.0,
                 "DONCHIAN_5M",
                 c,
                 100.0,
                 0.50,
                 10.0,
-                5970.0,
+                290.0,
             )
             fill = m.FillEvent(
                 "O_P",
                 "T_P",
-                m.Lane.MCX_CRUDE,
-                "CRUDEOIL",
+                m.Lane.MCX_NATGAS,
+                "NATGASMINI",
                 c,
                 m.OrderSide.BUY,
                 1,
@@ -2583,10 +2583,10 @@ class TestRiskAndPositionPersistence(unittest.TestCase):
                 now,
             )
             pos = pm.open_position(sig, fill)
-            # Trigger 1 minor breach tick (CRUDEOIL opt_stop_confirm_ticks=2 -> 1 tick
+            # Trigger 1 minor breach tick (NATGASMINI opt_stop_confirm_ticks=2 -> 1 tick
             # holds & persists)
             self.assertIsNone(
-                pm.on_tick(pos.trade_id, 89.90, 5995.0, now + timedelta(seconds=1))
+                pm.on_tick(pos.trade_id, 89.90, 298.0, now + timedelta(seconds=1))
             )
             self.assertEqual(pos.sl_breach_ticks, 1)
 

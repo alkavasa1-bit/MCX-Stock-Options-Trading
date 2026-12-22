@@ -81,7 +81,7 @@ def _make_contract(
 class TestPhase1PurgeAndRouting(unittest.TestCase):
     def test_phase1_config_invariants_and_universe_purge(self) -> None:
         cfg.validate_config(check_env_exists=False)
-        self.assertEqual(cfg.STRATEGY_VERSION, "v4.3")
+        self.assertEqual(cfg.STRATEGY_VERSION, "v4.4")
         self.assertEqual(len(cfg.STOCK_UNIVERSE), 9)
         for purged in ("SBIN", "HAL", "HINDALCO", "TCS"):
             self.assertNotIn(purged, cfg.STOCK_UNIVERSE)
@@ -116,13 +116,13 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
         self.assertEqual(cfg.PROFILES["NATGASMINI"].max_daily_loss_rs, 4_000.0)
         self.assertEqual(cfg.PROFILES["NSE_STOCK"].max_daily_loss_rs, 7_500.0)
 
-        # Windows, tick confirm, NATGASMINI risk floor, and v4.3 caps/floors
-        self.assertEqual(cfg.PROFILES["CRUDEOIL"].entry_start_hhmm, 930)
+        # Windows, tick confirm, NATGASMINI risk floor, and v4.4 caps/floors
+        self.assertEqual(cfg.PROFILES["CRUDEOIL"].entry_start_hhmm, 1330)
         self.assertEqual(cfg.PROFILES["CRUDEOIL"].consec_loss_limit, 3)
-        self.assertEqual(cfg.PROFILES["NATGASMINI"].min_trade_risk_rs, 650.0)
+        self.assertEqual(cfg.PROFILES["NATGASMINI"].min_trade_risk_rs, 450.0)
         self.assertEqual(cfg.PROFILES["NSE_STOCK"].entry_start_hhmm, 930)
         self.assertEqual(cfg.PROFILES["NSE_STOCK"].max_trades_per_symbol_day, 3)
-        self.assertAlmostEqual(cfg.PROFILES["NSE_STOCK"].rung1_floor_r, 0.25, places=2)
+        self.assertAlmostEqual(cfg.PROFILES["NSE_STOCK"].rung1_floor_r, 0.30, places=2)
         self.assertEqual(cfg.PROFILES["NSE_STOCK"].opt_stop_confirm_ticks, 1)
 
         # Market-split allowed setups & BHARTIARTL block
@@ -878,46 +878,47 @@ class TestPhase1PurgeAndRouting(unittest.TestCase):
             md_ib.quotes["NSE_EQ|ICICI_IB"] = m.Quote("NSE_EQ|ICICI_IB", now, bars_ib[-1].close, bars_ib[-1].close, bars_ib[-1].close)
             md_ib.on_tick(_opt_quote(now + timedelta(seconds=15)))
             strat_ib = StrategyEngine(md_ib, res, RiskManager(), reports_dir=rdir)
-            armed = strat_ib.arm_from_closed_bar(
-                "NSE_STOCK",
-                "ICICIBANK",
-                "NSE_EQ|ICICI_IB",
-                bars_ib[-1],
-                now,
-                True,
-                now,
-            )
-            self.assertIsNotNone(armed)
-            assert armed is not None
-            self.assertEqual(armed["setup_reason"], "INTRABAR_EMA_PB")
-            self.assertEqual(armed["side"], m.Side.CE)
+            with patch.object(cfg, "ARMED_INTRABAR_ENABLED", True):
+                armed = strat_ib.arm_from_closed_bar(
+                    "NSE_STOCK",
+                    "ICICIBANK",
+                    "NSE_EQ|ICICI_IB",
+                    bars_ib[-1],
+                    now,
+                    True,
+                    now,
+                )
+                self.assertIsNotNone(armed)
+                assert armed is not None
+                self.assertEqual(armed["setup_reason"], "INTRABAR_EMA_PB")
+                self.assertEqual(armed["side"], m.Side.CE)
 
-            t_fire = now + timedelta(seconds=15)
-            q_break = m.Quote(
-                "NSE_EQ|ICICI_IB",
-                t_fire,
-                armed["trigger_px"] + 0.5,
-                armed["trigger_px"] + 0.4,
-                armed["trigger_px"] + 0.6,
-                ltq=500,
-                vtt=200_000,
-            )
-            md_ib.on_tick(q_break)
-            ev_ib, sig_ib, v_ib = strat_ib.evaluate_armed_intrabar_trigger(
-                "NSE_STOCK",
-                "ICICIBANK",
-                "NSE_EQ|ICICI_IB",
-                q_break,
-                t_fire,
-                True,
-                t_fire,
-                {},
-            )
-            self.assertIsNotNone(sig_ib)
-            assert sig_ib is not None and v_ib is not None and ev_ib is not None
-            self.assertTrue(v_ib.approved)
-            self.assertEqual(sig_ib.setup_reason, "INTRABAR_EMA_PB")
-            self.assertNotIn("NSE_EQ|ICICI_IB", strat_ib._armed_setups)
+                t_fire = now + timedelta(seconds=15)
+                q_break = m.Quote(
+                    "NSE_EQ|ICICI_IB",
+                    t_fire,
+                    armed["trigger_px"] + 0.5,
+                    armed["trigger_px"] + 0.4,
+                    armed["trigger_px"] + 0.6,
+                    ltq=500,
+                    vtt=200_000,
+                )
+                md_ib.on_tick(q_break)
+                ev_ib, sig_ib, v_ib = strat_ib.evaluate_armed_intrabar_trigger(
+                    "NSE_STOCK",
+                    "ICICIBANK",
+                    "NSE_EQ|ICICI_IB",
+                    q_break,
+                    t_fire,
+                    True,
+                    t_fire,
+                    {},
+                )
+                self.assertIsNotNone(sig_ib)
+                assert sig_ib is not None and v_ib is not None and ev_ib is not None
+                self.assertTrue(v_ib.approved)
+                self.assertEqual(sig_ib.setup_reason, "INTRABAR_EMA_PB")
+                self.assertNotIn("NSE_EQ|ICICI_IB", strat_ib._armed_setups)
 
 
 class TestTradeFlowAuditFixes(unittest.TestCase):

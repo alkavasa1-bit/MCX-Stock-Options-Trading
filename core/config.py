@@ -297,6 +297,8 @@ def _validate_account_limits(pm: Any) -> None:
 
 
 def _validate_entry_limits(pm: Any) -> None:
+    if float(getattr(pm, "BAR_CLOSE_MAX_LATE_SEC", 45.0)) <= 0.0:
+        raise ConfigValidationError("BAR_CLOSE_MAX_LATE_SEC must be > 0")
     if float(pm.MIN_PRE_ENTRY_DRIFT_5M_ATR) < 0.0:
         raise ConfigValidationError("MIN_PRE_ENTRY_DRIFT_5M_ATR must be >= 0")
     if float(pm.MAX_PRE_ENTRY_IV_SPIKE_5M_PCT) < 0.0:

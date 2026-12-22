@@ -361,12 +361,12 @@ class TestF1ToF27Hardening(unittest.TestCase):
                 underlying_entry=6000.0, underlying_sl=5960.0,
             )
             lab.open_shadows[sp.shadow_id] = sp
-            # Rung3 target is 100 + 1.85 * 10 = 118.5; 1-tick spike must NOT exit
-            res1 = lab.on_tick("MCX_FO|C1", 120.0, 6050.0, now + timedelta(seconds=1))
+            # Rung3 target is 100 + 3.00 * 10 = 130.0; 1-tick spike must NOT exit
+            res1 = lab.on_tick("MCX_FO|C1", 132.0, 6050.0, now + timedelta(seconds=1))
             self.assertEqual(res1, [])
             self.assertIn("SHD_A1", lab.open_shadows)
-            # 2nd confirming tick >= 118.5 exits at Rung 3
-            res2 = lab.on_tick("MCX_FO|C1", 119.0, 6050.0, now + timedelta(seconds=2))
+            # 2nd confirming tick >= 130.0 exits at Rung 3
+            res2 = lab.on_tick("MCX_FO|C1", 131.0, 6050.0, now + timedelta(seconds=2))
             self.assertEqual(len(res2), 1)
             self.assertEqual(res2[0]["exit_reason"], "EXIT_RUNG3_TARGET")
 
@@ -381,7 +381,7 @@ class TestF1ToF27Hardening(unittest.TestCase):
                 charges_inr=60.0, net_pnl_inr=140.0, net_r=0.14, mfe_r=0.2, mae_r=0.0,
                 bars_held=1, active_rung_reached=0, tick_size=0.10,
                 tick_trail=(
-                    ((now + timedelta(seconds=1)).isoformat(), 120.0, 6050.0),
+                    ((now + timedelta(seconds=1)).isoformat(), 132.0, 6050.0),
                     ((now + timedelta(seconds=2)).isoformat(), 105.0, 6010.0),
                 ),
             )
@@ -459,10 +459,12 @@ class TestF1ToF27Hardening(unittest.TestCase):
             d.strategy.reports_dir = Path(td)
             d._underlying_map["MCX_FO|FUT"] = ("CRUDEOIL", "CRUDEOIL")
             bar_ts = datetime(2026, 12, 18, 18, 0, tzinfo=clock.IST)
-            # 25s past 18:05 close (> 10s MAX_FEED_AGE_SEC, <= 120s arm grace)
-            now = datetime(2026, 12, 18, 18, 5, 25, tzinfo=clock.IST)
+            # 55s past 18:05 close (> 45s BAR_CLOSE_MAX_LATE_SEC, <= 120s arm grace)
+            now = datetime(2026, 12, 18, 18, 5, 55, tzinfo=clock.IST)
             bar = m.Bar("MCX_FO|FUT", 5, bar_ts, 6000.0, 6010.0, 5995.0, 6008.0, 1000.0)
-            with patch.object(d.strategy, "arm_from_closed_bar") as mock_arm:
+            with patch.object(cfg, "ARMED_INTRABAR_ENABLED", True), patch.object(
+                d.strategy, "arm_from_closed_bar"
+            ) as mock_arm:
                 d._handle_closed_underlying_bar(bar, now, [])
                 mock_arm.assert_called_once()
             dec_path = Path(td) / f"decisions_{now.date().isoformat()}.jsonl"
@@ -542,6 +544,55 @@ class TestF1ToF27Hardening(unittest.TestCase):
             self.assertEqual(kpis["wins"], 1)
             self.assertEqual(kpis["losses"], 1)
             self.assertAlmostEqual(kpis["avg_loss_r"], -0.5, places=3)
+
+    def test_v44_clock_flush_completed_bars_without_next_bucket_tick(self) -> None:
+        md = MarketDataStore()
+        ukey = "MCX_FO|FLUSH_TEST"
+        md.ensure_series(ukey, 5)
+        t0 = datetime(2026, 12, 18, 18, 0, 10, tzinfo=clock.IST)
+        md.on_tick(m.Quote(ukey, t0, 6000.0, 5999.0, 6001.0, ltq=10, vtt=100))
+        # Before 18:05 boundary -> nothing flushed
+        self.assertEqual(
+            md.flush_completed_bars(datetime(2026, 12, 18, 18, 4, 59, tzinfo=clock.IST), timeframes=(5, 15)),
+            [],
+        )
+        # 1s past 18:05 boundary -> 5m bar flushes immediately without needing a new tick
+        flushed = md.flush_completed_bars(
+            datetime(2026, 12, 18, 18, 5, 1, tzinfo=clock.IST), timeframes=(5, 15)
+        )
+        self.assertEqual(len(flushed), 1)
+        self.assertEqual(flushed[0].instrument_key, ukey)
+        self.assertEqual(flushed[0].timeframe_min, 5)
+        self.assertEqual(flushed[0].ts, datetime(2026, 12, 18, 18, 0, 0, tzinfo=clock.IST))
+        # Second flush is idempotent
+        self.assertEqual(
+            md.flush_completed_bars(datetime(2026, 12, 18, 18, 5, 2, tzinfo=clock.IST), timeframes=(5, 15)),
+            [],
+        )
+        # Late tick from already-flushed bucket must not emit duplicate bar
+        dup = md.on_tick(
+            m.Quote(ukey, datetime(2026, 12, 18, 18, 0, 45, tzinfo=clock.IST), 6002.0, 6001.0, 6003.0, ltq=5, vtt=105)
+        )
+        self.assertEqual([b for b in dup if b.timeframe_min == 5], [])
+
+    def test_v44_bar_close_max_late_sec_accepts_25s_rejects_55s(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = ExpansionDaemon(check_env_exists=False)
+            d.strategy.reports_dir = Path(td)
+            d._underlying_map["MCX_FO|FUT"] = ("CRUDEOIL", "CRUDEOIL")
+            bar_ts = datetime(2026, 12, 18, 18, 0, tzinfo=clock.IST)
+            bar = m.Bar("MCX_FO|FUT", 5, bar_ts, 6000.0, 6010.0, 5995.0, 6008.0, 1000.0)
+            now_25s = datetime(2026, 12, 18, 18, 5, 25, tzinfo=clock.IST)
+            with patch.object(d.strategy, "evaluate_bar_close", return_value=(None, None, None)) as mock_eval:
+                d._handle_closed_underlying_bar(bar, now_25s, [])
+                mock_eval.assert_called_once()
+            now_55s = datetime(2026, 12, 18, 18, 5, 55, tzinfo=clock.IST)
+            with patch.object(d.strategy, "evaluate_bar_close", return_value=(None, None, None)) as mock_eval2:
+                d._handle_closed_underlying_bar(bar, now_55s, [])
+                mock_eval2.assert_not_called()
+            dec_path = Path(td) / f"decisions_{now_55s.date().isoformat()}.jsonl"
+            rows = [json.loads(ln) for ln in dec_path.read_text().splitlines() if ln.strip()]
+            self.assertTrue(any(r["reason_code"] == "BAR_CLOSE_LATE" for r in rows))
 
 
 if __name__ == "__main__":

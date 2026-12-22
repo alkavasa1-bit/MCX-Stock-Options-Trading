@@ -1255,7 +1255,14 @@ class StrategyEngine:
         if q is None or not q.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
             return "OPT_QUOTE_STALE", False
         if q.ltt_ms > 0:
-            max_trade_age = 90.0 if profile.exchange == "MCX_FO" else 60.0
+            has_live_two_way_book = bool(
+                0 < q.bid <= q.ask and q.bid_depth and q.ask_depth
+            )
+            max_trade_age = (
+                300.0
+                if has_live_two_way_book
+                else (90.0 if profile.exchange == "MCX_FO" else 60.0)
+            )
             if (now - q.trade_ts).total_seconds() > max_trade_age:
                 return "OPT_QUOTE_STALE", False
         if q.ask < profile.min_premium:

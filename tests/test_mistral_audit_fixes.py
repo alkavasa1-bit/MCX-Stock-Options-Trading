@@ -409,7 +409,9 @@ class TestMistralAuditFixes(unittest.TestCase):
                 seen_kwargs.append(dict(kwargs))
                 return orig_donchian(*args, **kwargs)
 
-            with patch.object(md, "donchian_levels", side_effect=_spy_donchian):
+            with patch.object(cfg, "ARMED_INTRABAR_ENABLED", True), patch.object(
+                md, "donchian_levels", side_effect=_spy_donchian
+            ):
                 strat.arm_from_closed_bar("CRUDEOIL", "CRUDEOIL", ukey, bars[-1], now, True, now)
             self.assertTrue(any(k.get("include_latest") is False for k in seen_kwargs))
             self.assertFalse(any(k.get("include_latest") is True for k in seen_kwargs))
@@ -429,33 +431,34 @@ class TestMistralAuditFixes(unittest.TestCase):
         now = datetime(2026, 12, 16, 18, 5, 1, tzinfo=clock.IST)
         bar = m.Bar("MCX_FO|CRDFUT", 5, datetime(2026, 12, 16, 18, 0, tzinfo=clock.IST), 6000, 6010, 5995, 6008, 1000)
 
-        # Case A: FEED_STALE rejection must NOT arm
-        d.strategy.evaluate_bar_close.return_value = (
-            m.DecisionEvent(now, m.Lane.MCX_CRUDE, "CRUDEOIL", bar.ts, m.DecisionStatus.REJECTED_ELIGIBILITY, "FEED_STALE"),
-            None,
-            None,
-        )
-        d._handle_closed_underlying_bar(bar, now, [])
-        d.strategy.arm_from_closed_bar.assert_not_called()
+        with patch.object(cfg, "ARMED_INTRABAR_ENABLED", True):
+            # Case A: FEED_STALE rejection must NOT arm
+            d.strategy.evaluate_bar_close.return_value = (
+                m.DecisionEvent(now, m.Lane.MCX_CRUDE, "CRUDEOIL", bar.ts, m.DecisionStatus.REJECTED_ELIGIBILITY, "FEED_STALE"),
+                None,
+                None,
+            )
+            d._handle_closed_underlying_bar(bar, now, [])
+            d.strategy.arm_from_closed_bar.assert_not_called()
 
-        # Case B: NO_TRIGGER SHOULD arm
-        d.strategy.evaluate_bar_close.return_value = (
-            m.DecisionEvent(now, m.Lane.MCX_CRUDE, "CRUDEOIL", bar.ts, m.DecisionStatus.NO_SIGNAL, "NO_TRIGGER"),
-            None,
-            None,
-        )
-        d._handle_closed_underlying_bar(bar, now, [])
-        d.strategy.arm_from_closed_bar.assert_called_once()
+            # Case B: NO_TRIGGER SHOULD arm
+            d.strategy.evaluate_bar_close.return_value = (
+                m.DecisionEvent(now, m.Lane.MCX_CRUDE, "CRUDEOIL", bar.ts, m.DecisionStatus.NO_SIGNAL, "NO_TRIGGER"),
+                None,
+                None,
+            )
+            d._handle_closed_underlying_bar(bar, now, [])
+            d.strategy.arm_from_closed_bar.assert_called_once()
 
-        # Case C: Approved & filled signal calls confirm_signal_executed with underlying_key
-        sig = MagicMock(signal_id="SIG_1")
-        verdict = m.RiskVerdict(True, 1, "OK")
-        d.strategy.evaluate_bar_close.return_value = (None, sig, verdict)
-        d._execute_immediate_paper_entry = MagicMock(return_value=True)
-        d._handle_closed_underlying_bar(bar, now, [])
-        d.strategy.confirm_signal_executed.assert_called_once_with(
-            "SIG_1", underlying_key="MCX_FO|CRDFUT"
-        )
+            # Case C: Approved & filled signal calls confirm_signal_executed with underlying_key
+            sig = MagicMock(signal_id="SIG_1")
+            verdict = m.RiskVerdict(True, 1, "OK")
+            d.strategy.evaluate_bar_close.return_value = (None, sig, verdict)
+            d._execute_immediate_paper_entry = MagicMock(return_value=True)
+            d._handle_closed_underlying_bar(bar, now, [])
+            d.strategy.confirm_signal_executed.assert_called_once_with(
+                "SIG_1", underlying_key="MCX_FO|CRDFUT"
+            )
 
     def test_fix12_stale_ltt_blocks_intrabar_even_with_ticks_seen_ge_2(self) -> None:
         """Fix #12: Stale ltt_ms blocks Stage 2 trigger even when u_ms.ticks_seen >= 2 and last_trade_qty > 0."""
@@ -476,42 +479,43 @@ class TestMistralAuditFixes(unittest.TestCase):
             md.seed_bars(ukey, 5, bars)
             t_close = t_bar + timedelta(minutes=5, seconds=1)
             md.quotes[ukey] = m.Quote(ukey, t_close, bars[-1].close, bars[-1].close, bars[-1].close)
-            armed = strat.arm_from_closed_bar("NSE_STOCK", "ICICIBANK", ukey, bars[-1], t_close, True, t_close)
-            self.assertIsNotNone(armed)
-            assert armed is not None
+            with patch.object(cfg, "ARMED_INTRABAR_ENABLED", True):
+                armed = strat.arm_from_closed_bar("NSE_STOCK", "ICICIBANK", ukey, bars[-1], t_close, True, t_close)
+                self.assertIsNotNone(armed)
+                assert armed is not None
 
-            # Feed 2 fresh ticks so u_ms.ticks_seen >= 2 and last_trade_qty > 0
-            for sec in (5, 8):
-                ts = t_close + timedelta(seconds=sec)
-                md.on_tick(
-                    m.Quote(
-                        ukey,
-                        ts,
-                        1385.0,
-                        1384.9,
-                        1385.1,
-                        ltq=500,
-                        vtt=100_000 + sec * 500,
-                        ltt_ms=int(ts.timestamp() * 1000),
+                # Feed 2 fresh ticks so u_ms.ticks_seen >= 2 and last_trade_qty > 0
+                for sec in (5, 8):
+                    ts = t_close + timedelta(seconds=sec)
+                    md.on_tick(
+                        m.Quote(
+                            ukey,
+                            ts,
+                            1385.0,
+                            1384.9,
+                            1385.1,
+                            ltq=500,
+                            vtt=100_000 + sec * 500,
+                            ltt_ms=int(ts.timestamp() * 1000),
+                        )
                     )
+                # Now send a breakout quote with STALE ltt_ms (20s old)
+                t_stale = t_close + timedelta(seconds=30)
+                q_stale = m.Quote(
+                    ukey,
+                    t_stale,
+                    armed["trigger_px"] + 1.0,
+                    armed["trigger_px"] + 0.9,
+                    armed["trigger_px"] + 1.1,
+                    ltq=500,
+                    vtt=104_500,
+                    ltt_ms=int((t_stale - timedelta(seconds=20)).timestamp() * 1000),
                 )
-            # Now send a breakout quote with STALE ltt_ms (20s old)
-            t_stale = t_close + timedelta(seconds=30)
-            q_stale = m.Quote(
-                ukey,
-                t_stale,
-                armed["trigger_px"] + 1.0,
-                armed["trigger_px"] + 0.9,
-                armed["trigger_px"] + 1.1,
-                ltq=500,
-                vtt=104_500,
-                ltt_ms=int((t_stale - timedelta(seconds=20)).timestamp() * 1000),
-            )
-            ev, sig, _ = strat.evaluate_armed_intrabar_trigger(
-                "NSE_STOCK", "ICICIBANK", ukey, q_stale, t_stale, True, t_stale, {}
-            )
-            self.assertIsNone(ev)
-            self.assertIsNone(sig)
+                ev, sig, _ = strat.evaluate_armed_intrabar_trigger(
+                    "NSE_STOCK", "ICICIBANK", ukey, q_stale, t_stale, True, t_stale, {}
+                )
+                self.assertIsNone(ev)
+                self.assertIsNone(sig)
 
     def test_fix13_missing_underlying_quote_fails_closed(self) -> None:
         """Fix #13: evaluate_bar_close returns FEED_STALE when md.latest_quote(underlying_key) is None."""

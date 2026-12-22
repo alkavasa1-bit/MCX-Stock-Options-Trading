@@ -17,9 +17,9 @@ from typing import Dict, Tuple
 # =============================================================================
 # 1. DESK RUNTIME, PAPER-ONLY LOCK, AUTO-SCHEDULE & FEED RESILIENCE
 # =============================================================================
-STRATEGY_VERSION = "v4.3"
-STRATEGY_CHECKPOINT = "cp_20261217_v43_intrabar_exhaustion_live"
-# Live paper observation window after v4.3 exhaustion cap + 2-stage intrabar + reversal guard
+STRATEGY_VERSION = "v4.4"
+STRATEGY_CHECKPOINT = "cp_20261222_v44_bar_flush_runner_unlock"
+# Live paper observation window after v4.4 clock bar-flush, intrabar disable & runner unlock
 CODE_FREEZE_UNTIL = "2027-01-12"
 # Hard-locked PAPER mode for data gathering (blocks LIVE orders)
 PAPER_ONLY_LOCK = True
@@ -40,6 +40,8 @@ AUTO_SHUTDOWN_HHMM_WINTER = 2358
 
 # Upstox Feed Resilience & Daily Token Expiry (03:30 AM IST)
 MAX_FEED_AGE_SEC = 10.0
+# Max allowed delay after a 5m/15m bar boundary before rejecting as BAR_CLOSE_LATE
+BAR_CLOSE_MAX_LATE_SEC = 45.0
 # Auto-pause new entries if WS down/stale > 30s; auto-resume on recovery
 FEED_PAUSE_SEC = 30.0
 # Upstox access tokens expire daily at 03:30 IST
@@ -178,11 +180,11 @@ BOOK_EVAPORATING_BID_RATIO = 0.40
 # Filter Governance: LIVE = enforce & log ghost; SHADOW = log tag without blocking; OFF = skip
 MIN_PRE_ENTRY_DRIFT_5M_ATR = 0.35
 MAX_PRE_ENTRY_IV_SPIKE_5M_PCT = 1.5
-# v4.3 Live Paper Upgrades: Exhaustion Cap (LIVE across NSE & MCX @ 3.5 ATR; zero-chase trend continuations preserved) & Two-Stage Intrabar (<= 3.5 ATR)
+# v4.4 Live Paper Upgrades: Exhaustion Cap (LIVE across NSE & MCX @ 3.5 ATR); Two-Stage Intrabar disabled after -Rs 23,391 bleed (7W/20L)
 MAX_ENTRY_VWAP_DIST_ATR = 3.50
 MAX_ENTRY_DAY_RANGE_POS = 0.85
 MAX_ENTRY_OPT_DRIFT_5M_R = 0.50
-ARMED_INTRABAR_ENABLED = True
+ARMED_INTRABAR_ENABLED = False
 ARMED_INTRABAR_MAX_VWAP_ATR = 3.50
 ARMED_INTRABAR_MIN_BREAK_ATR = 0.08
 
@@ -232,8 +234,8 @@ PROFILE_CONFIGS: Dict[str, dict] = {
     "CRUDEOIL": {
         "lane": "MCX_CRUDE",
         "exchange": "MCX_FO",
-        # Full morning + evening Crude session from 09:30 IST
-        "entry_start_hhmm": 930,
+        # Europe/US session only (skips -Rs 1,525 Asian chop & NSE morning capital contention)
+        "entry_start_hhmm": 1330,
         "entry_end_hhmm": 2200,
         "eod_flatten_hhmm_summer": 2315,
         "eod_flatten_hhmm_winter": 2335,
@@ -259,15 +261,16 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "sl_atr_mult": 1.40,
         "min_opt_risk_pct": 0.07,
         "max_opt_risk_pct": 0.28,
-        "opt_stop_confirm_ticks": 2,
+        # Instant 1-tick SL cuts 48% Crude SL overshoot worse than -1.05R
+        "opt_stop_confirm_ticks": 1,
         "entry_slip_ticks": 1,
         "exit_slip_ticks": 1,
-        "rung1_arm_r": 0.70,
-        "rung1_floor_r": 0.25,
-        "rung2_arm_r": 1.25,
-        "rung2_floor_r": 0.85,
-        "rung3_target_r": 1.85,
-        "stagnation_tighten_bars": 3,
+        "rung1_arm_r": 0.85,
+        "rung1_floor_r": 0.30,
+        "rung2_arm_r": 1.50,
+        "rung2_floor_r": 0.95,
+        "rung3_target_r": 3.00,
+        "stagnation_tighten_bars": 5,
         "paper_only": True,
         "capital_rs": 110_000.0,
         "min_trade_risk_rs": 100.0,
@@ -318,16 +321,16 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "opt_stop_confirm_ticks": 2,
         "entry_slip_ticks": 1,
         "exit_slip_ticks": 1,
-        "rung1_arm_r": 0.70,
-        "rung1_floor_r": 0.25,
-        "rung2_arm_r": 1.25,
-        "rung2_floor_r": 0.85,
-        "rung3_target_r": 1.85,
-        "stagnation_tighten_bars": 3,
+        "rung1_arm_r": 0.85,
+        "rung1_floor_r": 0.30,
+        "rung2_arm_r": 1.50,
+        "rung2_floor_r": 0.95,
+        "rung3_target_r": 3.00,
+        "stagnation_tighten_bars": 5,
         "paper_only": True,
         "capital_rs": 50_000.0,
-        # Kills 20% brokerage fee drag on tiny-premium strikes
-        "min_trade_risk_rs": 650.0,
+        # Unlocks Rs 450-640 1-lot setups to scale up to 2 lots while FRICTION_FEE_HIGH blocks fee traps
+        "min_trade_risk_rs": 450.0,
         "max_trade_risk_rs": 3_200.0,
         "max_daily_loss_rs": 4_000.0,                      # Real per-lane cap
         "day_lock_start_rs": 3_000.0,
@@ -382,12 +385,12 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "opt_stop_confirm_ticks": 1,
         "entry_slip_ticks": 1,
         "exit_slip_ticks": 1,
-        "rung1_arm_r": 0.60,
-        "rung1_floor_r": 0.25,
-        "rung2_arm_r": 1.10,
-        "rung2_floor_r": 0.75,
-        "rung3_target_r": 1.65,
-        "stagnation_tighten_bars": 3,
+        "rung1_arm_r": 0.80,
+        "rung1_floor_r": 0.30,
+        "rung2_arm_r": 1.40,
+        "rung2_floor_r": 0.90,
+        "rung3_target_r": 2.75,
+        "stagnation_tighten_bars": 5,
         "paper_only": True,
         "capital_rs": 120_000.0,
         "min_trade_risk_rs": 100.0,

@@ -1931,7 +1931,10 @@ class ExpansionDaemon:
         if close_age < 0:
             return
         self._subscribe_bar_strikes(sym, prof, bar.close, now, sub_to_add)
-        if close_age > cfg.MAX_FEED_AGE_SEC:
+        max_bar_late = float(
+            getattr(cfg, "BAR_CLOSE_MAX_LATE_SEC", cfg.MAX_FEED_AGE_SEC)
+        )
+        if close_age > max_bar_late:
             self.strategy._emit(
                 m.DecisionEvent(
                     now,
@@ -1940,7 +1943,7 @@ class ExpansionDaemon:
                     bar.ts,
                     m.DecisionStatus.REJECTED_ELIGIBILITY,
                     "BAR_CLOSE_LATE",
-                    detail=f"close_age={close_age:.1f}s>{cfg.MAX_FEED_AGE_SEC:.1f}s",
+                    detail=f"close_age={close_age:.1f}s>{max_bar_late:.1f}s",
                 )
             )
             arm_grace_sec = min(120.0, float(bar.timeframe_min) * 30.0)
@@ -2246,17 +2249,34 @@ class ExpansionDaemon:
                 today_iso = now.date().isoformat()
                 hm = clock.hhmm(now)
                 await self._maybe_rollover_bootstrap(now, today_iso, hm)
-                with self._state_lock:
-                    self._run_watchdog_clock_exits(now, today_iso, hm)
-                    has_active_work = bool(
-                        self.positions.open_positions
-                        or self.shadow_lab.open_shadows
-                    )
                 market_active = (
                     is_trading_day(now, self.resolver)
                     and is_any_market_open(now)
                     and not should_auto_shutdown(now)
                 )
+                sub_to_add: List[str] = []
+                with self._state_lock:
+                    if market_active and self.feed.connected and not self.feed_paused:
+                        flushed_bars = self.md.flush_completed_bars(
+                            now, timeframes=(5, 15)
+                        )
+                        if flushed_bars:
+                            if any(b.timeframe_min == 5 for b in flushed_bars):
+                                self._evaluate_5m_clock_guards(now)
+                            for bar in flushed_bars:
+                                if bar.instrument_key in self._underlying_map:
+                                    self._handle_closed_underlying_bar(
+                                        bar, now, sub_to_add
+                                    )
+                    self._run_watchdog_clock_exits(now, today_iso, hm)
+                    has_active_work = bool(
+                        self.positions.open_positions
+                        or self.shadow_lab.open_shadows
+                    )
+                if sub_to_add:
+                    await self.feed.subscribe(
+                        list(dict.fromkeys(sub_to_add)), mode="full"
+                    )
                 await self._sync_caffeinate(market_active)
                 if not market_active and not has_active_work:
                     sleep_sec = 60.0

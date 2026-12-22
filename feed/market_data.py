@@ -544,6 +544,39 @@ class _BarSeries:
             self.cur_atp = quote.atp
         return None
 
+    def flush_completed_bar(
+        self, instrument_key: str, now: datetime
+    ) -> Optional[m.Bar]:
+        """Closes the active in-progress bar on the wall clock once its bucket
+        boundary has elapsed, preventing BAR_CLOSE_LATE starvation when the next
+        bucket's first trade arrives late.
+        """
+        if self.cur_ts is None:
+            return None
+        if self.bars and self.cur_ts <= self.bars[-1].ts:
+            self.cur_ts = None
+            return None
+        if now < self.cur_ts + timedelta(minutes=self.tf_min):
+            return None
+        closed = self.ingest_closed_bar(
+            m.Bar(
+                instrument_key=instrument_key,
+                timeframe_min=self.tf_min,
+                ts=self.cur_ts,
+                open=self.cur_o,
+                high=self.cur_h,
+                low=self.cur_l,
+                close=self.cur_c,
+                volume=self.cur_v,
+                oi=self.cur_oi,
+            )
+        )
+        self.last_closed_atp = self.cur_atp
+        self.cur_ts = None
+        self.cur_o = self.cur_h = self.cur_l = self.cur_c = 0.0
+        self.cur_v = self.cur_oi = self.cur_atp = 0.0
+        return closed
+
     @property
     def er_13(self) -> float:
         return self._er_hist[-1] if self._er_hist else 0.5
@@ -785,6 +818,19 @@ class MarketDataStore:
                 c = self._series[k].update_from_tick(quote, qty)
                 if c is not None:
                     closed_bars.append(c)
+        return closed_bars
+
+    def flush_completed_bars(
+        self, now: datetime, timeframes: Tuple[int, ...] = (5, 15)
+    ) -> List[m.Bar]:
+        """Flushes all in-progress bars whose bucket end time <= now."""
+        closed_bars: List[m.Bar] = []
+        for (instrument_key, tf), series in list(self._series.items()):
+            if tf not in timeframes:
+                continue
+            c = series.flush_completed_bar(instrument_key, now)
+            if c is not None:
+                closed_bars.append(c)
         return closed_bars
 
 

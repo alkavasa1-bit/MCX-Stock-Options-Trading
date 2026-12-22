@@ -553,25 +553,40 @@ class TestNeonStrategyAndExecutionFixes(unittest.TestCase):
             now = datetime(2026, 12, 16, 11, 0, tzinfo=clock.IST)
             bar = m.Bar("NSE_EQ|REL", 5, now - timedelta(minutes=5), 1400.0, 1410.0, 1399.0, 1409.0, 200_000)
 
-            # 1) Fresh arrival ts, but ltt_ms is 120s old -> zombie option rejected
-            old_ltt_ms = int((now - timedelta(seconds=120)).timestamp() * 1000)
-            q_zombie = m.Quote(
+            # 1a) v4.4: 120s ltt_ms WITH fresh 2-way depth book -> accepted
+            ltt_120s_ms = int((now - timedelta(seconds=120)).timestamp() * 1000)
+            q_mm_fresh = m.Quote(
                 c.instrument_key,
                 now,
                 40.0,
                 39.90,
                 40.00,
-                ltt_ms=old_ltt_ms,
+                ltt_ms=ltt_120s_ms,
                 vtt=50_000,
                 atp=39.50,
                 delta=0.52,
                 bid_depth=(m.DepthLevel(39.90, 2000),),
                 ask_depth=(m.DepthLevel(40.00, 2000),),
             )
+            rsn_mm, _ = strat._check_candidate_liquidity(
+                c, q_mm_fresh, prof, "NSE_STOCK", bar, now, []
+            )
+            self.assertIsNone(rsn_mm)
+
+            # 1b) 350s ltt_ms even WITH fresh 2-way depth -> zombie option rejected
+            ltt_350s_ms = int((now - timedelta(seconds=350)).timestamp() * 1000)
+            q_zombie = replace(q_mm_fresh, ltt_ms=ltt_350s_ms)
             rsn_z, _ = strat._check_candidate_liquidity(
                 c, q_zombie, prof, "NSE_STOCK", bar, now, []
             )
             self.assertEqual(rsn_z, "OPT_QUOTE_STALE")
+
+            # 1c) 120s ltt_ms WITHOUT depth book -> strict 60s cap still rejects
+            q_no_depth = replace(q_mm_fresh, bid_depth=(), ask_depth=())
+            rsn_nd, _ = strat._check_candidate_liquidity(
+                c, q_no_depth, prof, "NSE_STOCK", bar, now, []
+            )
+            self.assertEqual(rsn_nd, "OPT_QUOTE_STALE")
 
             # 2) Option below ATP (ltp=36 < atp=42*0.98) with active buyer flow passes
             for i in range(8):
@@ -689,45 +704,46 @@ class TestNeonStrategyAndExecutionFixes(unittest.TestCase):
                     # Climax pullback bar with range 10.0 >> 1.8 * atr (~3.0)
                     bars.append(m.Bar(ukey, 5, bt, 1383.8, 1390.0, 1380.0, 1383.4, 150_000))
             md.seed_bars(ukey, 5, bars)
-            self.assertIsNone(
-                strat.arm_from_closed_bar(
-                    "NSE_STOCK", "ICICIBANK", ukey, bars[-1], now, True, now
+            with patch.object(cfg, "ARMED_INTRABAR_ENABLED", True):
+                self.assertIsNone(
+                    strat.arm_from_closed_bar(
+                        "NSE_STOCK", "ICICIBANK", ukey, bars[-1], now, True, now
+                    )
                 )
-            )
 
-            # Normal pullback bar arms with 5m expiry, and rejects zero-activity tick
-            md2 = MarketDataStore()
-            ukey2 = "NSE_EQ|ICICI_OK"
-            bars2 = list(bars[:-1]) + [
-                m.Bar(ukey2, 5, t_end, 1383.8, 1384.5, 1382.0, 1383.4, 95_000)
-            ]
-            bars2 = [replace(b, instrument_key=ukey2) for b in bars2]
-            md2.seed_bars(ukey2, 5, bars2)
-            md2.quotes[ukey2] = m.Quote(ukey2, now, bars2[-1].close, bars2[-1].close, bars2[-1].close)
-            strat2 = StrategyEngine(md2, res, RiskManager(), reports_dir=rdir)
-            armed = strat2.arm_from_closed_bar(
-                "NSE_STOCK", "ICICIBANK", ukey2, bars2[-1], now, True, now
-            )
-            self.assertIsNotNone(armed)
-            assert armed is not None
-            self.assertEqual(armed["expires_ts"], t_end + timedelta(minutes=10))
+                # Normal pullback bar arms with 5m expiry, and rejects zero-activity tick
+                md2 = MarketDataStore()
+                ukey2 = "NSE_EQ|ICICI_OK"
+                bars2 = list(bars[:-1]) + [
+                    m.Bar(ukey2, 5, t_end, 1383.8, 1384.5, 1382.0, 1383.4, 95_000)
+                ]
+                bars2 = [replace(b, instrument_key=ukey2) for b in bars2]
+                md2.seed_bars(ukey2, 5, bars2)
+                md2.quotes[ukey2] = m.Quote(ukey2, now, bars2[-1].close, bars2[-1].close, bars2[-1].close)
+                strat2 = StrategyEngine(md2, res, RiskManager(), reports_dir=rdir)
+                armed = strat2.arm_from_closed_bar(
+                    "NSE_STOCK", "ICICIBANK", ukey2, bars2[-1], now, True, now
+                )
+                self.assertIsNotNone(armed)
+                assert armed is not None
+                self.assertEqual(armed["expires_ts"], t_end + timedelta(minutes=10))
 
-            # Zero-activity tick (ltq=0, no tape delta) must NOT fire
-            t_fire = t_end + timedelta(minutes=5, seconds=10)
-            q_dead = m.Quote(
-                ukey2,
-                t_fire,
-                armed["trigger_px"] + 0.5,
-                armed["trigger_px"] + 0.4,
-                armed["trigger_px"] + 0.6,
-                ltq=0,
-                vtt=100_000,
-            )
-            ev_z, sig_z, _ = strat2.evaluate_armed_intrabar_trigger(
-                "NSE_STOCK", "ICICIBANK", ukey2, q_dead, t_fire, True, t_fire, {}
-            )
-            self.assertIsNone(ev_z)
-            self.assertIsNone(sig_z)
+                # Zero-activity tick (ltq=0, no tape delta) must NOT fire
+                t_fire = t_end + timedelta(minutes=5, seconds=10)
+                q_dead = m.Quote(
+                    ukey2,
+                    t_fire,
+                    armed["trigger_px"] + 0.5,
+                    armed["trigger_px"] + 0.4,
+                    armed["trigger_px"] + 0.6,
+                    ltq=0,
+                    vtt=100_000,
+                )
+                ev_z, sig_z, _ = strat2.evaluate_armed_intrabar_trigger(
+                    "NSE_STOCK", "ICICIBANK", ukey2, q_dead, t_fire, True, t_fire, {}
+                )
+                self.assertIsNone(ev_z)
+                self.assertIsNone(sig_z)
 
     def test_daemon_downsize_fee_drag_blocks_tiny_downsized_entry(self) -> None:
         """When book depth downsizes a multi-lot signal to 1 lot and charges exceed
@@ -799,65 +815,66 @@ class TestPhase1CriticalFixes(unittest.TestCase):
                     bars.append(m.Bar(ukey, 5, bt, 6008.0, 6013.0, 6005.0, 6011.0, 200))
             md.seed_bars(ukey, 5, bars)
             t_close = t_open + timedelta(minutes=5, seconds=1)
-            # CE Donchian below VWAP must NOT arm CE
-            armed_vwap = strat.arm_from_closed_bar(
-                "CRUDEOIL", "CRUDEOIL", ukey, bars[-1], t_close, True, t_close
-            )
-            if armed_vwap is not None:
-                self.assertNotEqual(armed_vwap["side"], m.Side.CE)
+            with patch.object(cfg, "ARMED_INTRABAR_ENABLED", True):
+                # CE Donchian below VWAP must NOT arm CE
+                armed_vwap = strat.arm_from_closed_bar(
+                    "CRUDEOIL", "CRUDEOIL", ukey, bars[-1], t_close, True, t_close
+                )
+                if armed_vwap is not None:
+                    self.assertNotEqual(armed_vwap["side"], m.Side.CE)
 
-            # Valid uptrend pullback on NSE_STOCK stays armed at bar.ts + 5m + 1s
-            md2 = MarketDataStore()
-            ukey2 = "NSE_EQ|ICICI_REALCLK"
-            c2 = _make_contract(symbol="ICICIBANK")
-            res2 = _StubResolver(c2, rdir)
-            strat2 = StrategyEngine(md2, res2, RiskManager(), reports_dir=rdir)
-            t_bar = datetime(2026, 12, 16, 10, 55, tzinfo=clock.IST)
-            bars2 = []
-            for i in range(26):
-                bt = t_bar - timedelta(minutes=5 * (25 - i))
-                px = 1380.0 + i * 0.20
-                if i < 25:
-                    bars2.append(m.Bar(ukey2, 5, bt, px - 0.5, px + 1.5, px - 1.5, px, 100_000))
-                else:
-                    bars2.append(m.Bar(ukey2, 5, bt, 1385.0, 1385.8, 1383.5, 1384.6, 95_000))
-            md2.seed_bars(ukey2, 5, bars2)
-            t_real_close = t_bar + timedelta(minutes=5, seconds=1)
-            md2.quotes[ukey2] = m.Quote(ukey2, t_real_close, bars2[-1].close, bars2[-1].close, bars2[-1].close)
-            armed2 = strat2.arm_from_closed_bar(
-                "NSE_STOCK", "ICICIBANK", ukey2, bars2[-1], t_real_close, True, t_real_close
-            )
-            self.assertIsNotNone(armed2)
-            assert armed2 is not None
-            self.assertEqual(armed2["expires_ts"], t_bar + timedelta(minutes=10))
+                # Valid uptrend pullback on NSE_STOCK stays armed at bar.ts + 5m + 1s
+                md2 = MarketDataStore()
+                ukey2 = "NSE_EQ|ICICI_REALCLK"
+                c2 = _make_contract(symbol="ICICIBANK")
+                res2 = _StubResolver(c2, rdir)
+                strat2 = StrategyEngine(md2, res2, RiskManager(), reports_dir=rdir)
+                t_bar = datetime(2026, 12, 16, 10, 55, tzinfo=clock.IST)
+                bars2 = []
+                for i in range(26):
+                    bt = t_bar - timedelta(minutes=5 * (25 - i))
+                    px = 1380.0 + i * 0.20
+                    if i < 25:
+                        bars2.append(m.Bar(ukey2, 5, bt, px - 0.5, px + 1.5, px - 1.5, px, 100_000))
+                    else:
+                        bars2.append(m.Bar(ukey2, 5, bt, 1385.0, 1385.8, 1383.5, 1384.6, 95_000))
+                md2.seed_bars(ukey2, 5, bars2)
+                t_real_close = t_bar + timedelta(minutes=5, seconds=1)
+                md2.quotes[ukey2] = m.Quote(ukey2, t_real_close, bars2[-1].close, bars2[-1].close, bars2[-1].close)
+                armed2 = strat2.arm_from_closed_bar(
+                    "NSE_STOCK", "ICICIBANK", ukey2, bars2[-1], t_real_close, True, t_real_close
+                )
+                self.assertIsNotNone(armed2)
+                assert armed2 is not None
+                self.assertEqual(armed2["expires_ts"], t_bar + timedelta(minutes=10))
 
-            # Stale ltt_ms (15s old) with persisted ltq=500 must NOT trigger Stage 2
-            t_stale = t_bar + timedelta(minutes=5, seconds=20)
-            q_stale_ltt = m.Quote(
-                ukey2,
-                t_stale,
-                armed2["trigger_px"] + 0.5,
-                armed2["trigger_px"] + 0.4,
-                armed2["trigger_px"] + 0.6,
-                ltq=500,
-                ltt_ms=int((t_stale - timedelta(seconds=15)).timestamp() * 1000),
-                vtt=200_000,
-            )
-            ev_s, sig_s, _ = strat2.evaluate_armed_intrabar_trigger(
-                "NSE_STOCK", "ICICIBANK", ukey2, q_stale_ltt, t_stale, True, t_stale, {}
-            )
-            self.assertIsNone(ev_s)
-            self.assertIsNone(sig_s)
-            # Still armed (not evicted early!)
-            self.assertIn(ukey2, strat2._armed_setups)
+                # Stale ltt_ms (15s old) with persisted ltq=500 must NOT trigger Stage 2
+                t_stale = t_bar + timedelta(minutes=5, seconds=20)
+                q_stale_ltt = m.Quote(
+                    ukey2,
+                    t_stale,
+                    armed2["trigger_px"] + 0.5,
+                    armed2["trigger_px"] + 0.4,
+                    armed2["trigger_px"] + 0.6,
+                    ltq=500,
+                    ltt_ms=int((t_stale - timedelta(seconds=15)).timestamp() * 1000),
+                    vtt=200_000,
+                )
+                ev_s, sig_s, _ = strat2.evaluate_armed_intrabar_trigger(
+                    "NSE_STOCK", "ICICIBANK", ukey2, q_stale_ltt, t_stale, True, t_stale, {}
+                )
+                self.assertIsNone(ev_s)
+                self.assertIsNone(sig_s)
+                # Still armed (not evicted early!)
+                self.assertIn(ukey2, strat2._armed_setups)
 
-            # Expires after bar.ts + 10m
-            t_exp = t_bar + timedelta(minutes=10, seconds=1)
-            q_exp = replace(q_stale_ltt, ts=t_exp)
-            strat2.evaluate_armed_intrabar_trigger(
-                "NSE_STOCK", "ICICIBANK", ukey2, q_exp, t_exp, True, t_exp, {}
-            )
-            self.assertNotIn(ukey2, strat2._armed_setups)
+                # Expires after bar.ts + 10m
+                t_exp = t_bar + timedelta(minutes=10, seconds=1)
+                q_exp = replace(q_stale_ltt, ts=t_exp)
+                strat2.evaluate_armed_intrabar_trigger(
+                    "NSE_STOCK", "ICICIBANK", ukey2, q_exp, t_exp, True, t_exp, {}
+                )
+                self.assertNotIn(ukey2, strat2._armed_setups)
 
     def test_ofi_shield_no_rung1_lockout_stage1_trail_and_stage2_bid_cap(self) -> None:
         """1) STAGE1_OFI_SHIELD sets ofi_shield_armed=True WITHOUT setting active_rung=1,
@@ -1581,10 +1598,10 @@ class TestPhase3ShadowRiskAndSyncFixes(unittest.TestCase):
                 "EXIT_UNDERLYING_SL",
             )
 
-            # Case B: After Rung 1 locks (+0.70R = 114.0), underlying crash must NOT exit
+            # Case B: After Rung 1 locks (+0.85R = 117.0), underlying crash must NOT exit
             trail_locked = (
-                ((t0 + timedelta(seconds=1)).isoformat(), 116.0, 6035.0),
-                ((t0 + timedelta(seconds=2)).isoformat(), 116.5, 6036.0),
+                ((t0 + timedelta(seconds=1)).isoformat(), 118.0, 6035.0),
+                ((t0 + timedelta(seconds=2)).isoformat(), 118.5, 6036.0),
                 ((t0 + timedelta(seconds=3)).isoformat(), 112.0, 5920.0),
                 ((t0 + timedelta(seconds=4)).isoformat(), 112.0, 5915.0),
             )

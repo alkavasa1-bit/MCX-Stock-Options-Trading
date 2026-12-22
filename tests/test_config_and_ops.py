@@ -650,8 +650,8 @@ class TestClockAndSyntaxGuards(unittest.TestCase):
 
         summer = datetime(2026, 7, 15, 17, 15, tzinfo=dmod.IST)
         winter = datetime(2026, 12, 7, 17, 15, tzinfo=dmod.IST)
-        self.assertEqual(effective_entry_window(crude, summer), (930, 2200))
-        self.assertEqual(effective_entry_window(crude, winter), (930, 2230))
+        self.assertEqual(effective_entry_window(crude, summer), (1330, 2200))
+        self.assertEqual(effective_entry_window(crude, winter), (1330, 2230))
         self.assertEqual(effective_entry_window(ng, summer), (1330, 2230))
         self.assertEqual(effective_entry_window(ng, winter), (1330, 2300))
         self.assertEqual(effective_entry_window(nse, summer), (930, 1445))
@@ -737,7 +737,7 @@ class TestOpsUtilitiesAndProxy(unittest.TestCase):
                 lk.release()
 
     def test_core_config_dynamic_proxy_and_clock_helpers(self) -> None:
-        self.assertEqual(cfg.STRATEGY_VERSION, "v4.3")
+        self.assertEqual(cfg.STRATEGY_VERSION, "v4.4")
         self.assertTrue(cfg.DAEMON_STANDBY_24X7)
         self.assertEqual(cfg.MCX_CRUDE_MORNING_CAP_RS, 60_000.0)
         self.assertEqual(cfg.MCX_NATGAS_MORNING_CAP_RS, 20_000.0)

@@ -15,7 +15,6 @@ from core import config as cfg
 from core.io_utils import append_jsonl_locked
 from core import models as m
 from core.pricing import (
-    book_price,
     compute_opt_risk_pts,
     compute_order_charges,
     compute_structural_risk_pts,
@@ -313,8 +312,8 @@ class StrategyEngine:
         if snap.vwap <= 0 or snap.pdh <= 0 or snap.pdl <= 0:
             return None
         br = bar.bar_range
-        ce_close_strong = br <= 0 or ((bar.close - bar.low) / br) >= 0.55
-        pe_close_strong = br <= 0 or ((bar.high - bar.close) / br) >= 0.55
+        ce_close_strong = br <= 0 or ((bar.close - bar.low) / br) >= 0.40
+        pe_close_strong = br <= 0 or ((bar.high - bar.close) / br) >= 0.40
         if (
             bar.close > bar.open
             and ce_close_strong
@@ -340,8 +339,8 @@ class StrategyEngine:
         if snap.vwap <= 0:
             return None
         br = bar.bar_range
-        ce_close_strong = br <= 0 or ((bar.close - bar.low) / br) >= 0.55
-        pe_close_strong = br <= 0 or ((bar.high - bar.close) / br) >= 0.55
+        ce_close_strong = br <= 0 or ((bar.close - bar.low) / br) >= 0.40
+        pe_close_strong = br <= 0 or ((bar.high - bar.close) / br) >= 0.40
         if (
             bar.close > bar.open
             and ce_close_strong
@@ -368,9 +367,13 @@ class StrategyEngine:
     ) -> Optional[m.Side]:
         if snap.vwap <= 0:
             return None
+        br = bar.bar_range
+        ce_close_strong = br <= 0 or ((bar.close - bar.low) / br) >= 0.40
+        pe_close_strong = br <= 0 or ((bar.high - bar.close) / br) >= 0.40
         if (
             snap.ema_fast > snap.ema_slow
             and bar.close > bar.open
+            and ce_close_strong
             and bar.close > snap.ema_fast
             and bar.close > snap.vwap
             and bar.close > ref_prev.high
@@ -380,6 +383,7 @@ class StrategyEngine:
         if (
             snap.ema_fast < snap.ema_slow
             and bar.close < bar.open
+            and pe_close_strong
             and bar.close < snap.ema_fast
             and bar.close < snap.vwap
             and bar.close < ref_prev.low
@@ -1550,13 +1554,6 @@ class StrategyEngine:
                 if side == m.Side.CE
                 else (bar.close + u_sl_dist)
             )
-        elif risk_clamp_mode == "CAP" and delta_used > 0:
-            u_sl_dist = min(u_sl_dist, opt_risk_pts / max(0.25, delta_used))
-            u_sl = (
-                (bar.close - u_sl_dist)
-                if side == m.Side.CE
-                else (bar.close + u_sl_dist)
-            )
 
         entry_telemetry = self._build_entry_telemetry(
             profile_key=profile_key,
@@ -1581,6 +1578,142 @@ class StrategyEngine:
         entry_telemetry["structural_1r_inr"] = round(
             structural_risk_pts * chosen_contract.lot_size, 2
         )
+
+        oi_regime_val = entry_telemetry.get("oi_regime")
+        if self._apply_filter(
+            "OI_SHORT_COVERING",
+            profile_key,
+            oi_regime_val == "SHORT_COVERING",
+            chosen_shadow_tags,
+        ):
+            self._maybe_spawn_ghost(
+                "OI_SHORT_COVERING",
+                profile_key,
+                symbol,
+                side,
+                bar,
+                snap,
+                now,
+                contract=chosen_contract,
+                quote=chosen_quote,
+                fallback_delta=delta_fb,
+            )
+            return (
+                self._emit(
+                    m.DecisionEvent(
+                        now,
+                        lane,
+                        symbol,
+                        bar.ts,
+                        m.DecisionStatus.REJECTED_ELIGIBILITY,
+                        "OI_SHORT_COVERING",
+                        detail=(
+                            f"oi_regime={oi_regime_val} "
+                            f"fut_oi_delta_5m={entry_telemetry.get('fut_oi_delta_5m')}"
+                        ),
+                        signal_id=sig_id,
+                        shadow_tags=tuple(chosen_shadow_tags),
+                    )
+                ),
+                None,
+                None,
+            )
+
+        if profile.exchange == "MCX_FO":
+            tbq_tsq = entry_telemetry.get("opt_tbq_tsq_ratio")
+            dead_min = float(getattr(cfg, "MCX_BOOK_DEAD_BAND_MIN", 0.70))
+            dead_max = float(getattr(cfg, "MCX_BOOK_DEAD_BAND_MAX", 1.30))
+            in_dead_band = (
+                tbq_tsq is not None
+                and dead_min <= float(tbq_tsq) <= dead_max
+            )
+            if self._apply_filter(
+                "MCX_BOOK_FLOW_DEAD_BAND",
+                profile_key,
+                in_dead_band,
+                chosen_shadow_tags,
+            ):
+                self._maybe_spawn_ghost(
+                    "MCX_BOOK_FLOW_DEAD_BAND",
+                    profile_key,
+                    symbol,
+                    side,
+                    bar,
+                    snap,
+                    now,
+                    contract=chosen_contract,
+                    quote=chosen_quote,
+                    fallback_delta=delta_fb,
+                )
+                return (
+                    self._emit(
+                        m.DecisionEvent(
+                            now,
+                            lane,
+                            symbol,
+                            bar.ts,
+                            m.DecisionStatus.REJECTED_ELIGIBILITY,
+                            "MCX_BOOK_FLOW_DEAD_BAND",
+                            detail=(
+                                f"opt_tbq_tsq_ratio={tbq_tsq} "
+                                f"in [{dead_min:.2f},{dead_max:.2f}]"
+                            ),
+                            signal_id=sig_id,
+                            shadow_tags=tuple(chosen_shadow_tags),
+                        )
+                    ),
+                    None,
+                    None,
+                )
+
+            hostile_oi = (
+                (
+                    side == m.Side.CE
+                    and oi_regime_val in ("SHORT_BUILDUP", "LONG_UNWINDING")
+                )
+                or (
+                    side == m.Side.PE
+                    and oi_regime_val in ("LONG_BUILDUP", "SHORT_COVERING")
+                )
+            )
+            if self._apply_filter(
+                "MCX_OI_QUADRANT_HOSTILE",
+                profile_key,
+                hostile_oi,
+                chosen_shadow_tags,
+            ):
+                self._maybe_spawn_ghost(
+                    "MCX_OI_QUADRANT_HOSTILE",
+                    profile_key,
+                    symbol,
+                    side,
+                    bar,
+                    snap,
+                    now,
+                    contract=chosen_contract,
+                    quote=chosen_quote,
+                    fallback_delta=delta_fb,
+                )
+                return (
+                    self._emit(
+                        m.DecisionEvent(
+                            now,
+                            lane,
+                            symbol,
+                            bar.ts,
+                            m.DecisionStatus.REJECTED_ELIGIBILITY,
+                            "MCX_OI_QUADRANT_HOSTILE",
+                            detail=f"side={side.value} oi_regime={oi_regime_val}",
+                            signal_id=sig_id,
+                            shadow_tags=tuple(chosen_shadow_tags),
+                        )
+                    ),
+                    None,
+                    None,
+                )
+
+            if side == m.Side.PE and oi_regime_val == "SHORT_BUILDUP":
+                chosen_shadow_tags.append("MCX_PE_SHORT_BUILDUP")
 
         max_vwap_atr = float(cfg.MAX_ENTRY_VWAP_DIST_ATR)
         max_range_pos = float(cfg.MAX_ENTRY_DAY_RANGE_POS)
@@ -1744,6 +1877,33 @@ class StrategyEngine:
                 None,
             )
 
+        # Enriched non-blocking shadow tags for v4.6 data collection
+        br = bar.bar_range
+        if br > 0:
+            close_pos = (
+                (bar.close - bar.low) / br
+                if side == m.Side.CE
+                else (bar.high - bar.close) / br
+            )
+            if close_pos < 0.55:
+                chosen_shadow_tags.append("CLOSE_WEAK_55")
+        if setup_reason == "EMA_PULLBACK" and snap.atr14 > 0 and br > 1.80 * snap.atr14:
+            chosen_shadow_tags.append("EMA_CLIMAX_BAR")
+        if snap.adx14 < 15.0:
+            chosen_shadow_tags.append("LOW_ADX_12_15")
+        dte_val = entry_telemetry.get("dte_days")
+        if dte_val is not None and int(dte_val) <= 5:
+            chosen_shadow_tags.append("EXPIRY_WEEK_DTE")
+        if u_vwap_dist is not None and float(u_vwap_dist) >= 2.25:
+            chosen_shadow_tags.append("HIGH_VWAP_EXT")
+        if opt_drift_r is not None and float(opt_drift_r) >= 0.50:
+            chosen_shadow_tags.append("OPT_DRIFT_EXT")
+        if (
+            (side == m.Side.CE and oi_regime_val == "LONG_BUILDUP")
+            or (side == m.Side.PE and oi_regime_val == "SHORT_BUILDUP")
+        ):
+            chosen_shadow_tags.append("OI_BUILDUP_ALIGNED")
+
         sig = m.Signal(
             signal_id=sig_id,
             lane=lane,
@@ -1836,11 +1996,17 @@ class StrategyEngine:
                 verdict,
             )
 
-        if (
-            sig.opt_risk_pts > 0
-            and chosen_quote.abs_spread > 0
-            and (chosen_quote.abs_spread / sig.opt_risk_pts) > 0.35
-        ):
+        max_sprd_r = float(getattr(cfg, "MAX_FRICTION_SPREAD_R", 0.35))
+        max_fee_r = float(getattr(cfg, "MAX_FRICTION_FEE_R", 0.25))
+        max_tot_r = float(getattr(cfg, "MAX_FRICTION_TOTAL_R", 0.45))
+        total_1r_inr = sig.opt_risk_pts * verdict.lots * chosen_contract.lot_size
+        spread_frac = (
+            (chosen_quote.abs_spread / sig.opt_risk_pts)
+            if (sig.opt_risk_pts > 0 and chosen_quote.abs_spread > 0)
+            else 0.0
+        )
+        fee_frac = (verdict.est_charges_rs / total_1r_inr) if total_1r_inr > 0 else 0.0
+        if spread_frac > max_sprd_r:
             return (
                 self._emit(
                     m.DecisionEvent(
@@ -1851,8 +2017,8 @@ class StrategyEngine:
                         m.DecisionStatus.REJECTED_RISK,
                         "FRICTION_SPREAD_HIGH",
                         detail=(
-                            f"spread={chosen_quote.abs_spread:.2f} > 35% of "
-                            f"1R={sig.opt_risk_pts:.2f}"
+                            f"spread={chosen_quote.abs_spread:.2f} > "
+                            f"{max_sprd_r * 100.0:.0f}% of 1R={sig.opt_risk_pts:.2f}"
                         ),
                         signal_id=sig_id,
                         shadow_tags=tuple(chosen_shadow_tags),
@@ -1861,14 +2027,7 @@ class StrategyEngine:
                 None,
                 verdict,
             )
-        total_1r_inr = sig.opt_risk_pts * verdict.lots * chosen_contract.lot_size
-        spread_frac = (
-            (chosen_quote.abs_spread / sig.opt_risk_pts)
-            if (sig.opt_risk_pts > 0 and chosen_quote.abs_spread > 0)
-            else 0.0
-        )
-        fee_frac = (verdict.est_charges_rs / total_1r_inr) if total_1r_inr > 0 else 0.0
-        if fee_frac > 0.20:
+        if fee_frac > max_fee_r:
             return (
                 self._emit(
                     m.DecisionEvent(
@@ -1879,8 +2038,8 @@ class StrategyEngine:
                         m.DecisionStatus.REJECTED_RISK,
                         "FRICTION_FEE_HIGH",
                         detail=(
-                            f"charges={verdict.est_charges_rs:.2f} > 20% of "
-                            f"1R={total_1r_inr:.2f}"
+                            f"charges={verdict.est_charges_rs:.2f} > "
+                            f"{max_fee_r * 100.0:.0f}% of 1R={total_1r_inr:.2f}"
                         ),
                         signal_id=sig_id,
                         shadow_tags=tuple(chosen_shadow_tags),
@@ -1889,7 +2048,7 @@ class StrategyEngine:
                 None,
                 verdict,
             )
-        if (spread_frac + fee_frac) > 0.42:
+        if (spread_frac + fee_frac) > max_tot_r:
             return (
                 self._emit(
                     m.DecisionEvent(
@@ -1900,8 +2059,9 @@ class StrategyEngine:
                         m.DecisionStatus.REJECTED_RISK,
                         "FRICTION_TOTAL_HIGH",
                         detail=(
-                            f"spread+fee={(spread_frac + fee_frac) * 100.0:.1f}% > 42% of "
-                            f"1R (sprd={spread_frac * 100.0:.1f}%, fee={fee_frac * 100.0:.1f}%)"
+                            f"spread+fee={(spread_frac + fee_frac) * 100.0:.1f}% > "
+                            f"{max_tot_r * 100.0:.0f}% of 1R "
+                            f"(sprd={spread_frac * 100.0:.1f}%, fee={fee_frac * 100.0:.1f}%)"
                         ),
                         signal_id=sig_id,
                         shadow_tags=tuple(chosen_shadow_tags),
@@ -1910,62 +2070,13 @@ class StrategyEngine:
                 None,
                 verdict,
             )
+        if spread_frac > 0.25 or fee_frac > 0.18:
+            chosen_shadow_tags.append("FRICTION_MODERATE")
+            sig.shadow_tags = tuple(chosen_shadow_tags)
 
         live_q = self.md.latest_quote(chosen_contract.instrument_key)
         max_chase_px = sig.signal_ask + cfg.MAX_CHASE_TICKS * chosen_contract.tick_size
         price_ran_away = live_q is None or live_q.ask > max_chase_px
-        if not price_ran_away and live_q is not None and live_q.ask_depth:
-            def _vwap_ok(cand_lots: int) -> bool:
-                vwap = book_price(
-                    live_q, chosen_contract, m.OrderSide.BUY, cand_lots
-                )
-                if vwap is None or vwap > max_chase_px:
-                    return False
-                if (
-                    live_q.bid > 0
-                    and sig.opt_risk_pts > 0
-                    and (vwap - live_q.bid) > 0.40 * sig.opt_risk_pts
-                ):
-                    return False
-                return True
-
-            if not _vwap_ok(verdict.lots):
-                downsized_verdict: Optional[m.RiskVerdict] = None
-                for cand_lots in range(verdict.lots - 1, 0, -1):
-                    if not _vwap_ok(cand_lots):
-                        continue
-                    cand_units = cand_lots * chosen_contract.lot_size
-                    cand_1r = sig.opt_risk_pts * cand_units
-                    if cand_1r <= 0:
-                        continue
-                    cand_buy_chg = compute_order_charges(
-                        profile.exchange, "BUY", cand_units, chosen_quote.ask
-                    )["total"]
-                    cand_sell_chg = compute_order_charges(
-                        profile.exchange, "SELL", cand_units, chosen_quote.ask
-                    )["total"]
-                    cand_chg = round(cand_buy_chg + cand_sell_chg, 2)
-                    cand_fee_frac = cand_chg / cand_1r
-                    if cand_fee_frac > 0.20 or (spread_frac + cand_fee_frac) > 0.42:
-                        continue
-                    slip_pts = (
-                        profile.entry_slip_ticks + profile.exit_slip_ticks
-                    ) * chosen_contract.tick_size
-                    cand_max_risk = round(
-                        (sig.opt_risk_pts + slip_pts) * cand_units + cand_chg, 2
-                    )
-                    downsized_verdict = m.RiskVerdict(
-                        approved=True,
-                        reason_code=verdict.reason_code,
-                        lots=cand_lots,
-                        est_risk_rs=cand_max_risk,
-                        est_charges_rs=cand_chg,
-                    )
-                    break
-                if downsized_verdict is not None:
-                    verdict = downsized_verdict
-                else:
-                    price_ran_away = True
         if price_ran_away:
             self._maybe_spawn_ghost(
                 "PRICE_RAN_AWAY",
@@ -1995,6 +2106,12 @@ class StrategyEngine:
                 verdict,
             )
 
+        if sig.entry_telemetry is not None:
+            struct_pts = sig.entry_telemetry.get("structural_risk_pts")
+            if struct_pts is not None:
+                sig.entry_telemetry["structural_1r_inr"] = round(
+                    float(struct_pts) * verdict.lots * chosen_contract.lot_size, 2
+                )
         if not defer_commit:
             self._seen_keys.add(sig_id)
         ev = self._emit(

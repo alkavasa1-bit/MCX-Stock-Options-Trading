@@ -15,7 +15,7 @@ from core import clock
 from core import config as cfg
 from core.io_utils import append_jsonl_locked, atomic_write_json
 from core import models as m
-from core.pricing import compute_order_charges, round_to_tick
+from core.pricing import compute_opt_risk_pts, compute_order_charges, round_to_tick
 from execution import exits
 
 log = logging.getLogger("expansion.position_manager")
@@ -43,6 +43,7 @@ def evaluate_three_rung_management(
     be_buf_pts: float,
     *,
     target_bid: Optional[float] = None,
+    cost_slip_pts: float = 0.0,
 ) -> Optional[str]:
     """Updates MFE/MAE and evaluates the retail R-Rung Floor + Trail."""
     if live_bid <= 0:
@@ -70,6 +71,7 @@ def evaluate_three_rung_management(
         cur_sl=pos.current_opt_sl,
         active_rung=pos.active_rung,
         target_bid=target_bid,
+        cost_slip_pts=cost_slip_pts,
     )
     ofi_stages = ("STAGE1_OFI_SHIELD", "STAGE1_OFI_TRAIL", "STAGE2_OFI_LOCK")
     if pos.exit_stage not in ofi_stages or new_rung > pos.active_rung or r3_exit:
@@ -226,6 +228,7 @@ class PositionManager:
         self.closed_trades: List[m.ClosedTrade] = []
         self._state_file = self.reports_dir / "open_positions.json"
         self._trades_file = self.reports_dir / "trades.jsonl"
+        self._shadow_exits_file = self.reports_dir / "shadow_exits.jsonl"
 
     def open_position(
         self,
@@ -237,9 +240,24 @@ class PositionManager:
         if fill.filled_lots <= 0 or fill.fill_price <= 0:
             raise ValueError("Cannot open a position without an entry fill")
         trade_id = f"TRD_{uuid.uuid4().hex[:10].upper()}"
+        eff_opt_risk_pts = sig.opt_risk_pts
+        if (
+            abs(fill.fill_price - sig.signal_ask) > 1e-6
+            and sig.delta_used > 0
+            and sig.underlying_price > 0
+            and sig.underlying_sl > 0
+            and sig.profile_key in cfg.PROFILES
+        ):
+            eff_opt_risk_pts = compute_opt_risk_pts(
+                cfg.PROFILES[sig.profile_key],
+                sig.contract.tick_size,
+                fill.fill_price,
+                sig.delta_used,
+                abs(sig.underlying_price - sig.underlying_sl),
+            )
         init_sl = max(
             sig.contract.tick_size,
-            round_to_tick(fill.fill_price - sig.opt_risk_pts, sig.contract.tick_size),
+            round_to_tick(fill.fill_price - eff_opt_risk_pts, sig.contract.tick_size),
         )
         telem = dict(sig.entry_telemetry)
         if extra_telemetry:
@@ -255,7 +273,7 @@ class PositionManager:
             entry_fill=fill.fill_price,
             initial_opt_sl=init_sl,
             current_opt_sl=init_sl,
-            opt_risk_pts=sig.opt_risk_pts,
+            opt_risk_pts=eff_opt_risk_pts,
             underlying_entry=sig.underlying_price,
             underlying_sl=sig.underlying_sl,
             underlying_sl_active=True,
@@ -416,12 +434,27 @@ class PositionManager:
         est_sell_chg = compute_order_charges(
             pos.contract.exchange, "SELL", pos.total_units, live_bid
         )["total"]
+        book_walk = (
+            max(0.0, float(live_bid) - float(executable_bid))
+            if (executable_bid is not None and executable_bid > 0)
+            else 0.0
+        )
         be_buf_pts = exits.compute_be_buf_pts(
             pos.entry_charges_inr,
             est_sell_chg,
             pos.total_units,
             pos.tick_size,
             profile.exit_slip_ticks,
+            lots=pos.lots,
+            book_walk_pts=book_walk,
+        )
+        cost_slip_pts = exits.compute_cost_slip_pts(
+            pos.entry_charges_inr,
+            est_sell_chg,
+            pos.total_units,
+            pos.tick_size,
+            profile.exit_slip_ticks,
+            book_walk_pts=book_walk,
         )
 
         pos.mae_r = min(pos.mae_r, (live_bid - pos.entry_fill) / pos.opt_risk_pts)
@@ -440,7 +473,12 @@ class PositionManager:
         can_execute = executable_bid is None or executable_bid > 0
         if can_execute:
             r3_exit = evaluate_three_rung_management(
-                pos, eval_bid, profile, be_buf_pts, target_bid=replay_bid
+                pos,
+                eval_bid,
+                profile,
+                be_buf_pts,
+                target_bid=replay_bid,
+                cost_slip_pts=cost_slip_pts,
             )
             if pos.peak_bid > prev_peak:
                 pos.entry_telemetry["peak_ts"] = now.isoformat()
@@ -458,10 +496,18 @@ class PositionManager:
                     pos.underlying_sl_active = False
                     pos.state = m.PositionState.OPEN_LOCKED
 
+        shadow_exit_triggered = False
+        if profile.exchange == "MCX_FO" and replay_bid > 0:
+            newly_shadow = exits.evaluate_mcx_shadow_exits(
+                pos, replay_bid, now, opt_micro=opt_micro
+            )
+            shadow_exit_triggered = bool(newly_shadow)
+
         if (
             pos.active_rung != prev_rung
             or pos.current_opt_sl > prev_sl
             or pos.ofi_shield_armed != prev_shield
+            or shadow_exit_triggered
         ):
             self.persist_open_positions()
 
@@ -513,6 +559,11 @@ class PositionManager:
             )
             if iv_exit is not None:
                 return iv_exit
+
+        if profile.exchange == "MCX_FO" and live_bid > 0:
+            exits.evaluate_mcx_shadow_exits(
+                pos, live_bid, clock.now_ist(), live_iv=live_iv
+            )
 
         exits.apply_stagnation_tighten_to_pos(
             pos,
@@ -602,6 +653,59 @@ class PositionManager:
                     else (pos.underlying_entry - u_ex)
                 )
                 telem["u_move_in_trade_atr"] = round(signed_u / float(u_atr), 3)
+
+        raw_shadow_exits = telem.get("mcx_shadow_exits")
+        if (
+            pos.contract.exchange == "MCX_FO"
+            and isinstance(raw_shadow_exits, dict)
+            and raw_shadow_exits
+        ):
+            cf_summary: Dict[str, Dict[str, Any]] = {}
+            for rule_name, rec in raw_shadow_exits.items():
+                if not isinstance(rec, dict):
+                    continue
+                trig_bid = float(rec.get("trigger_bid") or 0.0)
+                if trig_bid <= 0.0:
+                    continue
+                cf_gross = round((trig_bid - pos.entry_fill) * pos.total_units, 2)
+                cf_sell_chg = compute_order_charges(
+                    pos.contract.exchange, "SELL", pos.total_units, trig_bid
+                )["total"]
+                cf_total_chg = round(pos.entry_charges_inr + cf_sell_chg, 2)
+                cf_net = round(cf_gross - cf_total_chg, 2)
+                alpha_inr = round(cf_net - net, 2)
+                enriched = dict(rec)
+                enriched["cf_gross_pnl_inr"] = cf_gross
+                enriched["cf_charges_inr"] = cf_total_chg
+                enriched["cf_net_pnl_inr"] = cf_net
+                enriched["actual_net_pnl_inr"] = net
+                enriched["alpha_inr"] = alpha_inr
+                cf_summary[rule_name] = enriched
+            if cf_summary:
+                telem["mcx_shadow_exits"] = cf_summary
+                append_jsonl_locked(
+                    self._shadow_exits_file,
+                    {
+                        "trade_id": pos.trade_id,
+                        "lane": pos.lane.value,
+                        "profile_key": pos.profile_key,
+                        "symbol": pos.symbol,
+                        "trading_symbol": pos.contract.trading_symbol,
+                        "side": pos.contract.side.value,
+                        "setup_reason": pos.setup_reason,
+                        "entry_ts": pos.entry_ts.isoformat(),
+                        "exit_ts": exit_fill.fill_ts.isoformat(),
+                        "entry_fill": pos.entry_fill,
+                        "actual_exit_fill": exit_fill.fill_price,
+                        "actual_exit_reason": exit_fill.exit_reason or "EXIT_MANUAL",
+                        "actual_net_pnl_inr": net,
+                        "actual_net_r": net_r,
+                        "mfe_r": round(pos.mfe_r, 4),
+                        "rules": cf_summary,
+                        "strategy_version": cfg.STRATEGY_VERSION,
+                        "checkpoint": cfg.STRATEGY_CHECKPOINT,
+                    },
+                )
 
         closed = m.ClosedTrade(
             trade_id=pos.trade_id,

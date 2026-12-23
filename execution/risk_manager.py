@@ -4,15 +4,13 @@ risk-distance sizing authority.
 
 from __future__ import annotations
 
-from collections import deque
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Any, Deque, Dict, Optional, Set
 
 from core import clock
 from core import config as cfg
 from core import models as m
 from core.pricing import compute_order_charges
-from execution import exits
 
 
 class RiskManager:
@@ -44,9 +42,7 @@ class RiskManager:
         self._prior_realized_pnl_inr = float(pnl_inr or 0.0)
 
     def rolling_capital_rs(self) -> float:
-        return round(
-            max(0.0, float(cfg.ACCOUNT_CAPITAL_RS) + self._prior_realized_pnl_inr), 2
-        )
+        return round(max(0.0, float(cfg.ACCOUNT_CAPITAL_RS)), 2)
 
     def effective_account_max_daily_loss_rs(self) -> float:
         return cfg.compute_account_max_daily_loss_rs(self.rolling_capital_rs())
@@ -138,49 +134,12 @@ class RiskManager:
             self._symbol_trades_today.get(trade.symbol, 0) + 1
         )
 
-        dq = self._lane_recent_r.setdefault(
-            lane_key, deque(maxlen=cfg.ROLLING_LOSS_WINDOW)
-        )
-        dq.append(trade.net_r)
-
         if trade.net_pnl_inr < 0:
-            c = self._lane_consec_losses.get(lane_key, 0) + 1
-            self._lane_consec_losses[lane_key] = c
-            if profile.consec_loss_limit > 0 and c >= profile.consec_loss_limit:
-                if profile.consec_loss_cooldown_min >= 999:
-                    self._lane_pause_until[lane_key] = trade.exit_ts.replace(
-                        hour=23, minute=59, second=59
-                    )
-                else:
-                    self._lane_pause_until[lane_key] = trade.exit_ts + timedelta(
-                        minutes=profile.consec_loss_cooldown_min
-                    )
-            cd_bars = profile.post_loss_cooldown_bars
-        else:
-            if trade.net_pnl_inr > cfg.MIN_WIN_RESET_INR and trade.net_r >= 0.20:
-                self._lane_consec_losses[lane_key] = 0
-            cd_bars = profile.post_win_cooldown_bars
-
-        # Rolling R-loss guard: apply a time-boxed cooldown & reset window (never
-        # permanent deadlock; DAILY_LOSS is the hard kill switch)
-        if (
-            len(dq) >= cfg.ROLLING_LOSS_MIN_TRADES
-            and sum(dq) <= -cfg.ROLLING_LOSS_MAX_R
-        ):
-            cooldown_min = (
-                min(profile.consec_loss_cooldown_min, 30)
-                if profile.consec_loss_cooldown_min < 999
-                else 30
+            self._lane_consec_losses[lane_key] = (
+                self._lane_consec_losses.get(lane_key, 0) + 1
             )
-            pause_end = trade.exit_ts + timedelta(minutes=cooldown_min)
-            prev_pause = self._lane_pause_until.get(lane_key)
-            if prev_pause is None or pause_end > prev_pause:
-                self._lane_pause_until[lane_key] = pause_end
-            dq.clear()
-
-        self._symbol_cooldown_until[trade.symbol] = trade.exit_ts + timedelta(
-            minutes=profile.signal_timeframe_min * cd_bars
-        )
+        elif trade.net_pnl_inr > cfg.MIN_WIN_RESET_INR and trade.net_r >= 0.20:
+            self._lane_consec_losses[lane_key] = 0
 
     def lane_status(
         self,
@@ -230,13 +189,7 @@ class RiskManager:
         )
         total_trades = closed_trades + max(0, int(open_count))
         manual_paused = self.is_lane_paused(lk)
-        floor, lock_blocked, lock_reason = exits.evaluate_day_lock(
-            day_realised=pnl,
-            day_booked_high=b_high,
-            start_rs=profile.day_lock_start_rs,
-            keep_pct=profile.day_lock_keep_pct,
-            halt_rs=profile.daily_profit_halt_rs,
-        )
+        floor = None
         stepdown = False
         recovery_paused = self.is_recovery_lane_paused(lk)
         status_reason = ""
@@ -246,8 +199,6 @@ class RiskManager:
             status_reason = "RECOVERY_LANE_PAUSED"
         elif pnl <= -profile.max_daily_loss_rs:
             status_reason = "DAILY_LOSS"
-        elif lock_blocked:
-            status_reason = lock_reason
         elif total_trades >= profile.max_daily_trades:
             status_reason = "MAX_DAILY_TRADES"
 
@@ -316,28 +267,9 @@ class RiskManager:
 
     @staticmethod
     def effective_lane_capital(profile: cfg.AssetProfile, now: datetime) -> float:
-        """Time-aware dynamic capital ceiling within the shared account pool. Before NSE
-        session end: NSE Stock Options get priority while MCX morning is soft-capped.
-        After NSE session end: MCX Crude & NatGas unlock the full shared account pool.
-        """
-        hm = clock.hhmm(now)
-        if hm < cfg.NSE_SESSION_END_HHMM:
-            if profile.lane == "MCX_CRUDE":
-                return min(profile.capital_rs, float(cfg.MCX_CRUDE_MORNING_CAP_RS))
-            if profile.lane == "MCX_NATGAS":
-                return min(profile.capital_rs, float(cfg.MCX_NATGAS_MORNING_CAP_RS))
-        return min(profile.capital_rs, float(cfg.ACCOUNT_CAPITAL_RS))
-
-    @staticmethod
-    def _freeze_max_lots(contract: m.Contract) -> Optional[int]:
-        """Returns maximum single-order lots permitted by exchange freeze_qty, or None
-        if
-        unconstrained.
-        """
-        fq = int(contract.freeze_qty or 0)
-        if fq <= 0:
-            return None
-        return fq // max(1, contract.lot_size)
+        """Unrestricted shared account capital pool across NSE and MCX."""
+        del profile, now
+        return float(cfg.ACCOUNT_CAPITAL_RS)
 
     def _check_entry_gates(
         self,
@@ -359,18 +291,6 @@ class RiskManager:
             return m.RiskVerdict(False, 0, "ACCOUNT_DAILY_LOSS")
         if day_pnl <= -profile.max_daily_loss_rs:
             return m.RiskVerdict(False, 0, "DAILY_LOSS")
-        _, profit_locked, lock_rsn = exits.evaluate_day_lock(
-            day_realised=day_pnl,
-            day_booked_high=self._lane_booked_high.get(lane_key, 0.0),
-            start_rs=profile.day_lock_start_rs,
-            keep_pct=profile.day_lock_keep_pct,
-            halt_rs=profile.daily_profit_halt_rs,
-        )
-        if profit_locked:
-            return m.RiskVerdict(False, 0, lock_rsn)
-        pause_until = self._lane_pause_until.get(lane_key)
-        if pause_until is not None and now < pause_until:
-            return m.RiskVerdict(False, 0, "CONSEC_LOSS_PAUSE")
         return self._check_caps_and_slots(
             signal, profile, lane_open, open_positions, now
         )
@@ -383,6 +303,7 @@ class RiskManager:
         open_positions: Dict[str, m.Position],
         now: datetime,
     ) -> Optional[m.RiskVerdict]:
+        del now
         lane_key = signal.lane.value
         if (
             self._lane_trades.get(lane_key, 0) + len(lane_open)
@@ -397,9 +318,6 @@ class RiskManager:
             >= profile.max_trades_per_symbol_day
         ):
             return m.RiskVerdict(False, 0, "SYMBOL_DAILY_CAP")
-        sym_cd = self._symbol_cooldown_until.get(signal.symbol)
-        if sym_cd is not None and now < sym_cd:
-            return m.RiskVerdict(False, 0, "COOLDOWN")
         if len(lane_open) >= profile.max_concurrent:
             return m.RiskVerdict(False, 0, "SLOT_FULL")
         if any(p.symbol == signal.symbol for p in lane_open):
@@ -441,42 +359,38 @@ class RiskManager:
         base_risk_1lot: float,
         now: datetime,
     ) -> tuple[int, Optional[m.RiskVerdict]]:
-        freeze_lots = self._freeze_max_lots(signal.contract)
-        if freeze_lots is not None:
-            if freeze_lots < 1:
-                return 0, m.RiskVerdict(False, 0, "FREEZE_QTY_EXCEEDED")
-            lots = min(lots, freeze_lots)
-
-        lane_cap = self.effective_lane_capital(profile, now)
-        lane_deployed = sum(
-            p.entry_fill * p.total_units + p.entry_charges_inr for p in lane_open
-        )
+        del lane_open, day_pnl, est_rt_charges_1lot, now
         total_deployed = sum(
             p.entry_fill * p.total_units + p.entry_charges_inr
             for p in open_positions.values()
         )
-        lane_avail = max(0.0, lane_cap + min(0.0, day_pnl) - lane_deployed)
-        acct_avail = max(
-            0.0, self.rolling_capital_rs() + min(0.0, total_day_pnl) - total_deployed
+        avail_cap = max(
+            0.0, float(cfg.ACCOUNT_CAPITAL_RS) + min(0.0, total_day_pnl) - total_deployed
         )
-        avail_cap = min(lane_avail, acct_avail)
-
+        total_units = lots * signal.contract.lot_size
+        est_rt_chg_lots = (
+            compute_order_charges(
+                profile.exchange, "BUY", total_units, signal.signal_ask
+            )["total"]
+            + compute_order_charges(
+                profile.exchange, "SELL", total_units, signal.signal_ask
+            )["total"]
+        )
         worst_ask = (
             signal.signal_ask
             + (cfg.MAX_CHASE_TICKS + profile.entry_slip_ticks)
             * signal.contract.tick_size
         )
-        cost_1lot = worst_ask * signal.contract.lot_size + est_rt_charges_1lot
-        affordable_lots = int(avail_cap // max(1.0, cost_1lot))
-        if affordable_lots < 1:
+        total_cost = worst_ask * total_units + est_rt_chg_lots
+        if total_cost > avail_cap + 1e-6:
             return 0, m.RiskVerdict(
                 False,
                 0,
                 "INSUFFICIENT_CAPITAL",
-                est_risk_rs=round(base_risk_1lot, 2),
-                est_charges_rs=round(est_rt_charges_1lot, 2),
+                est_risk_rs=round(base_risk_1lot * lots, 2),
+                est_charges_rs=round(est_rt_chg_lots, 2),
             )
-        return min(lots, affordable_lots), None
+        return lots, None
 
     def evaluate(
         self,
@@ -486,8 +400,8 @@ class RiskManager:
         est_rt_charges_1lot: float,
         now: datetime,
     ) -> m.RiskVerdict:
-        """Gate G8: validates lane pause, account/lane daily loss, day profit lock,
-        cooldowns, slots, freeze_qty, sizing, and shared capital pool.
+        """Gate G8: validates lane pause, account/lane daily loss, slots,
+        fixed per-symbol sizing, and unrestricted shared capital pool.
         """
         self.reset_for_day(now.date())
         lane_key = signal.lane.value
@@ -514,20 +428,6 @@ class RiskManager:
             profile.entry_slip_ticks + profile.exit_slip_ticks
         ) * signal.contract.tick_size
         base_risk_1lot = signal.opt_risk_pts * lot_size
-        total_risk_1lot = (
-            signal.opt_risk_pts + slip_pts
-        ) * lot_size + est_rt_charges_1lot
-
-        lane_open_risk, account_open_risk = self._compute_open_risk(
-            signal, open_positions
-        )
-        account_room = max_acct_loss + total_day_pnl - account_open_risk
-        lane_room = profile.max_daily_loss_rs + day_pnl - lane_open_risk
-        if total_risk_1lot > account_room:
-            return m.RiskVerdict(False, 0, "ACCOUNT_OPEN_RISK_ROOM")
-        if total_risk_1lot > lane_room:
-            return m.RiskVerdict(False, 0, "LANE_OPEN_RISK_ROOM")
-
         fixed_lots = int(
             getattr(cfg, "FIXED_LOTS_BY_SYMBOL", {}).get(
                 signal.symbol, profile.max_lots_cap
@@ -549,23 +449,27 @@ class RiskManager:
         if cap_err is not None:
             return cap_err
 
-        open_risk_room = min(account_room, lane_room)
-        while lots > 1:
-            total_units = lots * lot_size
-            est_rt_chg_try = (
-                compute_order_charges(
-                    profile.exchange, "BUY", total_units, signal.signal_ask
-                )["total"]
-                + compute_order_charges(
-                    profile.exchange, "SELL", total_units, signal.signal_ask
-                )["total"]
-            )
-            est_risk_try = (
-                signal.opt_risk_pts + slip_pts
-            ) * total_units + est_rt_chg_try
-            if est_risk_try <= open_risk_room + 1e-6:
-                break
-            lots -= 1
+        lane_open_risk, account_open_risk = self._compute_open_risk(
+            signal, open_positions
+        )
+        account_room = max_acct_loss + total_day_pnl - account_open_risk
+        lane_room = profile.max_daily_loss_rs + day_pnl - lane_open_risk
+        total_units = lots * lot_size
+        est_rt_chg_check = (
+            compute_order_charges(
+                profile.exchange, "BUY", total_units, signal.signal_ask
+            )["total"]
+            + compute_order_charges(
+                profile.exchange, "SELL", total_units, signal.signal_ask
+            )["total"]
+        )
+        est_risk_check = (
+            signal.opt_risk_pts + slip_pts
+        ) * total_units + est_rt_chg_check
+        if est_risk_check > account_room + 1e-6:
+            return m.RiskVerdict(False, 0, "ACCOUNT_OPEN_RISK_ROOM")
+        if est_risk_check > lane_room + 1e-6:
+            return m.RiskVerdict(False, 0, "LANE_OPEN_RISK_ROOM")
 
         total_units = lots * lot_size
         est_rt_chg_total = (

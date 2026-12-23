@@ -265,7 +265,7 @@ class TestV44StrategyAndFilters(unittest.TestCase):
                 self.assertIn("ltt=65s", dec.detail)
 
     def test_evaporating_bid_blocks_crude_live_but_off_on_natgas(self) -> None:
-        """CRUDEOIL has EVAPORATING_BID=LIVE (blocks); NATGASMINI has EVAPORATING_BID=OFF (passes)."""
+        """v4.6: EVAPORATING_BID is SHADOW on CRUDEOIL & NATGASMINI (logs tag without blocking)."""
         for pk, sym, u_key, opt_key, base_px, step, pad, jump, lot in (
             ("CRUDEOIL", "CRUDEOIL", "MCX_FO|CRUDE_FUT", "MCX_FO|CRUDE_6100CE", 6000.0, 1.0, 5.0, 12.0, 100),
             ("NATGASMINI", "NATGASMINI", "MCX_FO|NG_FUT", "MCX_FO|NG_300CE", 300.0, 0.2, 1.0, 2.5, 250),
@@ -308,11 +308,8 @@ class TestV44StrategyAndFilters(unittest.TestCase):
             rm.reset_for_day(now.date())
             eng = StrategyEngine(md, _FakeResolver([c]), rm, reports_dir=self.reports_dir)
             dec, sig, _verd = eng.evaluate_bar_close(pk, sym, u_key, last_bar, now, True, now, {})
-            if pk == "CRUDEOIL":
-                self.assertIsNone(sig)
-                self.assertEqual(dec.reason_code, "EVAPORATING_BID")
-            else:
-                self.assertIsNotNone(sig, f"NATGASMINI should not block on EVAPORATING_BID, got {dec}")
+            self.assertIsNotNone(sig, f"{pk} should pass in SHADOW mode, got {dec}")
+            self.assertIn("EVAPORATING_BID", sig.shadow_tags)
 
     def test_exhaustion_extended_allows_zero_chase_trend_but_blocks_blowoff_chase(self) -> None:
         """Day-range high (>=0.85) passes on 0R opt drift and fresh strike (None), blocks on >=0.85R blowoff chase."""
@@ -358,21 +355,21 @@ class TestV44StrategyAndFilters(unittest.TestCase):
             dec, sig, _verd = eng.evaluate_bar_close(
                 "CRUDEOIL", "CRUDEOIL", u_key, last_bar, now, True, now, {}
             )
+            self.assertIsNotNone(sig, f"Expected spike_5m={spike_5m} to pass in v4.6 SHADOW mode, got {dec}")
             if expect_blocked:
-                self.assertIsNone(sig, "Expected EXHAUSTION_EXTENDED blowoff chase block")
-                self.assertEqual(dec.reason_code, "EXHAUSTION_EXTENDED")
+                self.assertIn("EXHAUSTION_EXTENDED", sig.shadow_tags)
+                self.assertIn("OPT_DRIFT_EXT", sig.shadow_tags)
             else:
-                self.assertIsNotNone(sig, f"Expected spike_5m={spike_5m} trend day to pass, got {dec}")
+                self.assertNotIn("EXHAUSTION_EXTENDED", sig.shadow_tags)
 
     def test_mcx_trend_day_high_vwap_dist_passes_without_5m_chase_while_nse_blocks(self) -> None:
-        """MCX ignores lagging 09:00-anchored full-day VWAP distance (>3.5 ATR) when 5m chase < 0.85R; NSE still blocks."""
-        for pk, sym, exch, u_key, opt_key, start_hr, lot, expect_pass in (
+        """v4.6: MCX passes without EXHAUSTION_EXTENDED tag; NSE passes in SHADOW mode with EXHAUSTION_EXTENDED + HIGH_VWAP_EXT tags."""
+        for pk, sym, exch, u_key, opt_key, start_hr, lot, expect_clean in (
             ("CRUDEOIL", "CRUDEOIL", "MCX_FO", "MCX_FO|CRUDE_FUT", "MCX_FO|CRUDE_6200CE", 13, 100, True),
             ("NSE_STOCK", "RELIANCE", "NSE_FO", "NSE_EQ|REL", "NSE_FO|REL_1500CE", 9, 500, False),
         ):
             md = MarketDataStore()
             start_ts = datetime(2026, 12, 22, start_hr, 30, 0, tzinfo=clock.IST)
-            # Strong steady trend: 28 bars rising 2.0/bar pushes close > 4.5 ATR above session VWAP
             last_bar = _seed_breakout_5m_bars(
                 md, u_key, start_ts, base_px=6000.0 if exch == "MCX_FO" else 1500.0,
                 step=3.0 if exch == "MCX_FO" else 1.5,
@@ -381,7 +378,6 @@ class TestV44StrategyAndFilters(unittest.TestCase):
             )
             now = last_bar.ts + timedelta(minutes=5, seconds=2)
             base_lo = 5995.0 if exch == "MCX_FO" else 1495.0
-            # For NSE_STOCK (where DONCHIAN_5M is disabled), set pdh just below breakout close so PDHL_5M triggers
             pdh_val = (last_bar.close + 50) if exch == "MCX_FO" else (last_bar.close - 2.0)
             md.set_daily_levels(u_key, pdh=pdh_val, pdl=base_lo, daily_close=base_lo, daily_ema20=base_lo)
             md.on_tick(
@@ -391,26 +387,109 @@ class TestV44StrategyAndFilters(unittest.TestCase):
                     last_bar.close - 0.5,
                     last_bar.close + 0.5,
                     now,
-                    atp=base_lo + 10.0,  # lagging full-day ATP/VWAP -> vwap_atr >> 3.5
+                    atp=base_lo + 10.0,
                     session_high=last_bar.close + 0.5,
                     session_low=base_lo,
                 )
             )
             c = _mk_contract(sym, opt_key, strike=round(last_bar.close), lot_size=lot, exchange=exch)
             opt_px = 150.0 if exch == "MCX_FO" else 40.0
-            # Modest 5m option drift (~0.2R, well below 0.85R blowoff cap)
-            md.on_tick(_mk_quote(opt_key, opt_px - 2.0, opt_px - 2.5, opt_px - 1.5, now - timedelta(minutes=5), bid_qty=5000, ask_qty=5000, vtt=50000))
-            md.on_tick(_mk_quote(opt_key, opt_px, opt_px - 0.5, opt_px + 0.5, now, bid_qty=5000, ask_qty=5000, vtt=50000, delta=0.50))
+            md.on_tick(_mk_quote(opt_key, opt_px - 1.5, opt_px - 1.6, opt_px - 1.4, now - timedelta(minutes=5), bid_qty=5000, ask_qty=5000, vtt=50000))
+            md.on_tick(_mk_quote(opt_key, opt_px, opt_px - 0.1, opt_px + 0.1, now, bid_qty=5000, ask_qty=5000, vtt=50000, delta=0.50))
 
             rm = RiskManager()
             rm.reset_for_day(now.date())
             eng = StrategyEngine(md, _FakeResolver([c]), rm, reports_dir=self.reports_dir)
             dec, sig, _verd = eng.evaluate_bar_close(pk, sym, u_key, last_bar, now, True, now, {})
-            if expect_pass:
-                self.assertIsNotNone(sig, f"Expected {pk} smooth trend with lagging VWAP to pass, got {dec}")
+            self.assertIsNotNone(sig, f"Expected {pk} to pass in v4.6 SHADOW mode, got {dec}")
+            if expect_clean:
+                self.assertNotIn("EXHAUSTION_EXTENDED", sig.shadow_tags)
             else:
-                self.assertIsNone(sig, f"Expected {pk} extended VWAP to remain blocked")
-                self.assertEqual(dec.reason_code, "EXHAUSTION_EXTENDED")
+                self.assertIn("EXHAUSTION_EXTENDED", sig.shadow_tags)
+                self.assertIn("HIGH_VWAP_EXT", sig.shadow_tags)
+
+    def test_v45_ema_pullback_climax_cap_and_nse_1300_cutoff(self) -> None:
+        """v4.6: EMA pullback allows climax bars (shadow-tagged) & closes >= 0.40, blocks < 0.40; NSE cutoff restored to 14:45 IST."""
+        from feed.market_data import IndicatorSnapshot
+
+        md = MarketDataStore()
+        rm = RiskManager()
+        eng = StrategyEngine(md, _FakeResolver([]), rm, reports_dir=self.reports_dir)
+        ref_prev = m.Bar(
+            instrument_key="NSE_EQ|REL",
+            timeframe_min=5,
+            ts=datetime(2026, 12, 22, 10, 25, tzinfo=clock.IST),
+            open=1506.0,
+            high=1509.0,
+            low=1503.0,
+            close=1506.0,
+            volume=2000.0,
+        )
+        snap = IndicatorSnapshot(
+            instrument_key="NSE_EQ|REL",
+            timeframe_min=5,
+            ema_fast=1505.0,
+            ema_slow=1495.0,
+            atr14=10.0,
+            adx14=28.0,
+            vwap=1498.0,
+            prev_vwap=1497.0,
+            vol_ratio=1.5,
+            bars_count=30,
+            prev_bar=ref_prev,
+        )
+
+        # Climax bar: range=25 on ATR=10 now passes detection (logged via EMA_CLIMAX_BAR shadow tag)
+        climax_bar = m.Bar(
+            instrument_key="NSE_EQ|REL",
+            timeframe_min=5,
+            ts=datetime(2026, 12, 22, 10, 30, tzinfo=clock.IST),
+            open=1500.0,
+            high=1525.0,
+            low=1500.0,
+            close=1524.0,
+            volume=5000.0,
+        )
+        self.assertEqual(eng._detect_ema_pullback(climax_bar, ref_prev, snap), m.Side.CE)
+
+        # Weak close (close_pos = 0.30 < 0.40) still returns None
+        weak_bar = m.Bar(
+            instrument_key="NSE_EQ|REL",
+            timeframe_min=5,
+            ts=datetime(2026, 12, 22, 10, 35, tzinfo=clock.IST),
+            open=1506.0,
+            high=1518.0,
+            low=1506.0,
+            close=1509.6,
+            volume=3000.0,
+        )
+        self.assertIsNone(eng._detect_ema_pullback(weak_bar, ref_prev, snap))
+
+        # Clean pullback with strong close passes
+        clean_bar = m.Bar(
+            instrument_key="NSE_EQ|REL",
+            timeframe_min=5,
+            ts=datetime(2026, 12, 22, 10, 40, tzinfo=clock.IST),
+            open=1506.0,
+            high=1514.0,
+            low=1504.0,
+            close=1512.0,
+            volume=3000.0,
+        )
+        self.assertEqual(eng._detect_ema_pullback(clean_bar, ref_prev, snap), m.Side.CE)
+
+        # NSE entry at 14:50 IST is rejected as OUTSIDE_WINDOW (cutoff 14:45 IST)
+        u_key = "NSE_EQ|REL"
+        start_ts = datetime(2026, 12, 22, 12, 30, 0, tzinfo=clock.IST)
+        last_bar = _seed_breakout_5m_bars(md, u_key, start_ts, base_px=1500.0, step=0.5, bar_pad=2.0, breakout_jump=5.0)
+        after_1445 = last_bar.ts + timedelta(minutes=5, seconds=2)  # 14:50:02 IST
+        md.on_tick(_mk_quote(u_key, last_bar.close, last_bar.close - 0.5, last_bar.close + 0.5, after_1445))
+        rm.reset_for_day(after_1445.date())
+        dec, sig, _verd = eng.evaluate_bar_close(
+            "NSE_STOCK", "RELIANCE", u_key, last_bar, after_1445, True, after_1445, {}
+        )
+        self.assertIsNone(sig)
+        self.assertEqual(dec.reason_code, "OUTSIDE_WINDOW")
 
     def test_outside_entry_window_rejected(self) -> None:
         md = MarketDataStore()

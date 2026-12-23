@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
 import math
 from typing import Dict, Optional
 
@@ -18,6 +18,16 @@ def round_to_tick(price: float, tick_size: float) -> float:
     t = Decimal(str(tick_size))
     ticks = (p / t).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
     return float((ticks * t).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+
+
+def round_down_to_tick(price: float, tick_size: float) -> float:
+    """Floors price to the nearest valid tick (with 1e-9 epsilon for exact multiples)."""
+    if not (math.isfinite(price) and math.isfinite(tick_size)) or tick_size <= 0:
+        raise ValueError(f"Invalid price={price}, tick_size={tick_size}")
+    p = Decimal(str(price)) + Decimal("1e-9")
+    t = Decimal(str(tick_size))
+    ticks = (p / t).quantize(Decimal("1"), rounding=ROUND_FLOOR)
+    return float(max(t, ticks * t).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
 
 
 def compute_order_charges(

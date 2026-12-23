@@ -258,8 +258,8 @@ class TestMarketDataStore(unittest.TestCase):
         self.assertEqual(classify_oi_regime(5.0, -200), "SHORT_COVERING")
         self.assertEqual(classify_oi_regime(-5.0, -200), "LONG_UNWINDING")
 
-    def test_vol_ratio_uses_min_of_tod_and_local_regime(self) -> None:
-        """Prior-day TOD spike must not starve a genuine 2x local intraday breakout."""
+    def test_vol_ratio_uses_tod_baseline_when_available_and_local_fallback(self) -> None:
+        """True TOD median baseline must prevent dead-tape local inflation; falls back to local when <2 TOD samples."""
         md = MarketDataStore()
         ser = md.ensure_series("MCX_FO|FUT", 5)
         for day_offset in (2, 1):
@@ -272,6 +272,13 @@ class TestMarketDataStore(unittest.TestCase):
             )
         ser.ingest_closed_bar(
             m.Bar("MCX_FO|FUT", 5, datetime(2026, 12, 22, 14, 0, 0, tzinfo=clock.IST), 6002, 6020, 6001, 6018, 1000)
+        )
+        # With 2 prior-day 14:00 TOD samples of 8000, vol=1000 is 0.125x TOD (not inflated to 2.0x)
+        self.assertAlmostEqual(ser.vol_ratio, 0.125, places=3)
+
+        # At 14:30 (outside +/-15m of prior-day 14:00 TOD samples), falls back to local median baseline
+        ser.ingest_closed_bar(
+            m.Bar("MCX_FO|FUT", 5, datetime(2026, 12, 22, 14, 30, 0, tzinfo=clock.IST), 6018, 6030, 6015, 6028, 1000)
         )
         self.assertAlmostEqual(ser.vol_ratio, 2.0, places=2)
 

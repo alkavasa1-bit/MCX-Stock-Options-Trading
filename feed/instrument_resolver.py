@@ -521,6 +521,8 @@ class InstrumentResolver:
         )
         hols = self.holidays_for(ex)
         for item in self._futures_by_sym.get(sym, []):
+            if item[0] < as_of:
+                continue
             if trading_days_between(as_of, item[0], hols) >= min_dte:
                 return item
         return None
@@ -534,6 +536,8 @@ class InstrumentResolver:
         hols = self.holidays_for(ex)
         expiries = sorted({c.expiry for c in opts})
         for exp in expiries:
+            if exp < as_of:
+                continue
             if trading_days_between(as_of, exp, hols) >= min_dte:
                 return exp
         return None

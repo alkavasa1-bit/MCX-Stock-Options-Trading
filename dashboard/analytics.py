@@ -452,6 +452,9 @@ FILTER_DISPLAY: Dict[str, str] = {
     "IV_SPIKE_PRE5M": "Pre-Entry IV Spike",
     "COUNTER_NIFTY_WEAK_RS": "Counter-NIFTY Weak RS",
     "SPRD_TIGHT_SHADOW": "Tight Spread (1.0%)",
+    "OI_SHORT_COVERING": "Short-Covering OI Regime",
+    "MCX_BOOK_FLOW_DEAD_BAND": "MCX Balanced Book Band",
+    "MCX_OI_QUADRANT_HOSTILE": "MCX Hostile OI Quadrant",
 }
 _FILTER_DISPLAY = FILTER_DISPLAY
 

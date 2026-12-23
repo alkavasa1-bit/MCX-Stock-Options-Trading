@@ -638,18 +638,15 @@ class _BarSeries:
             and b.ts.date() != cur_date
             and abs((b.ts.hour * 60 + b.ts.minute) - cur_mod) <= 15
         ]
-        tod_base = float(statistics.median(tod_vols)) if len(tod_vols) >= 2 else 0.0
-        local_vols = [b.volume for b in prior[-6:] if b.volume > 0]
-        local_base = float(statistics.median(local_vols)) if local_vols else 0.0
-        if tod_base > 0 and local_base > 0:
-            base_v = min(tod_base, local_base)
-        elif tod_base > 0:
-            base_v = tod_base
-        elif local_base > 0:
-            base_v = local_base
+        if len(tod_vols) >= 2:
+            base_v = float(statistics.median(tod_vols))
         else:
-            recent_20 = [b.volume for b in prior[-20:] if b.volume > 0]
-            base_v = (sum(recent_20) / len(recent_20)) if recent_20 else 0.0
+            local_vols = [b.volume for b in prior[-6:] if b.volume > 0]
+            if local_vols:
+                base_v = float(statistics.median(local_vols))
+            else:
+                recent_20 = [b.volume for b in prior[-20:] if b.volume > 0]
+                base_v = (sum(recent_20) / len(recent_20)) if recent_20 else 0.0
         if base_v <= 0:
             return 1.0
         return cur.volume / base_v

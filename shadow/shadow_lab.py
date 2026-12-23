@@ -231,12 +231,9 @@ class ShadowStrategyLab:
         )
         min_opt_pct = float(getattr(profile, "min_opt_risk_pct", cfg.MIN_OPT_RISK_PCT))
         min_opt_risk = max(4.0 * contract.tick_size, min_opt_pct * entry_fill)
-        max_opt_risk = profile.max_opt_risk_pct * entry_fill
         raw_struct = delta_used * u_sl_dist
         if raw_struct < min_opt_risk and delta_used > 0:
             u_sl_dist = max(u_sl_dist, opt_risk_pts / max(0.25, delta_used))
-        elif raw_struct > max_opt_risk and delta_used > 0:
-            u_sl_dist = min(u_sl_dist, opt_risk_pts / max(0.25, delta_used))
         u_sl = (
             (underlying_px - u_sl_dist)
             if side == m.Side.CE
@@ -376,6 +373,7 @@ class ShadowStrategyLab:
         be_buf: float,
         *,
         target_bid: Optional[float] = None,
+        cost_slip_pts: float = 0.0,
     ) -> Optional[str]:
         stg, new_sl, new_rng, r3_exit = exits.evaluate_classic_three_rung(
             pos.entry_fill,
@@ -388,6 +386,7 @@ class ShadowStrategyLab:
             pos.current_opt_sl,
             pos.active_rung,
             target_bid=target_bid,
+            cost_slip_pts=cost_slip_pts,
         )
         if (
             pos.exit_stage not in ("STAGE2_OFI_LOCK", "STAGE1_OFI_TRAIL", "STAGE1_OFI_SHIELD")
@@ -484,6 +483,13 @@ class ShadowStrategyLab:
             pos.contract.tick_size,
             profile.exit_slip_ticks,
         )
+        cost_slip_pts = exits.compute_cost_slip_pts(
+            pos.entry_charges_inr,
+            est_sell,
+            units,
+            pos.contract.tick_size,
+            profile.exit_slip_ticks,
+        )
         pos.mae_r = min(pos.mae_r, (live_bid - pos.entry_fill) / pos.opt_risk_pts)
         prev_bid = pos.last_live_bid
         conf_pk, new_last = exits.confirmed_peak(prev_bid, live_bid)
@@ -498,7 +504,12 @@ class ShadowStrategyLab:
         pos.mfe_r = max(pos.mfe_r, (pos.peak_bid - pos.entry_fill) / pos.opt_risk_pts)
         eval_bid = conf_pk if conf_pk > 0 else pos.peak_bid
         floor_exit = self._update_shadow_floor(
-            pos, profile, eval_bid, be_buf, target_bid=live_bid
+            pos,
+            profile,
+            eval_bid,
+            be_buf,
+            target_bid=live_bid,
+            cost_slip_pts=cost_slip_pts,
         )
         if floor_exit is not None:
             return self._close_shadow(sid, live_bid, floor_exit, now)

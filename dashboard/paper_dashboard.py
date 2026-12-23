@@ -449,8 +449,18 @@ def _load_open_positions_from_file(rdir: Path) -> List[Dict[str, Any]]:
                         total_units,
                         pos.tick_size,
                         prof.exit_slip_ticks,
+                        lots=pos.lots,
                     )
-                    milestones = exits.describe_exit_milestones(pos, prof, be_buf)
+                    cost_slip = exits.compute_cost_slip_pts(
+                        pos.entry_charges_inr,
+                        est_sell,
+                        total_units,
+                        pos.tick_size,
+                        prof.exit_slip_ticks,
+                    )
+                    milestones = exits.describe_exit_milestones(
+                        pos, prof, be_buf, cost_slip_pts=cost_slip
+                    )
                 except Exception as exc:
                     log.debug("Failed computing milestones for %s: %s", tid, exc)
                     milestones = {}
@@ -783,26 +793,58 @@ def _summarize_shadow(
     }
 
 
-_SHADOW_RACE_SPECS: List[Tuple[str, str, str, bool]] = [
-    (
-        "V0_BASELINE",
-        "Live v4.4 (Active)",
-        "R0.5 → R1 → R1.5 → R2 · 0.35R trail · R3 3.0R",
-        True,
-    ),
-    (
-        "V2_INR_GEAR1_TRAIL",
-        "Gear 1 · ₹1k Cap Trail",
-        "Post-R2 trail min(0.35R, ₹1,000) · R3 3.5R",
-        False,
-    ),
-    (
-        "V3_INR_GEAR2_STEP500",
-        "Gear 2 · ₹500 Big-Winner",
-        "Gear 1 + ≥₹5k/2R → ₹500 ratchet (≥0.15R floor)",
-        False,
-    ),
-]
+def _build_shadow_race_specs() -> List[Tuple[str, str, str, bool]]:
+    nse_p = cfg.PROFILES.get("NSE_STOCK")
+    crude_p = cfg.PROFILES.get("CRUDEOIL")
+    trail_r = float(getattr(nse_p, "post_rung2_trail_r", 0.0))
+    r3_nse = float(getattr(nse_p, "rung3_target_r", 3.0))
+    r3_crude = float(getattr(crude_p, "rung3_target_r", r3_nse))
+    if r3_nse <= 0.0 and r3_crude <= 0.0:
+        base_desc = f"Convex Runner · BE@1.0R · {trail_r:.2f}R trail@1.8R · No R3 cap"
+    elif trail_r <= 0.0:
+        r3_lbl = (
+            f"{r3_nse:.1f}R"
+            if abs(r3_nse - r3_crude) < 1e-6
+            else f"{r3_nse:.1f}R/{r3_crude:.1f}R"
+        )
+        base_desc = f"8-Rung Ladder · 0.3R(-0.30) → 0.5R(-0.10) → {r3_lbl} Target"
+    else:
+        r3_lbl = (
+            f"{r3_nse:.1f}R"
+            if abs(r3_nse - r3_crude) < 1e-6
+            else f"{r3_nse:.1f}R/{r3_crude:.1f}R"
+        )
+        base_desc = f"R1 → R2 · {trail_r:.2f}R trail · R3 {r3_lbl}"
+    specs: List[Tuple[str, str, str, bool]] = [
+        (
+            "V0_BASELINE",
+            f"Live {cfg.STRATEGY_VERSION} (Active)",
+            base_desc,
+            True,
+        )
+    ]
+    for vid, vspec in (cfg.SHADOW_VARIANTS or {}).items():
+        if vid in ("V0_BASELINE", "V1_CLASSIC_3RUNG"):
+            continue
+        lbl = str(vspec.get("label") or vid)
+        desc = str(vspec.get("description") or "")
+        if not desc:
+            t_r = float(vspec.get("post_rung2_trail_r", trail_r))
+            g1_inr = float(vspec.get("post_rung2_trail_max_inr", 0.0) or 0.0)
+            bw_step = float(vspec.get("big_winner_step_inr", 0.0) or 0.0)
+            v_r3 = float(vspec.get("rung3_target_r", r3_nse))
+            r3_txt = f"R3 {v_r3:.1f}R" if v_r3 > 0.0 else "No R3 cap"
+            if bw_step > 0:
+                desc = f"Gear 1 + ₹{bw_step:.0f} big-winner ratchet · {r3_txt}"
+            elif g1_inr > 0:
+                desc = f"Post-R2 trail min({t_r:.2f}R, ₹{g1_inr:,.0f}) · {r3_txt}"
+            else:
+                desc = f"Post-R2 {t_r:.2f}R trail · {r3_txt}"
+        specs.append((vid, lbl, desc, False))
+    return specs
+
+
+_SHADOW_RACE_SPECS: List[Tuple[str, str, str, bool]] = _build_shadow_race_specs()
 
 
 def _empty_shadow_buckets() -> Dict[str, Dict[str, Any]]:
@@ -830,7 +872,8 @@ def _build_shadow_race_summary(
     today_date = today_d.isoformat()
     day_num = 0 if today_d < start_d else min(duration_days, (today_d - start_d).days + 1)
     lf = lane_filter.strip().upper()
-    race_vids = {spec[0] for spec in _SHADOW_RACE_SPECS}
+    specs = _build_shadow_race_specs()
+    race_vids = {spec[0] for spec in specs}
     cum_buckets = _empty_shadow_buckets()
     today_buckets = _empty_shadow_buckets()
 
@@ -854,7 +897,7 @@ def _build_shadow_race_summary(
                 _accumulate_shadow_variants(variants, race_vids, today_buckets)
 
     rows: List[Dict[str, Any]] = []
-    for vid, label, rule_short, is_live in _SHADOW_RACE_SPECS:
+    for vid, label, rule_short, is_live in specs:
         c_cnt = int(cum_buckets["counts"].get(vid, 0))
         c_wins = int(cum_buckets["wins"].get(vid, 0))
         c_tot = float(cum_buckets["totals"].get(vid, 0.0))
@@ -1222,17 +1265,17 @@ _EDITABLE_SCALARS = {
     "ACCOUNT_CAPITAL_RS": float,
     "ACCOUNT_MAX_DAILY_LOSS_PCT": float,
     "ACCOUNT_MAX_DAILY_LOSS_RS": float,
-    "MCX_CRUDE_MORNING_CAP_RS": float,
-    "MCX_NATGAS_MORNING_CAP_RS": float,
     "PROFIT_LOCK_CONFIRM_TICKS": int,
     "OPT_STOP_DEEP_BREACH_R": float,
+    "MAX_FRICTION_SPREAD_R": float,
+    "MAX_FRICTION_FEE_R": float,
+    "MAX_FRICTION_TOTAL_R": float,
     "SHADOW_GHOST_LAB_ENABLED": bool,
 }
 
 _EDITABLE_PROFILE_KEYS = {
     "capital_rs": float,
     "max_daily_loss_rs": float,
-    "max_trade_risk_rs": float,
     "max_lots_cap": int,
     "max_concurrent": int,
     "max_daily_trades": int,
@@ -1241,13 +1284,20 @@ _EDITABLE_PROFILE_KEYS = {
     "sl_atr_mult": float,
     "min_opt_risk_pct": float,
     "max_opt_risk_pct": float,
+    "rung03_arm_r": float,
+    "rung03_floor_r": float,
     "rung05_arm_r": float,
+    "rung05_floor_r": float,
     "rung1_arm_r": float,
     "rung1_floor_r": float,
     "rung15_arm_r": float,
     "rung15_floor_r": float,
     "rung2_arm_r": float,
     "rung2_floor_r": float,
+    "rung25_arm_r": float,
+    "rung25_floor_r": float,
+    "rung275_arm_r": float,
+    "rung275_floor_r": float,
     "post_rung2_trail_r": float,
     "rung3_target_r": float,
     "opt_stop_confirm_ticks": int,
@@ -2672,7 +2722,8 @@ def _build_profiles_summary() -> List[Dict[str, Any]]:
                 "min_opt_risk_pct": p.min_opt_risk_pct,
                 "max_opt_risk_pct": p.max_opt_risk_pct,
                 "exit_mode": "CLASSIC_3RUNG",
-                "rung05_arm_r": p.rung05_arm_r,
+                "rung03_arm_r": p.rung03_arm_r,
+            "rung05_arm_r": p.rung05_arm_r,
                 "stage1_r": p.rung1_arm_r,
                 "rung15_arm_r": p.rung15_arm_r,
                 "stage2_r": p.rung2_arm_r,

@@ -5,6 +5,9 @@ venv*
 __pycache__/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
 *.py[cod]
 *$py.class
 
@@ -23,6 +26,12 @@ __pycache__/
 *.sqlite*
 *.parquet
 *.pkl
+*.jsonl
+*.json.gz
+*.csv
+*.zip
+*.gz
+*.xml
 _backups/
 drive_context/
 logs/
@@ -32,7 +41,6 @@ reports/
 checkpoints/
 CODEBASE_AUDIT_*.md
 
-# Ephemeral audit & tool clutter
-.kilo/
+# Ephemeral audit & lock clutter
 audit_tmp/
-full_trading_bundle.txt
+uv.lock

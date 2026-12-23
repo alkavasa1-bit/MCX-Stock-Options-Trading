@@ -83,7 +83,7 @@ class TestDashboardAPIAndSecurity(unittest.TestCase):
 
         standalone = _standalone_state_provider()
         self.assertIn("ingress_telemetry", standalone)
-        self.assertEqual(standalone["strategy_version"], "v4.4")
+        self.assertEqual(standalone["strategy_version"], "v4.6")
 
     def test_read_endpoints_return_200(self) -> None:
         for path in ("/api/state", "/api/advisor", "/api/portfolio", "/api/trades.csv"):
@@ -128,14 +128,14 @@ class TestDashboardAPIAndSecurity(unittest.TestCase):
         self.assertTrue(data.get("ok"))
         self.assertIn("preview_hash", data)
 
-    def test_quant_brief_uses_v44_version(self) -> None:
+    def test_quant_brief_uses_v45_version(self) -> None:
         now = datetime(2026, 12, 22, 23, 45, 0, tzinfo=clock.IST)
         brief_path = analytics.generate_daily_quant_brief(
             reports_dir=self.reports_dir, target_day="2026-12-22", now=now
         )
         self.assertTrue(brief_path.is_file())
         content = brief_path.read_text(encoding="utf-8")
-        self.assertIn("v4.4", content)
+        self.assertIn("v4.6", content)
         self.assertNotIn("v4.3", content)
 
     def test_advisor_shadow_race_today_and_2w_cumulative(self) -> None:
@@ -226,7 +226,7 @@ class TestExpansionDaemonWiring(unittest.TestCase):
             ), patch.object(cfg, "CHECKPOINTS_DIR", rdir / "checkpoints"):
                 d = daemon.ExpansionDaemon(check_env_exists=False)
                 st = d._build_dashboard_state_unlocked()
-                self.assertEqual(st["strategy_version"], "v4.4")
+                self.assertEqual(st["strategy_version"], "v4.6")
                 self.assertTrue(st["paper_only_lock"])
                 self.assertIn("ingress_telemetry", st)
 

@@ -134,28 +134,35 @@ class AssetProfile:
     stagnation_tighten_bars: int
     paper_only: bool
     capital_rs: float
-    min_trade_risk_rs: float
-    max_trade_risk_rs: float
     max_daily_loss_rs: float
     max_lots_cap: int
     max_concurrent: int
     max_daily_trades: int
-    consec_loss_limit: int
-    consec_loss_cooldown_min: int
-    post_loss_cooldown_bars: int
-    post_win_cooldown_bars: int
-    day_lock_start_rs: float = 6_000.0
-    day_lock_keep_pct: float = 0.65
-    daily_profit_halt_rs: float = 15_000.0
-    dead_trade_max_bars: int = 4
+    min_trade_risk_rs: float = 0.0
+    max_trade_risk_rs: float = 0.0
+    consec_loss_limit: int = 0
+    consec_loss_cooldown_min: int = 0
+    post_loss_cooldown_bars: int = 0
+    post_win_cooldown_bars: int = 0
+    day_lock_start_rs: float = 0.0
+    day_lock_keep_pct: float = 0.0
+    daily_profit_halt_rs: float = 0.0
+    dead_trade_max_bars: int = 0
     min_opt_risk_pct: float = 0.08
     allowed_setups: Tuple[str, ...] = ()
     evaporating_bid_ratio: float = 0.40
     max_opt_ltt_age_sec: float = 60.0
+    rung03_arm_r: float = 0.30
+    rung03_floor_r: float = -0.30
     rung05_arm_r: float = 0.50
+    rung05_floor_r: float = -0.10
     rung15_arm_r: float = 1.15
-    rung15_floor_r: float = 0.70
-    post_rung2_trail_r: float = 0.45
+    rung15_floor_r: float = 0.65
+    rung25_arm_r: float = 2.00
+    rung25_floor_r: float = 1.55
+    rung275_arm_r: float = 2.50
+    rung275_floor_r: float = 2.10
+    post_rung2_trail_r: float = 0.0
 
 
 def _build_profiles(params_mod: Any = tp) -> Dict[str, AssetProfile]:
@@ -355,8 +362,8 @@ def _validate_profile_core(name: str, p: AssetProfile) -> None:
             )
     if p.ema_fast >= p.ema_slow:
         raise ConfigValidationError(f"{name}: ema_fast must be < ema_slow")
-    if not (0.0 < p.min_trade_risk_rs < p.max_trade_risk_rs <= p.max_daily_loss_rs):
-        raise ConfigValidationError(f"{name}: invalid min/max/daily risk bounds")
+    if p.max_daily_loss_rs <= 0.0:
+        raise ConfigValidationError(f"{name}: max_daily_loss_rs must be > 0")
     if p.max_trades_per_symbol_day < 1 or p.max_lots_cap < 1:
         raise ConfigValidationError(
             f"{name}: max_trades_per_symbol_day and max_lots_cap must be >= 1"
@@ -364,21 +371,60 @@ def _validate_profile_core(name: str, p: AssetProfile) -> None:
 
 
 def _validate_profile_exits(name: str, p: AssetProfile) -> None:
-    if not (
-        0.0
-        < p.rung05_arm_r
-        < p.rung1_arm_r
-        < p.rung15_arm_r
-        < p.rung2_arm_r
-        < p.rung3_target_r
-    ):
-        raise ConfigValidationError(f"{name}: invalid R-rung arm ordering")
-    if not (
-        0.0 < p.rung1_floor_r < p.rung15_floor_r < p.rung2_floor_r < p.rung2_arm_r
-    ):
+    if p.rung03_arm_r < 0.0:
+        raise ConfigValidationError(f"{name}: rung03_arm_r must be >= 0")
+    if p.rung03_arm_r > 0.0:
+        next_arm = p.rung05_arm_r if p.rung05_arm_r > 0.0 else p.rung1_arm_r
+        if not (p.rung03_arm_r < next_arm):
+            raise ConfigValidationError(f"{name}: rung03_arm_r must be < next rung arm")
+        if not (-1.0 < p.rung03_floor_r < p.rung03_arm_r):
+            raise ConfigValidationError(f"{name}: invalid rung03_floor_r={p.rung03_floor_r}")
+        if p.rung05_arm_r > 0.0 and not (p.rung03_floor_r < p.rung05_floor_r):
+            raise ConfigValidationError(f"{name}: rung03_floor_r must be < rung05_floor_r")
+    if p.rung05_arm_r < 0.0:
+        raise ConfigValidationError(f"{name}: rung05_arm_r must be >= 0")
+    if p.rung05_arm_r > 0.0:
+        if not (p.rung05_arm_r < p.rung1_arm_r):
+            raise ConfigValidationError(f"{name}: rung05_arm_r must be < rung1_arm_r")
+        if not (-1.0 < p.rung05_floor_r < p.rung05_arm_r):
+            raise ConfigValidationError(f"{name}: invalid rung05_floor_r={p.rung05_floor_r}")
+    if not (0.0 < p.rung1_arm_r < p.rung2_arm_r):
+        raise ConfigValidationError(f"{name}: invalid R1/R2 arm ordering")
+    if p.rung15_arm_r < 0.0 or p.rung15_floor_r < 0.0:
+        raise ConfigValidationError(f"{name}: rung15 params must be >= 0")
+    if p.rung15_arm_r > 0.0:
+        if not (p.rung1_arm_r < p.rung15_arm_r < p.rung2_arm_r):
+            raise ConfigValidationError(f"{name}: rung15_arm_r must be between R1 and R2")
+        if not (p.rung1_floor_r < p.rung15_floor_r < p.rung2_floor_r):
+            raise ConfigValidationError(f"{name}: rung15_floor_r must be between R1 and R2 floors")
+        if not (p.rung15_floor_r < p.rung15_arm_r):
+            raise ConfigValidationError(f"{name}: rung15_floor_r must stay below rung15_arm_r")
+    if p.rung25_arm_r < 0.0 or p.rung25_floor_r < 0.0:
+        raise ConfigValidationError(f"{name}: rung25 params must be >= 0")
+    if p.rung25_arm_r > 0.0:
+        if not (p.rung2_arm_r < p.rung25_arm_r):
+            raise ConfigValidationError(f"{name}: rung25_arm_r must be > rung2_arm_r")
+        if not (p.rung2_floor_r < p.rung25_floor_r < p.rung25_arm_r):
+            raise ConfigValidationError(f"{name}: invalid rung25_floor_r")
+    if p.rung275_arm_r < 0.0 or p.rung275_floor_r < 0.0:
+        raise ConfigValidationError(f"{name}: rung275 params must be >= 0")
+    if p.rung275_arm_r > 0.0:
+        prev_arm = p.rung25_arm_r if p.rung25_arm_r > 0.0 else p.rung2_arm_r
+        prev_fl = p.rung25_floor_r if p.rung25_arm_r > 0.0 else p.rung2_floor_r
+        if not (prev_arm < p.rung275_arm_r):
+            raise ConfigValidationError(f"{name}: rung275_arm_r must be > prior rung arm")
+        if not (prev_fl < p.rung275_floor_r < p.rung275_arm_r):
+            raise ConfigValidationError(f"{name}: invalid rung275_floor_r")
+    if p.rung3_target_r < 0.0:
+        raise ConfigValidationError(f"{name}: rung3_target_r must be >= 0")
+    if p.rung3_target_r > 0.0:
+        highest_arm = max(p.rung2_arm_r, p.rung25_arm_r, p.rung275_arm_r)
+        if not (highest_arm < p.rung3_target_r):
+            raise ConfigValidationError(f"{name}: rung3_target_r must be > highest rung arm")
+    if not (0.0 <= p.rung1_floor_r < p.rung2_floor_r < p.rung2_arm_r):
         raise ConfigValidationError(f"{name}: invalid rung floor ordering")
-    if not (p.rung1_floor_r < p.rung1_arm_r and p.rung15_floor_r < p.rung15_arm_r):
-        raise ConfigValidationError(f"{name}: rung floor must stay below arm trigger")
+    if not (p.rung1_floor_r < p.rung1_arm_r):
+        raise ConfigValidationError(f"{name}: rung1_floor_r must stay below rung1_arm_r")
     if not (0.0 <= p.post_rung2_trail_r < p.rung2_arm_r):
         raise ConfigValidationError(
             f"{name}: invalid post_rung2_trail_r={p.post_rung2_trail_r}"

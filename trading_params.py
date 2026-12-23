@@ -17,9 +17,9 @@ from typing import Dict, Tuple
 # =============================================================================
 # 1. DESK RUNTIME, PAPER-ONLY LOCK, AUTO-SCHEDULE & FEED RESILIENCE
 # =============================================================================
-STRATEGY_VERSION = "v4.4"
-STRATEGY_CHECKPOINT = "cp_20261222_v44_retail_rrung"
-# Live paper observation window after v4.4 clock bar-flush, intrabar disable & runner unlock
+STRATEGY_VERSION = "v4.6"
+STRATEGY_CHECKPOINT = "cp_20261223_v46_8rung_shared_pool_shadow_data"
+# Live paper observation window after v4.6 8-rung ladder (R0.3->-0.30, R0.5->-0.10), unrestricted shared capital pool & full-shadow data capture
 CODE_FREEZE_UNTIL = "2027-01-12"
 # Hard-locked PAPER mode for data gathering (blocks LIVE orders)
 PAPER_ONLY_LOCK = True
@@ -127,13 +127,11 @@ FIXED_LOTS_BY_SYMBOL: Dict[str, int] = {
     "INFY": 1,
 }
 
-# Per-symbol blocked setup overrides (empirical bleed guards)
-SYMBOL_BLOCKED_SETUPS: Dict[str, Tuple[str, ...]] = {
-    "BHARTIARTL": ("VWAP_RECLAIM_REV",),
-}
+# Per-symbol blocked setup overrides (empty in v4.6 for unrestricted data capture)
+SYMBOL_BLOCKED_SETUPS: Dict[str, Tuple[str, ...]] = {}
 
 # =============================================================================
-# 4. CATASTROPHIC STOP & DEAD-TRADE DEFAULTS
+# 4. CATASTROPHIC STOP & 1-TICK EXECUTION DEFAULTS
 # =============================================================================
 
 DEAD_TRADE_MAX_PEAK_R = 0.50
@@ -142,7 +140,7 @@ DEAD_TRADE_LOSS_R = 0.35
 OPT_STOP_CATASTROPHIC_R = 1.35
 # Instant 1-tick exit if bid drops >=0.15R below current_opt_sl
 OPT_STOP_DEEP_BREACH_R = 0.15
-# Instant 1-tick exit once profit-locked (active_rung >= 1)
+# Instant 1-tick exit once profit-locked (no 2-tick bleed past R-rung floor)
 PROFIT_LOCK_CONFIRM_TICKS = 1
 # Instant exit on >=1.50R underlying crash
 UNDERLYING_STOP_CATASTROPHIC_R = 1.50
@@ -152,32 +150,22 @@ MICRO_STUB_ABS_PX = 0.15
 MICRO_STUB_ENTRY_FRAC = 0.05
 
 # =============================================================================
-# 5. ACCOUNT-LEVEL RISK, CAPITAL POOL & STEPDOWN SAFEGUARDS
+# 5. ACCOUNT-LEVEL SHARED CAPITAL POOL & FRICTION THRESHOLDS
 # =============================================================================
-# Total shared capital pool (Rs 1.5 Lakh across NSE morning + MCX evening)
+# Single unrestricted shared capital pool (Rs 1.5 Lakh across NSE + MCX; blocks only if capital is insufficient)
 ACCOUNT_CAPITAL_RS = 150_000.0
-# Optional ISO date ("YYYY-MM-DD") from which prior trades compound into rolling capital; "" = all history
 ACCOUNT_CAPITAL_EPOCH_DATE = ""
-# 30% of start-of-day rolling capital in paper data-collection mode (unlocks 6 concurrent NSE slots + full evening MCX)
+# 30% of shared capital daily loss circuit breaker
 ACCOUNT_MAX_DAILY_LOSS_PCT = 0.30
 ACCOUNT_MAX_DAILY_LOSS_RS = round(ACCOUNT_CAPITAL_RS * ACCOUNT_MAX_DAILY_LOSS_PCT, 2)
-# 5m buffer before Upstox 15:20 intraday auto square-off; after 15:15 MCX unlocks full pool
+# 5m buffer before Upstox 15:20 intraday auto square-off
 NSE_SESSION_END_HHMM = 1515
-# Soft cap for MCX Crude before NSE_SESSION_END_HHMM (allows 1-lot morning Crude)
-MCX_CRUDE_MORNING_CAP_RS = 60_000.0
-# Soft cap for MCX NatGas before NSE_SESSION_END_HHMM
-MCX_NATGAS_MORNING_CAP_RS = 20_000.0
 # Global fallback floor (per-lane min_opt_risk_pct takes precedence)
 MIN_OPT_RISK_PCT = 0.08
-# Intraday R drawdown telemetry threshold
-INTRADAY_R_STEPDOWN_THRESH = -1.5
-# Consecutive-loss telemetry threshold
-INTRADAY_CONSEC_LOSS_STEPDOWN = 2
-
-ROLLING_LOSS_WINDOW = 4
-ROLLING_LOSS_MAX_R = 2.5
-ROLLING_LOSS_MIN_TRADES = 2
-# Win-streak reset requires net_pnl_inr > MIN_WIN_RESET_INR AND net_r >= 0.20 (see risk_manager.py)
+# Configurable friction kill-switches (loosened from hardcoded 25%/18%/30%; moderate friction tagged in SHADOW)
+MAX_FRICTION_SPREAD_R = 0.35
+MAX_FRICTION_FEE_R = 0.25
+MAX_FRICTION_TOTAL_R = 0.45
 MIN_WIN_RESET_INR = 0.0
 
 # =============================================================================
@@ -192,51 +180,62 @@ BOOK_EVAPORATING_BID_RATIO = 0.40
 # Filter Governance: LIVE = enforce & log ghost; SHADOW = log tag without blocking; OFF = skip
 MIN_PRE_ENTRY_DRIFT_5M_ATR = 0.35
 MAX_PRE_ENTRY_IV_SPIKE_5M_PCT = 1.5
-# v4.4 Live Paper Upgrades: Exhaustion Cap (LIVE across NSE & MCX @ 3.5 ATR)
-MAX_ENTRY_VWAP_DIST_ATR = 3.50
+# v4.5 Tightened Exhaustion & Climax-Bar Caps
+MAX_ENTRY_VWAP_DIST_ATR = 2.25
 MAX_ENTRY_DAY_RANGE_POS = 0.85
-MAX_ENTRY_OPT_DRIFT_5M_R = 0.85
+MAX_ENTRY_OPT_DRIFT_5M_R = 0.50
+EMA_PULLBACK_MAX_BAR_ATR = 1.80
 SPRD_TIGHT_SHADOW_100_PCT = 0.010
 SPRD_TIGHT_SHADOW_150_PCT = 0.015
 
+# MCX-Only Shadow Telemetry Thresholds (Pillar 1 Exit & Pillar 2 Entry — zero impact on NSE_STOCK or live fills)
+MCX_BOOK_DEAD_BAND_MIN = 0.70
+MCX_BOOK_DEAD_BAND_MAX = 1.30
+MCX_SHADOW_IV_CRUSH_PP_TIERS: Tuple[float, ...] = (0.50, 1.00)
+MCX_SHADOW_IV_CRUSH_PCT_TIERS: Tuple[float, ...] = (2.0, 3.0)
+MCX_SHADOW_FLOW_OFI_Z = -1.50
+
 FILTER_ACTION: Dict[str, str] = {
-    # Blocks entries with collapsing top-3 bid/ask ratio (per-profile threshold)
-    "EVAPORATING_BID":     "LIVE",
-    # Blocks option entries with LTP < 98% of live exchange ATP
-    "OPT_BELOW_ATP":       "LIVE",
-    # Blocks dead/choppy closed-bar entries with signed 5m underlying drift
-    # < MIN_PRE_ENTRY_DRIFT_5M_ATR (demoted to SHADOW for data gathering)
-    "LOW_PRE_ENTRY_DRIFT": "SHADOW",
-    # Blocks extreme late-move blow-off chases (VWAP extension or day-range extreme + active 5m opt spike;
-    # zero-chase trend-day continuations pass after Phase 2 chase-gated fix)
-    "EXHAUSTION_EXTENDED": "LIVE",
-    # Tags entries where pre-entry 5m option IV surged >=
-    # MAX_PRE_ENTRY_IV_SPIKE_5M_PCT (non-blocking SHADOW)
-    "IV_SPIKE_PRE5M":        "SHADOW",
-    # Tags NSE counter-NIFTY weak-RS entries without blocking (3/3 ghosts won +Rs 3,780)
-    "COUNTER_NIFTY_WEAK_RS": "SHADOW",
-    # Shadow-only tight relative-spread calibration (>1.0% / >1.5%) while live max_rel_spread stays 5%
-    "SPRD_TIGHT_SHADOW":     "SHADOW",
+    # All microstructure & exhaustion filters set to SHADOW for full data capture
+    "EVAPORATING_BID":         "SHADOW",
+    "OPT_BELOW_ATP":           "SHADOW",
+    "LOW_PRE_ENTRY_DRIFT":     "SHADOW",
+    "EXHAUSTION_EXTENDED":     "SHADOW",
+    "IV_SPIKE_PRE5M":          "SHADOW",
+    "COUNTER_NIFTY_WEAK_RS":   "SHADOW",
+    "SPRD_TIGHT_SHADOW":       "SHADOW",
+    "OI_SHORT_COVERING":       "SHADOW",
+    "MCX_BOOK_FLOW_DEAD_BAND": "SHADOW",
+    "MCX_OI_QUADRANT_HOSTILE": "SHADOW",
 }
 
 FILTER_ACTION_BY_PROFILE: Dict[str, Dict[str, str]] = {
     "CRUDEOIL":   {
-        "EVAPORATING_BID": "LIVE",
-        "OPT_BELOW_ATP": "OFF",
-        "EXHAUSTION_EXTENDED": "LIVE",
+        "EVAPORATING_BID": "SHADOW",
+        "OPT_BELOW_ATP": "SHADOW",
+        "EXHAUSTION_EXTENDED": "SHADOW",
         "IV_SPIKE_PRE5M": "SHADOW",
+        "OI_SHORT_COVERING": "SHADOW",
+        "MCX_BOOK_FLOW_DEAD_BAND": "SHADOW",
+        "MCX_OI_QUADRANT_HOSTILE": "SHADOW",
     },
     "NATGASMINI": {
-        "EVAPORATING_BID": "OFF",
-        "OPT_BELOW_ATP": "OFF",
-        "EXHAUSTION_EXTENDED": "LIVE",
+        "EVAPORATING_BID": "SHADOW",
+        "OPT_BELOW_ATP": "SHADOW",
+        "EXHAUSTION_EXTENDED": "SHADOW",
         "IV_SPIKE_PRE5M": "SHADOW",
+        "OI_SHORT_COVERING": "SHADOW",
+        "MCX_BOOK_FLOW_DEAD_BAND": "SHADOW",
+        "MCX_OI_QUADRANT_HOSTILE": "SHADOW",
     },
     "NSE_STOCK":  {
-        "EVAPORATING_BID": "LIVE",
+        "EVAPORATING_BID": "SHADOW",
         "OPT_BELOW_ATP": "SHADOW",
-        "EXHAUSTION_EXTENDED": "LIVE",
+        "EXHAUSTION_EXTENDED": "SHADOW",
         "IV_SPIKE_PRE5M": "SHADOW",
+        "OI_SHORT_COVERING": "SHADOW",
+        "MCX_BOOK_FLOW_DEAD_BAND": "OFF",
+        "MCX_OI_QUADRANT_HOSTILE": "OFF",
     },
 }
 
@@ -247,25 +246,23 @@ PROFILE_CONFIGS: Dict[str, dict] = {
     "CRUDEOIL": {
         "lane": "MCX_CRUDE",
         "exchange": "MCX_FO",
-        # Europe/US session only (skips -Rs 1,525 Asian chop & NSE morning capital contention)
         "entry_start_hhmm": 1330,
         "entry_end_hhmm": 2200,
         "eod_flatten_hhmm_summer": 2315,
         "eod_flatten_hhmm_winter": 2335,
-        "min_dte_trading_days": 2,
+        "min_dte_trading_days": 0,
         "signal_timeframe_min": 5,
         "allowed_setups": ("DONCHIAN_5M", "PDHL_5M"),
-        # Captures exact SPOOFED_BOOK sharp cutoff without cutting winners
         "evaporating_bid_ratio": 0.35,
         "ema_fast": 9,
         "ema_slow": 21,
-        "adx_min": 12.0,
+        "adx_min": 10.0,
         "adx_lunch_min": 12.0,
         "breakout_lookback": 6,
         "max_trades_per_symbol_day": 12,
-        "min_body_ratio": 0.30,
-        "min_vol_ratio": 0.70,
-        "min_premium": 40.0,
+        "min_body_ratio": 0.25,
+        "min_vol_ratio": 0.60,
+        "min_premium": 5.0,
         "max_rel_spread": 0.05,
         "max_abs_spread": 10.00,
         "max_opt_ltt_age_sec": 60.0,
@@ -273,61 +270,56 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "min_day_vol_lots": 10,
         "delta_bounds": (0.28, 0.82),
         "sl_atr_mult": 1.40,
-        "min_opt_risk_pct": 0.07,
+        "min_opt_risk_pct": 0.03,
         "max_opt_risk_pct": 0.18,
-        # Instant 1-tick SL cuts 48% Crude SL overshoot worse than -1.05R
         "opt_stop_confirm_ticks": 1,
-        "entry_slip_ticks": 1,
-        "exit_slip_ticks": 1,
+        "entry_slip_ticks": 0,
+        "exit_slip_ticks": 0,
+        "rung03_arm_r": 0.30,
+        "rung03_floor_r": -0.30,
         "rung05_arm_r": 0.50,
-        "rung1_arm_r": 0.80,
+        "rung05_floor_r": -0.10,
+        "rung1_arm_r": 0.85,
         "rung1_floor_r": 0.35,
         "rung15_arm_r": 1.15,
-        "rung15_floor_r": 0.70,
+        "rung15_floor_r": 0.65,
         "rung2_arm_r": 1.50,
-        "rung2_floor_r": 1.05,
-        "post_rung2_trail_r": 0.45,
-        "rung3_target_r": 2.25,
-        "stagnation_tighten_bars": 5,
+        "rung2_floor_r": 1.00,
+        "rung25_arm_r": 2.00,
+        "rung25_floor_r": 1.55,
+        "rung275_arm_r": 2.50,
+        "rung275_floor_r": 2.10,
+        "post_rung2_trail_r": 0.0,
+        "rung3_target_r": 3.00,
+        "stagnation_tighten_bars": 0,
         "paper_only": True,
-        "capital_rs": 110_000.0,
-        "min_trade_risk_rs": 100.0,
-        "max_trade_risk_rs": 5_000.0,
-        # Paper data-collection caps (let setups trade freely without mid-session halts)
+        "capital_rs": 150_000.0,
         "max_daily_loss_rs": 20_000.0,
-        "day_lock_start_rs": 50_000.0,
-        "day_lock_keep_pct": 0.65,
-        "daily_profit_halt_rs": 100_000.0,
         "max_lots_cap": 2,
         "max_concurrent": 1,
         "max_daily_trades": 50,
-        "consec_loss_limit": 5,
-        "consec_loss_cooldown_min": 5,
-        "post_loss_cooldown_bars": 1,
-        "post_win_cooldown_bars": 0,
-        "dead_trade_max_bars": 8,
+        "dead_trade_max_bars": 0,
     },
     "NATGASMINI": {
         "lane": "MCX_NATGAS",
         "exchange": "MCX_FO",
-        "entry_start_hhmm": 1330,                          # Europe/US session only
+        "entry_start_hhmm": 1330,
         "entry_end_hhmm": 2230,
         "eod_flatten_hhmm_summer": 2315,
         "eod_flatten_hhmm_winter": 2335,
-        "min_dte_trading_days": 2,
+        "min_dte_trading_days": 0,
         "signal_timeframe_min": 5,
         "allowed_setups": ("DONCHIAN_5M", "VWAP_RECLAIM_REV"),
-        # OFF on NatGas (all filters hurt clean NatGas)
-        "evaporating_bid_ratio": 0.0,
+        "evaporating_bid_ratio": 0.35,
         "ema_fast": 9,
         "ema_slow": 21,
-        "adx_min": 12.0,
+        "adx_min": 10.0,
         "adx_lunch_min": 12.0,
         "breakout_lookback": 6,
         "max_trades_per_symbol_day": 12,
-        "min_body_ratio": 0.30,
-        "min_vol_ratio": 0.70,
-        "min_premium": 8.5,
+        "min_body_ratio": 0.25,
+        "min_vol_ratio": 0.60,
+        "min_premium": 5.0,
         "max_rel_spread": 0.05,
         "max_abs_spread": 1.50,
         "max_opt_ltt_age_sec": 60.0,
@@ -337,47 +329,42 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "sl_atr_mult": 1.60,
         "min_opt_risk_pct": 0.08,
         "max_opt_risk_pct": 0.22,
-        "opt_stop_confirm_ticks": 2,
-        "entry_slip_ticks": 1,
-        "exit_slip_ticks": 1,
+        "opt_stop_confirm_ticks": 1,
+        "entry_slip_ticks": 0,
+        "exit_slip_ticks": 0,
+        "rung03_arm_r": 0.30,
+        "rung03_floor_r": -0.30,
         "rung05_arm_r": 0.50,
-        "rung1_arm_r": 0.80,
+        "rung05_floor_r": -0.10,
+        "rung1_arm_r": 0.85,
         "rung1_floor_r": 0.35,
         "rung15_arm_r": 1.15,
-        "rung15_floor_r": 0.70,
+        "rung15_floor_r": 0.65,
         "rung2_arm_r": 1.50,
-        "rung2_floor_r": 1.05,
-        "post_rung2_trail_r": 0.45,
-        "rung3_target_r": 2.25,
-        "stagnation_tighten_bars": 5,
+        "rung2_floor_r": 1.00,
+        "rung25_arm_r": 2.00,
+        "rung25_floor_r": 1.55,
+        "rung275_arm_r": 2.50,
+        "rung275_floor_r": 2.10,
+        "post_rung2_trail_r": 0.0,
+        "rung3_target_r": 3.00,
+        "stagnation_tighten_bars": 0,
         "paper_only": True,
-        "capital_rs": 50_000.0,
-        # Unlocks Rs 450-640 1-lot setups to scale up to 2 lots while FRICTION_FEE_HIGH blocks fee traps
-        "min_trade_risk_rs": 450.0,
-        "max_trade_risk_rs": 3_200.0,
-        "max_daily_loss_rs": 15_000.0,                     # Paper data-collection cap
-        "day_lock_start_rs": 50_000.0,
-        "day_lock_keep_pct": 0.65,
-        "daily_profit_halt_rs": 100_000.0,
+        "capital_rs": 150_000.0,
+        "max_daily_loss_rs": 15_000.0,
         "max_lots_cap": 3,
         "max_concurrent": 1,
         "max_daily_trades": 50,
-        "consec_loss_limit": 5,
-        "consec_loss_cooldown_min": 5,
-        "post_loss_cooldown_bars": 1,
-        "post_win_cooldown_bars": 0,
-        "dead_trade_max_bars": 4,
+        "dead_trade_max_bars": 0,
     },
     "NSE_STOCK": {
         "lane": "NSE_STOCKS",
         "exchange": "NSE_FO",
-        # Skip 09:15-09:30 opening chop
         "entry_start_hhmm": 930,
         "entry_end_hhmm": 1445,
-        # 5m buffer before Upstox 15:20 intraday auto square-off
         "eod_flatten_hhmm_summer": 1515,
         "eod_flatten_hhmm_winter": 1515,
-        "min_dte_trading_days": 3,  # intraday 15:15 flatten stays clear of E-2..E-0 expiry week without rolling a full week early
+        "min_dte_trading_days": 0,
         "signal_timeframe_min": 5,
         "allowed_setups": (
             "PDHL_5M",
@@ -388,14 +375,13 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "evaporating_bid_ratio": 0.40,
         "ema_fast": 9,
         "ema_slow": 21,
-        "adx_min": 12.0,
-        "adx_lunch_min": 14.0,
+        "adx_min": 10.0,
+        "adx_lunch_min": 12.0,
         "breakout_lookback": 6,
-        # Paper data-collection mode: allow up to 10 trades/symbol/day
         "max_trades_per_symbol_day": 10,
-        "min_body_ratio": 0.30,
-        "min_vol_ratio": 0.70,
-        "min_premium": 10.0,
+        "min_body_ratio": 0.25,
+        "min_vol_ratio": 0.60,
+        "min_premium": 5.0,
         "max_rel_spread": 0.05,
         "max_abs_spread": 10.00,
         "max_opt_ltt_age_sec": 60.0,
@@ -404,54 +390,48 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "delta_bounds": (0.28, 0.82),
         "sl_atr_mult": 1.50,
         "min_opt_risk_pct": 0.06,
-        "max_opt_risk_pct": 0.18,
-        # Eliminates -Rs 3,299 NSE SL overshoot (0/48 winners hit -1R MAE)
+        "max_opt_risk_pct": 0.22,
         "opt_stop_confirm_ticks": 1,
-        "entry_slip_ticks": 1,
-        "exit_slip_ticks": 1,
+        "entry_slip_ticks": 0,
+        "exit_slip_ticks": 0,
+        "rung03_arm_r": 0.30,
+        "rung03_floor_r": -0.30,
         "rung05_arm_r": 0.50,
-        "rung1_arm_r": 0.75,
+        "rung05_floor_r": -0.10,
+        "rung1_arm_r": 0.85,
         "rung1_floor_r": 0.35,
-        "rung15_arm_r": 1.10,
+        "rung15_arm_r": 1.15,
         "rung15_floor_r": 0.65,
-        "rung2_arm_r": 1.40,
+        "rung2_arm_r": 1.50,
         "rung2_floor_r": 1.00,
-        "post_rung2_trail_r": 0.45,
-        "rung3_target_r": 2.00,
-        "stagnation_tighten_bars": 5,
+        "rung25_arm_r": 2.00,
+        "rung25_floor_r": 1.55,
+        "rung275_arm_r": 2.50,
+        "rung275_floor_r": 2.10,
+        "post_rung2_trail_r": 0.0,
+        "rung3_target_r": 3.00,
+        "stagnation_tighten_bars": 0,
         "paper_only": True,
-        "capital_rs": 120_000.0,
-        "min_trade_risk_rs": 100.0,
-        "max_trade_risk_rs": 4_500.0,
-        # Paper data-collection caps (supports all 6 concurrent slots freely)
-        "max_daily_loss_rs": 30_000.0,
-        "day_lock_start_rs": 50_000.0,
-        "day_lock_keep_pct": 0.65,
-        "daily_profit_halt_rs": 100_000.0,
+        "capital_rs": 150_000.0,
+        "max_daily_loss_rs": 12_000.0,
         "max_lots_cap": 3,
         "max_concurrent": 6,
         "max_daily_trades": 60,
-        "consec_loss_limit": 5,
-        "consec_loss_cooldown_min": 5,
-        "post_loss_cooldown_bars": 1,
-        "post_win_cooldown_bars": 0,
-        "dead_trade_max_bars": 6,
+        "dead_trade_max_bars": 0,
     },
 }
 
 # =============================================================================
 # 8. SHADOW LAB (PILLAR B BLOCKED GHOSTS + PILLAR C EXIT VARIANTS)
 # =============================================================================
-# Keep Pillar B ghost tracking for LIVE filters + risk gates
 SHADOW_GHOST_LAB_ENABLED = True
 
 # Microstructure Exit Thresholds
-# Negative option OFI Z-score -> tighten profit lock immediately
 OFI_EXIT_EXHAUST_Z = -1.80
-# Lock 85% of peak gain when option order-flow flips bearish
-OFI_EXIT_TIGHT_KEEP = 0.85
-# Tighten exit if option IV drops >= 8% while trade stalls
-IV_CRUSH_EXIT_DROP_PCT = 8.0
+OFI_EXIT_MIN_MFE_R = 2.50
+OFI_EXIT_TIGHT_KEEP = 0.70
+# Disabled (0.0) in v4.6 — R-rung ladder handles risk reduction cleanly
+IV_CRUSH_EXIT_DROP_PCT = 0.0
 
 # Market-Native Reference Thresholds
 NSE_RS_MIN_DIFF_PCT = 0.35

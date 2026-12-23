@@ -59,38 +59,71 @@ def _iter_prod_py_files() -> list[Path]:
     return out
 
 
-class TestV44ConfigAndValidators(unittest.TestCase):
-    def test_v44_ssot_invariants(self) -> None:
-        self.assertEqual(cfg.STRATEGY_VERSION, "v4.4")
+class TestV45ConfigAndValidators(unittest.TestCase):
+    def test_v45_ssot_invariants(self) -> None:
+        self.assertEqual(cfg.STRATEGY_VERSION, "v4.6")
         self.assertTrue(cfg.PAPER_ONLY_LOCK)
         self.assertEqual(cfg.EXECUTION_MODE, "PAPER")
         self.assertFalse(hasattr(tp, "ARMED_INTRABAR_ENABLED"))
-        self.assertAlmostEqual(cfg.MAX_ENTRY_OPT_DRIFT_5M_R, 0.85)
+        self.assertAlmostEqual(cfg.MAX_ENTRY_OPT_DRIFT_5M_R, 0.50)
+        self.assertAlmostEqual(cfg.MAX_ENTRY_VWAP_DIST_ATR, 2.25)
+        self.assertEqual(cfg.PROFIT_LOCK_CONFIRM_TICKS, 1)
+        self.assertAlmostEqual(cfg.OFI_EXIT_MIN_MFE_R, 2.50)
+        self.assertAlmostEqual(cfg.OFI_EXIT_TIGHT_KEEP, 0.70)
         self.assertAlmostEqual(cfg.SPRD_TIGHT_SHADOW_100_PCT, 0.010)
         self.assertAlmostEqual(cfg.SPRD_TIGHT_SHADOW_150_PCT, 0.015)
+        self.assertAlmostEqual(cfg.MAX_FRICTION_SPREAD_R, 0.35)
+        self.assertAlmostEqual(cfg.MAX_FRICTION_FEE_R, 0.25)
+        self.assertAlmostEqual(cfg.MAX_FRICTION_TOTAL_R, 0.45)
+        self.assertAlmostEqual(cfg.IV_CRUSH_EXIT_DROP_PCT, 0.0)
+        self.assertEqual(cfg.SYMBOL_BLOCKED_SETUPS, {})
 
         for pk, prof in cfg.PROFILES.items():
             self.assertTrue(prof.paper_only, f"{pk} must remain paper_only")
-            self.assertEqual(prof.post_loss_cooldown_bars, 1, f"{pk} post-loss cooldown")
+            self.assertEqual(prof.post_loss_cooldown_bars, 0, f"{pk} post-loss cooldown disabled")
             self.assertEqual(prof.post_win_cooldown_bars, 0, f"{pk} post-win cooldown")
             self.assertEqual(prof.max_opt_ltt_age_sec, 60.0, f"{pk} max_opt_ltt_age_sec")
             self.assertEqual(prof.signal_timeframe_min, 5, f"{pk} signal_timeframe_min")
+            self.assertEqual(prof.opt_stop_confirm_ticks, 1, f"{pk} 1-tick SL confirm")
+            self.assertEqual(prof.dead_trade_max_bars, 0, f"{pk} dead-trade guard disabled")
+            self.assertEqual(prof.stagnation_tighten_bars, 0, f"{pk} stagnation tighten disabled")
+            self.assertEqual(prof.min_dte_trading_days, 0, f"{pk} min_dte_trading_days")
+            self.assertAlmostEqual(prof.min_premium, 5.0, msg=f"{pk} min_premium")
+            self.assertEqual(prof.entry_slip_ticks, 0, f"{pk} entry_slip_ticks")
+            self.assertEqual(prof.exit_slip_ticks, 0, f"{pk} exit_slip_ticks")
+            # Unified 8-rung ladder
+            self.assertAlmostEqual(prof.rung03_arm_r, 0.30)
+            self.assertAlmostEqual(prof.rung03_floor_r, -0.30)
+            self.assertAlmostEqual(prof.rung05_arm_r, 0.50)
+            self.assertAlmostEqual(prof.rung05_floor_r, -0.10)
+            self.assertAlmostEqual(prof.rung1_arm_r, 0.85)
+            self.assertAlmostEqual(prof.rung1_floor_r, 0.35)
+            self.assertAlmostEqual(prof.rung15_arm_r, 1.15)
+            self.assertAlmostEqual(prof.rung15_floor_r, 0.65)
+            self.assertAlmostEqual(prof.rung2_arm_r, 1.50)
+            self.assertAlmostEqual(prof.rung2_floor_r, 1.00)
+            self.assertAlmostEqual(prof.rung25_arm_r, 2.00)
+            self.assertAlmostEqual(prof.rung25_floor_r, 1.55)
+            self.assertAlmostEqual(prof.rung275_arm_r, 2.50)
+            self.assertAlmostEqual(prof.rung275_floor_r, 2.10)
+            self.assertAlmostEqual(prof.post_rung2_trail_r, 0.0)
+            self.assertAlmostEqual(prof.rung3_target_r, 3.00)
+        self.assertEqual(cfg.PROFILES["NSE_STOCK"].entry_end_hhmm, 1445)
+        self.assertAlmostEqual(cfg.PROFILES["NSE_STOCK"].max_opt_risk_pct, 0.22)
+        self.assertAlmostEqual(cfg.PROFILES["NSE_STOCK"].max_daily_loss_rs, 12_000.0)
 
-        # Validate filter governance modes
-        self.assertEqual(cfg.FILTER_ACTION["EVAPORATING_BID"], "LIVE")
-        self.assertEqual(cfg.FILTER_ACTION["OPT_BELOW_ATP"], "LIVE")
-        self.assertEqual(cfg.FILTER_ACTION["EXHAUSTION_EXTENDED"], "LIVE")
-        self.assertEqual(cfg.FILTER_ACTION["IV_SPIKE_PRE5M"], "SHADOW")
-        self.assertEqual(cfg.FILTER_ACTION["LOW_PRE_ENTRY_DRIFT"], "SHADOW")
-        self.assertEqual(cfg.FILTER_ACTION["COUNTER_NIFTY_WEAK_RS"], "SHADOW")
-        self.assertEqual(cfg.FILTER_ACTION["SPRD_TIGHT_SHADOW"], "SHADOW")
-        self.assertEqual(
-            cfg.filter_action("EVAPORATING_BID", "NATGASMINI"), "OFF"
-        )
-        self.assertEqual(
-            cfg.filter_action("OPT_BELOW_ATP", "NSE_STOCK"), "SHADOW"
-        )
-        self.assertEqual(cfg.filter_action("EVAPORATING_BID", "CRUDEOIL"), "LIVE")
+        # Validate filter governance modes (all SHADOW for rich data collection in v4.6)
+        for fname in (
+            "EVAPORATING_BID",
+            "OPT_BELOW_ATP",
+            "EXHAUSTION_EXTENDED",
+            "IV_SPIKE_PRE5M",
+            "LOW_PRE_ENTRY_DRIFT",
+            "COUNTER_NIFTY_WEAK_RS",
+            "SPRD_TIGHT_SHADOW",
+            "OI_SHORT_COVERING",
+        ):
+            self.assertEqual(cfg.FILTER_ACTION[fname], "SHADOW")
 
         # Startup validator must pass cleanly on live config
         cfg.validate_config(check_env_exists=False)

@@ -37,10 +37,13 @@
     EXIT_OFI_PROFIT_LOCK: "Flow Profit Lock",
     EXIT_OFI_SHIELD: "OFI BE Shield",
     EXIT_GREEN_SHIELD: "Green Shield",
-    EXIT_RUNG05_FLOOR: "Rung 0.5 BE Shield",
+    EXIT_RUNG03_FLOOR: "Rung 0.3 Shield (-0.30R)",
+    EXIT_RUNG05_FLOOR: "Rung 0.5 Shield (-0.10R)",
     EXIT_RUNG1_FLOOR: "Rung 1 Floor",
     EXIT_RUNG15_FLOOR: "Rung 1.5 Floor",
     EXIT_RUNG2_FLOOR: "Rung 2 Floor",
+    EXIT_RUNG25_FLOOR: "Rung 2.5 Floor",
+    EXIT_RUNG275_FLOOR: "Rung 2.75 Floor",
     EXIT_RUNG3_TARGET: "Rung 3 Target",
     EXIT_GEAR1_TRAIL_FLOOR: "Gear 1 Trail Floor",
     EXIT_GEAR2_STEP_FLOOR: "Gear 2 ₹500 Step",
@@ -64,11 +67,13 @@
     LOW_PRE_ENTRY_DRIFT: "Low 5m Drift",
     EXHAUSTION_EXTENDED: "Extended / Exhausted",
     IV_SPIKE_PRE5M: "Pre-Entry IV Spike",
+    OI_SHORT_COVERING: "Short-Covering OI Regime",
   };
 
   const GATE_DESCRIPTIONS = {
     EVAPORATING_BID: "Avoids thin bid books where slippage on exit would spike.",
     OPT_BELOW_ATP: "Avoids buying options trading below their intraday average traded price.",
+    OI_SHORT_COVERING: "Blocks NSE stock option entries during low-conviction short-covering rallies.",
     DAILY_LOSS_CAP: "Hard risk guardrail stopping entries once daily loss limit is hit.",
     MAX_DAILY_TRADES: "Hard cap on maximum trades allowed per lane in one session.",
     MAX_OPEN_POSITIONS: "Limits concurrent open risk across the shared capital pool.",
@@ -1027,7 +1032,7 @@
           const peakTxt = p.peak_bid > 0 ? `₹${fmtNum(p.peak_bid, 2)} · +${fmtNum(p.mfe_r, 2)}R` : `${fmtNum(p.mfe_r, 2)}R`;
           const lockedNet = Number(p.cur_locked_net_inr ?? ms.cur_locked_net_inr ?? 0);
           const stagePills = [`<span class="pill pill-blue">${esc(String(p.exit_stage || "").replaceAll("_", " "))}</span>`];
-          if (lockedNet > 0) stagePills.push(`<span class="pill pill-green">Risk-Free ${fmtInr(lockedNet, true)}</span>`);
+          if (lockedNet > 0) stagePills.push(`<span class="pill pill-green" title="Trigger floor net estimate (excludes gap-through slippage on fast drops)">Floor Est. ${fmtInr(lockedNet, true)}</span>`);
           if (p.tp_pending_confirm) stagePills.push(`<span class="pill pill-green">TP Confirming</span>`);
           if (p.dead_trade_near) stagePills.push(`<span class="pill pill-amber">Dead Trade 1b</span>`);
           return `
@@ -1507,7 +1512,7 @@
     if (qv === "TIME_DEAD") return er === "EXIT_STALL_TIME" || er === "EXIT_DEAD_TRADE";
     if (qv === "GIVEBACK_05") return mfe >= 0.5 && (mfe - nr) >= 0.5;
     if (qv === "GREEN_TO_RED") return mfe >= 0.5 && net <= 0;
-    if (qv === "GREEN_SHIELD") return er === "EXIT_RUNG05_FLOOR" || er === "EXIT_RUNG1_FLOOR" || er === "EXIT_RUNG15_FLOOR" || er === "EXIT_RUNG2_FLOOR" || er === "EXIT_OFI_SHIELD" || er === "EXIT_GREEN_SHIELD";
+    if (qv === "GREEN_SHIELD") return er === "EXIT_RUNG03_FLOOR" || er === "EXIT_RUNG05_FLOOR" || er === "EXIT_RUNG1_FLOOR" || er === "EXIT_RUNG15_FLOOR" || er === "EXIT_RUNG2_FLOOR" || er === "EXIT_RUNG25_FLOOR" || er === "EXIT_RUNG275_FLOOR" || er === "EXIT_OFI_SHIELD" || er === "EXIT_GREEN_SHIELD";
     if (qv === "V4") return String(t.strategy_version || "").startsWith("v4");
     return true;
   }
@@ -2292,10 +2297,13 @@
     if (dim === "by_stage") {
       const stageDefs = [
         { key: "RUNG_3", label: "Rung 3 · Hard Target", items: [] },
-        { key: "RUNG_2", label: "Rung 2 · Profit Floor + Trail", items: [] },
-        { key: "RUNG_15", label: "Rung 1.5 · Mid-Runner Lock", items: [] },
-        { key: "RUNG_1", label: "Rung 1 · Base Profit Lock", items: [] },
-        { key: "RUNG_05", label: "Rung 0.5 · Cost-BE Shield", items: [] },
+        { key: "RUNG_275", label: "Rung 2.75 · +2.10R Floor", items: [] },
+        { key: "RUNG_25", label: "Rung 2.5 · +1.55R Floor", items: [] },
+        { key: "RUNG_2", label: "Rung 2 · +1.00R Floor", items: [] },
+        { key: "RUNG_15", label: "Rung 1.5 · +0.65R Floor", items: [] },
+        { key: "RUNG_1", label: "Rung 1 · +0.35R Floor", items: [] },
+        { key: "RUNG_05", label: "Rung 0.5 · -0.10R Shield", items: [] },
+        { key: "RUNG_03", label: "Rung 0.3 · -0.30R Shield", items: [] },
         { key: "OPEN_RISK", label: "Stage 0 · Open Risk (SL / Time Cut)", items: [] },
       ];
       const byKey = new Map(stageDefs.map((d) => [d.key, d]));
@@ -3438,15 +3446,21 @@
     INTRABAR_PDHL: "Intrabar Prior Day H/L",
     FAILED_BO_REV: "Failed Breakout Reversal",
     RUNG_3: "Rung 3 Target",
-    RUNG_2: "Rung 2 + Trail",
+    RUNG_275: "Rung 2.75 Floor",
+    RUNG_25: "Rung 2.5 Floor",
+    RUNG_2: "Rung 2 Floor",
     RUNG_15: "Rung 1.5 Floor",
     RUNG_1: "Rung 1 Floor",
-    RUNG_05: "Rung 0.5 BE Shield",
+    RUNG_05: "Rung 0.5 Shield (-0.10R)",
+    RUNG_03: "Rung 0.3 Shield (-0.30R)",
     EXIT_RUNG3_TARGET: "Rung 3 Target",
+    EXIT_RUNG275_FLOOR: "Rung 2.75 Floor",
+    EXIT_RUNG25_FLOOR: "Rung 2.5 Floor",
     EXIT_RUNG2_FLOOR: "Rung 2 Floor",
     EXIT_RUNG15_FLOOR: "Rung 1.5 Floor",
     EXIT_RUNG1_FLOOR: "Rung 1 Floor",
-    EXIT_RUNG05_FLOOR: "Rung 0.5 BE Shield",
+    EXIT_RUNG05_FLOOR: "Rung 0.5 Shield (-0.10R)",
+    EXIT_RUNG03_FLOOR: "Rung 0.3 Shield (-0.30R)",
     EXIT_OFI_SHIELD: "OFI BE Shield",
     EXIT_DEAD_TRADE: "Dead Trade Exit",
     EXIT_OPT_SL: "Option Stop",
@@ -3465,6 +3479,7 @@
     RISK_SYMBOL_ALREADY_OPEN: "Symbol Already Open",
     OPT_BELOW_ATP: "Below Avg Price",
     EVAPORATING_BID: "Thin Bid Book",
+    OI_SHORT_COVERING: "Short-Covering OI Regime",
   };
 
   const QB_STATUS_PILLS = {

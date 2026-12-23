@@ -734,10 +734,25 @@ class ExpansionDaemon:
         for p in list(self.positions.open_positions.values()):
             prof = cfg.PROFILES[p.profile_key]
             q_opt = self.md.latest_quote(p.contract.instrument_key)
+            sized_bid = (
+                book_price(q_opt, p.contract, m.OrderSide.SELL, p.lots)
+                if q_opt
+                else None
+            )
             ltp_opt = (
-                q_opt.bid
-                if (q_opt and q_opt.bid > 0)
-                else (q_opt.ltp if q_opt else p.peak_bid or p.entry_fill)
+                sized_bid
+                if (sized_bid is not None and sized_bid > 0)
+                else (
+                    q_opt.bid
+                    if (q_opt and q_opt.bid > 0)
+                    else (q_opt.ltp if q_opt else p.peak_bid or p.entry_fill)
+                )
+            )
+            top_bid = q_opt.bid if (q_opt and q_opt.bid > 0) else ltp_opt
+            book_walk = (
+                max(0.0, float(top_bid) - float(sized_bid))
+                if (sized_bid is not None and sized_bid > 0)
+                else 0.0
             )
             est_sell = compute_order_charges(
                 p.contract.exchange, "SELL", p.total_units, ltp_opt or p.entry_fill
@@ -748,8 +763,20 @@ class ExpansionDaemon:
                 p.total_units,
                 p.tick_size,
                 prof.exit_slip_ticks,
+                lots=p.lots,
+                book_walk_pts=book_walk,
             )
-            milestones = exits.describe_exit_milestones(p, prof, be_buf)
+            cost_slip = exits.compute_cost_slip_pts(
+                p.entry_charges_inr,
+                est_sell,
+                p.total_units,
+                p.tick_size,
+                prof.exit_slip_ticks,
+                book_walk_pts=book_walk,
+            )
+            milestones = exits.describe_exit_milestones(
+                p, prof, be_buf, cost_slip_pts=cost_slip
+            )
             unr_inr = round((ltp_opt - p.entry_fill) * p.total_units, 2)
             s1_trg = float(milestones.get("stage1_trigger_px", 0.0) or 0.0)
             s2_trg = float(milestones.get("stage2_trigger_px", 0.0) or 0.0)
@@ -1560,12 +1587,19 @@ class ExpansionDaemon:
             len(stale_keys),
         )
         if not bootstrap_complete:
-            log.warning(
-                "Bootstrap candle seeding incomplete (%d/%d series seeded; token "
-                "likely expired) — will auto-retry once feed/token recovers",
-                seeded_series,
-                len(fetch_specs),
-            )
+            if not all_exchanges_ready:
+                log.info(
+                    "Bootstrap pre-open (%d/%d series seeded) — will finalize once NSE opens at 09:15 IST",
+                    seeded_series,
+                    len(fetch_specs),
+                )
+            else:
+                log.warning(
+                    "Bootstrap candle seeding incomplete (%d/%d series seeded; token "
+                    "likely expired) — will auto-retry once feed/token recovers",
+                    seeded_series,
+                    len(fetch_specs),
+                )
         return unique_keys, stale_keys
 
     def _execute_exit(
@@ -1759,6 +1793,10 @@ class ExpansionDaemon:
             for rec in closed_sh:
                 self._last_5m_eval_bucket.pop(rec.get("shadow_id", ""), None)
 
+        self.shadow.on_5m_bar_close(
+            now, self.md, trend_ctx_fn=self._underlying_trend_context
+        )
+
     def _manage_underlying_sl_tick(
         self, tid: str, pos: m.Position, quote: m.Quote, now: datetime
     ) -> None:
@@ -1882,8 +1920,14 @@ class ExpansionDaemon:
                         if pv_uq and pv_uq.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
                             pv_u_ltp = pv_uq.ltp
                         break
+                pv_micro = self.md.microstructure(quote.instrument_key, now=now)
                 self.shadow.on_tick(
-                    quote.instrument_key, pv_bid, now, underlying_ltp=pv_u_ltp
+                    quote.instrument_key,
+                    pv_bid,
+                    now,
+                    underlying_ltp=pv_u_ltp,
+                    quote=quote,
+                    opt_micro=pv_micro,
                 )
         if (
             self.shadow.pending_variants
@@ -2236,7 +2280,11 @@ class ExpansionDaemon:
             self._bootstrapping = False
 
     def _run_watchdog_clock_exits(self, now: datetime, today_iso: str, hm: int) -> None:
-        if self.positions.open_positions or self.shadow_lab.open_shadows:
+        if (
+            self.positions.open_positions
+            or self.shadow_lab.open_shadows
+            or self.shadow.pending_variants
+        ):
             self._evaluate_5m_clock_guards(now)
         for tid, pos in list(self.positions.open_positions.items()):
             rsn = pos.pending_exit_reason or self.positions.check_clock_exit(tid, now)

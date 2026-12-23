@@ -123,16 +123,19 @@ class TestShadowStrategyLab(unittest.TestCase):
         self.assertLess(sp.underlying_sl, 6000.0)
         self.assertGreater(sp.opt_risk_pts, 0.0)
 
+        from unittest.mock import patch
+        from core import config as cfg
         closed = []
-        for b in range(1, 4):
-            res = lab.on_5m_bar_close(
-                c.instrument_key,
-                148.0,
-                now + timedelta(minutes=5 * b),
-                live_iv=30.0,
-                shadow_id=sp.shadow_id,
-            )
-            closed.extend(res)
+        with patch.object(cfg, "IV_CRUSH_EXIT_DROP_PCT", 8.0):
+            for b in range(1, 4):
+                res = lab.on_5m_bar_close(
+                    c.instrument_key,
+                    148.0,
+                    now + timedelta(minutes=5 * b),
+                    live_iv=30.0,
+                    shadow_id=sp.shadow_id,
+                )
+                closed.extend(res)
         self.assertEqual(len(closed), 1)
         self.assertEqual(closed[0]["exit_reason"], "EXIT_IV_CRUSH_STALL")
 
@@ -174,7 +177,7 @@ class TestShadowEvaluator(unittest.TestCase):
         ev = ShadowEvaluator(reports_dir=self.reports_dir)
         t0 = datetime(2026, 12, 22, 16, 10, 0, tzinfo=clock.IST)
         # 2 lots of CRUDEOIL (200 units), entry=100.0, 1R=20.0 pts (Rs 4,000)
-        # Peak rises to 132.5 (+1.625R, +Rs 6,500 gross) then pulls back to 129.4 then 127.4
+        # Peak rises to 137.5 (+1.875R >= rung2_arm_r 1.80, +Rs 7,500 gross) then pulls back to 134.4 (2 ticks) then 132.4 (2 ticks)
         tr = _mk_closed_trade_with_trail(t0, entry_fill=100.0, opt_risk_pts=20.0, exit_fill=106.0)
         tr = m.ClosedTrade(
             **{
@@ -182,25 +185,27 @@ class TestShadowEvaluator(unittest.TestCase):
                 "lots": 2,
                 "tick_trail": [
                     [(t0 - timedelta(minutes=9)).isoformat(), 105.0, 6010.0],
-                    [(t0 - timedelta(minutes=8)).isoformat(), 130.0, 6060.0],
-                    [(t0 - timedelta(minutes=7)).isoformat(), 130.0, 6060.0],
-                    [(t0 - timedelta(minutes=6)).isoformat(), 132.5, 6065.0],
-                    [(t0 - timedelta(minutes=5)).isoformat(), 132.5, 6065.0],
-                    [(t0 - timedelta(minutes=4)).isoformat(), 129.4, 6058.0],
-                    [(t0 - timedelta(minutes=3)).isoformat(), 127.4, 6054.0],
+                    [(t0 - timedelta(minutes=8)).isoformat(), 136.0, 6072.0],
+                    [(t0 - timedelta(minutes=7)).isoformat(), 136.0, 6072.0],
+                    [(t0 - timedelta(minutes=6)).isoformat(), 137.5, 6075.0],
+                    [(t0 - timedelta(minutes=5)).isoformat(), 137.5, 6075.0],
+                    [(t0 - timedelta(minutes=4, seconds=30)).isoformat(), 134.4, 6068.0],
+                    [(t0 - timedelta(minutes=4)).isoformat(), 134.4, 6068.0],
+                    [(t0 - timedelta(minutes=3, seconds=30)).isoformat(), 132.4, 6064.0],
+                    [(t0 - timedelta(minutes=3)).isoformat(), 132.4, 6064.0],
                 ],
             }
         )
         rec = ev.evaluate_closed_trade(tr, track_open=False)
         v2 = rec["variants"]["V2_INR_GEAR1_TRAIL"]
         v3 = rec["variants"]["V3_INR_GEAR2_STEP500"]
-        # At peak 132.5 (+Rs 6,500 on 200 units):
-        # Gear 1: trail = min(0.35*20=7.0, 1000/200=5.0) = 5.0 -> SL = 127.5 -> exits at 127.4
+        # At peak 137.5 (+Rs 7,500 on 200 units):
+        # Gear 1: trail = min(0.35*20=7.0, 1000/200=5.0) = 5.0 -> SL = 132.5 -> exits after 2 ticks at 132.4
         self.assertEqual(v2["exit_reason"], "EXIT_GEAR1_TRAIL_FLOOR")
-        self.assertAlmostEqual(float(v2["exit_price"]), 127.3, places=2)
-        # Gear 2: peak gain = Rs 6,500 -> step floor = Rs 6,000 (130.0), min_trail = max(2.5, 3.0) = 3.0 -> SL = 129.5 -> exits at 129.4
+        self.assertAlmostEqual(float(v2["exit_price"]), 132.4, places=2)
+        # Gear 2: peak gain = Rs 7,500 -> step floor = Rs 7,000 (135.0), min_trail = max(2.5, 3.0) = 3.0 -> SL = 134.5 -> exits after 2 ticks at 134.4
         self.assertEqual(v3["exit_reason"], "EXIT_GEAR2_STEP_FLOOR")
-        self.assertAlmostEqual(float(v3["exit_price"]), 129.3, places=2)
+        self.assertAlmostEqual(float(v3["exit_price"]), 134.4, places=2)
 
 
 class TestFilterGovernance(unittest.TestCase):
@@ -283,6 +288,191 @@ class TestFilterGovernance(unittest.TestCase):
         res2 = se.on_underlying_tick("CRUDEOIL", 5947.0, None, t + timedelta(seconds=20))
         self.assertTrue(len(res2) >= 1)
         self.assertTrue(all(r[2]["exit_reason"] == "EXIT_UNDERLYING_SL" for r in res2))
+
+
+class TestMcxShadowHooks(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.reports_dir = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_pillar1_mcx_shadow_exits_iv_crush_and_ofi_no_live_impact(self) -> None:
+        import json
+        from types import SimpleNamespace
+        from execution.position_manager import PositionManager
+
+        pm = PositionManager(reports_dir=self.reports_dir)
+        t0 = datetime(2026, 12, 23, 18, 0, 0, tzinfo=clock.IST)
+        c = _mk_contract("CRUDEOIL", "MCX_FO|CRUDE_6000CE", lot_size=100, exchange="MCX_FO")
+        sig = m.Signal(
+            signal_id="SIG_MCX_1",
+            lane=m.Lane.MCX_CRUDE,
+            profile_key="CRUDEOIL",
+            symbol="CRUDEOIL",
+            side=m.Side.CE,
+            bar_ts=t0,
+            underlying_price=6000.0,
+            atr_value=25.0,
+            setup_reason="DONCHIAN_5M",
+            contract=c,
+            signal_ask=100.0,
+            delta_used=0.50,
+            opt_risk_pts=20.0,
+            underlying_sl=5965.0,
+            entry_telemetry={"opt_iv": 0.40},
+        )
+        entry_fill = m.FillEvent(
+            order_id="ORD_1",
+            client_tag=sig.signal_id,
+            lane=sig.lane,
+            symbol=sig.symbol,
+            contract=c,
+            order_side=m.OrderSide.BUY,
+            filled_lots=1,
+            fill_price=100.0,
+            charges_inr=40.0,
+            fill_ts=t0,
+        )
+        pos = pm.open_position(sig, entry_fill)
+        init_sl = pos.current_opt_sl
+
+        # Decimal IV drop: 0.40 -> 0.388 (-1.2pp, -3.0%) + bearish OFI (-1.65) while mfe_r < 0.50
+        micro1 = SimpleNamespace(iv=0.388, ofi_ready=True, ofi_z=-1.65, micro_skew_avg=-0.2, top3_flow_ratio=0.4)
+        exit_res = pm.on_tick(
+            pos.trade_id,
+            96.0,
+            5995.0,
+            t0 + timedelta(seconds=30),
+            opt_micro=micro1,
+        )
+        self.assertIsNone(exit_res)
+        self.assertEqual(pos.current_opt_sl, init_sl)
+        sh_exits = pos.entry_telemetry.get("mcx_shadow_exits") or {}
+        for expected_rule in (
+            "SHADOW_IV_CRUSH_05PP",
+            "SHADOW_IV_CRUSH_10PP",
+            "SHADOW_IV_CRUSH_2PCT",
+            "SHADOW_IV_CRUSH_3PCT",
+            "SHADOW_FLOW_OFI_EXHAUST",
+        ):
+            self.assertIn(expected_rule, sh_exits)
+            self.assertAlmostEqual(float(sh_exits[expected_rule]["trigger_bid"]), 96.0, places=2)
+
+        # Subsequent tick at worse bid must NOT overwrite first-trigger snapshot
+        micro2 = SimpleNamespace(iv=0.370, ofi_ready=True, ofi_z=-2.20, micro_skew_avg=-0.3, top3_flow_ratio=0.3)
+        pm.on_tick(pos.trade_id, 90.0, 5990.0, t0 + timedelta(seconds=60), opt_micro=micro2)
+        self.assertAlmostEqual(
+            float(pos.entry_telemetry["mcx_shadow_exits"]["SHADOW_IV_CRUSH_05PP"]["trigger_bid"]),
+            96.0,
+            places=2,
+        )
+
+        # Close position at 85.0 -> shadow_exits.jsonl written with positive alpha_inr
+        exit_fill = m.FillEvent(
+            order_id="ORD_2",
+            client_tag=sig.signal_id,
+            lane=sig.lane,
+            symbol=sig.symbol,
+            contract=c,
+            order_side=m.OrderSide.SELL,
+            filled_lots=1,
+            fill_price=85.0,
+            charges_inr=40.0,
+            fill_ts=t0 + timedelta(minutes=5),
+            is_exit=True,
+            exit_reason="EXIT_OPT_SL",
+        )
+        closed = pm.close_position(pos.trade_id, exit_fill)
+        self.assertGreater(
+            float(closed.entry_telemetry["mcx_shadow_exits"]["SHADOW_IV_CRUSH_05PP"]["alpha_inr"]),
+            0.0,
+        )
+        sh_file = self.reports_dir / "shadow_exits.jsonl"
+        self.assertTrue(sh_file.is_file())
+        rows = [json.loads(line) for line in sh_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["trade_id"], pos.trade_id)
+        self.assertGreater(float(rows[0]["rules"]["SHADOW_FLOW_OFI_EXHAUST"]["alpha_inr"]), 0.0)
+
+    def test_pillar1_mcx_shadow_exits_ignored_on_nse_and_above_mfe(self) -> None:
+        from types import SimpleNamespace
+        from execution.position_manager import PositionManager
+
+        pm = PositionManager(reports_dir=self.reports_dir)
+        t0 = datetime(2026, 12, 23, 11, 0, 0, tzinfo=clock.IST)
+
+        # 1) NSE_STOCK must never record mcx_shadow_exits
+        nse_c = _mk_contract("RELIANCE", "NSE_FO|REL_2500CE", lot_size=250, exchange="NSE_FO")
+        nse_sig = m.Signal(
+            signal_id="SIG_NSE_1",
+            lane=m.Lane.NSE_STOCKS,
+            profile_key="NSE_STOCK",
+            symbol="RELIANCE",
+            side=m.Side.CE,
+            bar_ts=t0,
+            underlying_price=2500.0,
+            atr_value=15.0,
+            setup_reason="PDHL_5M",
+            contract=nse_c,
+            signal_ask=50.0,
+            delta_used=0.50,
+            opt_risk_pts=10.0,
+            underlying_sl=2480.0,
+            entry_telemetry={"opt_iv": 40.0},
+        )
+        nse_pos = pm.open_position(
+            nse_sig,
+            m.FillEvent("ORD_N1", nse_sig.signal_id, nse_sig.lane, nse_sig.symbol, nse_c, m.OrderSide.BUY, 1, 50.0, 40.0, t0),
+        )
+        micro = SimpleNamespace(iv=35.0, ofi_ready=True, ofi_z=-2.10, micro_skew_avg=-0.2, top3_flow_ratio=0.4)
+        pm.on_tick(nse_pos.trade_id, 48.0, 2498.0, t0 + timedelta(seconds=20), opt_micro=micro)
+        self.assertNotIn("mcx_shadow_exits", nse_pos.entry_telemetry)
+
+        # 2) NATGASMINI with mfe_r >= 0.50 must not record mcx_shadow_exits; percent-scale IV when mfe_r < 0.50 works
+        ng_c = _mk_contract("NATGASMINI", "MCX_FO|NG_250CE", lot_size=250, exchange="MCX_FO")
+        ng_sig = m.Signal(
+            signal_id="SIG_NG_1",
+            lane=m.Lane.MCX_NATGAS,
+            profile_key="NATGASMINI",
+            symbol="NATGASMINI",
+            side=m.Side.CE,
+            bar_ts=t0,
+            underlying_price=250.0,
+            atr_value=5.0,
+            setup_reason="DONCHIAN_5M",
+            contract=ng_c,
+            signal_ask=20.0,
+            delta_used=0.50,
+            opt_risk_pts=4.0,
+            underlying_sl=242.0,
+            entry_telemetry={"opt_iv": 50.0},
+        )
+        ng_pos = pm.open_position(
+            ng_sig,
+            m.FillEvent("ORD_NG1", ng_sig.signal_id, ng_sig.lane, ng_sig.symbol, ng_c, m.OrderSide.BUY, 1, 20.0, 40.0, t0),
+        )
+        ng_pos.mfe_r = 0.55
+        pm.on_tick(ng_pos.trade_id, 21.0, 251.0, t0 + timedelta(seconds=20), opt_micro=micro)
+        self.assertNotIn("mcx_shadow_exits", ng_pos.entry_telemetry)
+
+    def test_pillar2_mcx_shadow_entry_filters_and_nse_isolation(self) -> None:
+        from core import config as cfg
+        from strategy.strategy_engine import StrategyEngine
+
+        for fname in ("MCX_BOOK_FLOW_DEAD_BAND", "MCX_OI_QUADRANT_HOSTILE"):
+            self.assertEqual(cfg.filter_action(fname, "CRUDEOIL"), "SHADOW")
+            self.assertEqual(cfg.filter_action(fname, "NATGASMINI"), "SHADOW")
+            self.assertEqual(cfg.filter_action(fname, "NSE_STOCK"), "OFF")
+
+            crude_tags: list[str] = []
+            self.assertFalse(StrategyEngine._apply_filter(fname, "CRUDEOIL", True, crude_tags))
+            self.assertIn(fname, crude_tags)
+
+            nse_tags: list[str] = []
+            self.assertFalse(StrategyEngine._apply_filter(fname, "NSE_STOCK", True, nse_tags))
+            self.assertNotIn(fname, nse_tags)
 
 
 if __name__ == "__main__":

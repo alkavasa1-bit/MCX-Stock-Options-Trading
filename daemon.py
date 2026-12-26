@@ -1,4 +1,4 @@
-"""Isolated Asyncio Supervisor for MCX Energy & NSE Top-10 Single-Stock Options (v4.4
+"""Isolated Asyncio Supervisor for MCX Energy & NSE Top-10 Single-Stock Options (v4.7
 Paper + 3-Pillar Shadow Lab).
 """
 
@@ -41,7 +41,12 @@ from dashboard.analytics import (
     load_closed_trades,
 )
 from dashboard.paper_dashboard import create_app
-from core.pricing import book_price, compute_order_charges
+from core.pricing import (
+    book_price,
+    compute_order_charges,
+    effective_quote_max_age,
+    upstox_order_quantity,
+)
 from execution import exits
 from execution.execution_engine import ExecutionEngine
 from execution.position_manager import PositionManager
@@ -247,12 +252,19 @@ class ExpansionDaemon:
         self.resolver = InstrumentResolver()
         self.md = MarketDataStore()
         self.risk = RiskManager()
-        self.execution = ExecutionEngine()
+        self.broker_api = UpstoxBrokerAPI()
+        self._brokerage_cache: Dict[Tuple[str, str, int, float], float] = {}
+        self._brokerage_forbidden: bool = False
+        self.execution = ExecutionEngine(brokerage_fn=self._get_brokerage_charges)
         self.positions = PositionManager()
         self.shadow = ShadowEvaluator()
         self.shadow_lab = ShadowStrategyLab()
         self.strategy = StrategyEngine(
-            self.md, self.resolver, self.risk, shadow_lab=self.shadow_lab
+            self.md,
+            self.resolver,
+            self.risk,
+            shadow_lab=self.shadow_lab,
+            broker_api=self.broker_api,
         )
 
         self._underlying_map: Dict[
@@ -261,7 +273,6 @@ class ExpansionDaemon:
         self._symbol_to_ukey: Dict[str, str] = {}
         self._symbol_to_futkey: Dict[str, str] = {}
         self._subscribed_keys: Set[str] = set()
-        self.broker_api = UpstoxBrokerAPI()
         self._broker_market_telemetry: Dict[str, Any] = {
             "date": None,
             "timings": None,
@@ -551,17 +562,9 @@ class ExpansionDaemon:
                     today_iso,
                 )
             except Exception as exc:
-                if getattr(exc, "code", None) == 403:
-                    self._broker_market_rest_403_day = today_iso
-                    rest_blocked = True
-                    log.warning(
-                        "Upstox market timings returned HTTP 403; circuit-breaking REST polls for %s",
-                        today_iso,
-                    )
-                else:
-                    log.warning(
-                        "Upstox market timings fetch failed (%s); leaving None", exc
-                    )
+                log.warning(
+                    "Upstox market timings fetch failed (%s); leaving None", exc
+                )
         if not rest_blocked:
             for exch in ("NSE", "MCX"):
                 try:
@@ -579,14 +582,6 @@ class ExpansionDaemon:
                     )
                     break
                 except Exception as exc:
-                    if getattr(exc, "code", None) == 403:
-                        self._broker_market_rest_403_day = today_iso
-                        log.warning(
-                            "Upstox market status(%s) returned HTTP 403; circuit-breaking REST polls for %s",
-                            exch,
-                            today_iso,
-                        )
-                        break
                     log.warning(
                         "Upstox market status(%s) fetch failed (%s); leaving None",
                         exch,
@@ -602,10 +597,52 @@ class ExpansionDaemon:
         }
         return dict(self._broker_market_telemetry)
 
+    def _get_brokerage_charges(
+        self, contract: m.Contract, side: str, lots: int, price: float
+    ) -> Optional[float]:
+        """Fetches exact total order charges from Upstox v2 /charges/brokerage API
+        with per-session cache and 403 circuit-breaker.
+        """
+        if self._brokerage_forbidden or lots <= 0 or price <= 0:
+            return None
+        qty = upstox_order_quantity(contract.exchange, int(lots), int(contract.lot_size))
+        cache_key = (contract.instrument_key, side.upper(), qty, round(float(price), 2))
+        cached = self._brokerage_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        try:
+            resp = self.broker_api.get_brokerage(
+                instrument_token=contract.instrument_key,
+                quantity=qty,
+                product="I",
+                transaction_type=side.upper(),
+                price=float(price),
+            )
+            data = resp.get("data", {}) if isinstance(resp, dict) else {}
+            charges = data.get("charges", {}) if isinstance(data, dict) else {}
+            total = charges.get("total") if isinstance(charges, dict) else None
+            if total is not None and float(total) >= 0:
+                val = round(float(total), 2)
+                if len(self._brokerage_cache) > 512:
+                    self._brokerage_cache.clear()
+                self._brokerage_cache[cache_key] = val
+                return val
+        except BrokerForbiddenError:
+            self._brokerage_forbidden = True
+            log.warning(
+                "Upstox /v2/charges/brokerage returned HTTP 403; disabling live brokerage lookups for session"
+            )
+        except Exception as exc:
+            log.debug(
+                "Upstox brokerage lookup failed for %s: %s",
+                contract.instrument_key,
+                exc,
+            )
+        return None
+
     def check_pre_trade_margin_and_greeks(
         self,
         sig: m.Signal,
-        prof: cfg.AssetProfile,
         lots: int,
         now: Optional[datetime] = None,
     ) -> Tuple[bool, Dict[str, Any]]:
@@ -622,7 +659,7 @@ class ExpansionDaemon:
             return True, telemetry
 
         dt = now or clock.now_ist()
-        qty = max(1, int(lots) * max(1, int(sig.contract.lot_size)))
+        qty = upstox_order_quantity(sig.contract.exchange, int(lots), int(sig.contract.lot_size))
         segment = "COM" if sig.lane in (m.Lane.MCX_CRUDE, m.Lane.MCX_NATGAS) else "SEC"
         avail_margin: Optional[float] = None
         req_margin: Optional[float] = None
@@ -735,7 +772,7 @@ class ExpansionDaemon:
             prof = cfg.PROFILES[p.profile_key]
             q_opt = self.md.latest_quote(p.contract.instrument_key)
             sized_bid = (
-                book_price(q_opt, p.contract, m.OrderSide.SELL, p.lots)
+                book_price(q_opt, p.contract, m.OrderSide.SELL, p.lots, is_exit=True)
                 if q_opt
                 else None
             )
@@ -748,12 +785,6 @@ class ExpansionDaemon:
                     else (q_opt.ltp if q_opt else p.peak_bid or p.entry_fill)
                 )
             )
-            top_bid = q_opt.bid if (q_opt and q_opt.bid > 0) else ltp_opt
-            book_walk = (
-                max(0.0, float(top_bid) - float(sized_bid))
-                if (sized_bid is not None and sized_bid > 0)
-                else 0.0
-            )
             est_sell = compute_order_charges(
                 p.contract.exchange, "SELL", p.total_units, ltp_opt or p.entry_fill
             )["total"]
@@ -764,7 +795,6 @@ class ExpansionDaemon:
                 p.tick_size,
                 prof.exit_slip_ticks,
                 lots=p.lots,
-                book_walk_pts=book_walk,
             )
             cost_slip = exits.compute_cost_slip_pts(
                 p.entry_charges_inr,
@@ -772,7 +802,6 @@ class ExpansionDaemon:
                 p.total_units,
                 p.tick_size,
                 prof.exit_slip_ticks,
-                book_walk_pts=book_walk,
             )
             milestones = exits.describe_exit_milestones(
                 p, prof, be_buf, cost_slip_pts=cost_slip
@@ -964,15 +993,7 @@ class ExpansionDaemon:
                         else ("BEAR" if (snap.ema_slow > snap.ema_fast > 0) else "FLAT")
                     )
                 )
-                lane_val = (
-                    m.Lane.MCX_CRUDE.value
-                    if prof_key == "CRUDEOIL"
-                    else (
-                        m.Lane.MCX_NATGAS.value
-                        if prof_key == "NATGASMINI"
-                        else m.Lane.NSE_STOCKS.value
-                    )
-                )
+                lane_val = prof.lane
                 umicro = self.md.microstructure(ukey, now=now_ist)
                 fkey_sym = self._symbol_to_futkey.get(sym)
                 fmicro = (
@@ -1437,14 +1458,20 @@ class ExpansionDaemon:
             prof = cfg.PROFILES[prof_key]
             snap_u = self.md.snapshot(ukey, prof.signal_timeframe_min)
             ref_px = snap_u.last_bar.close if snap_u.last_bar else 0.0
-            exp = self.resolver.nearest_valid_expiry(
-                sym, prof.min_dte_trading_days, today
+            exp = (
+                self.resolver.resolve_aligned_expiry(
+                    sym, prof.min_dte_trading_days, today
+                )
+                if hasattr(self.resolver, "resolve_aligned_expiry")
+                else self.resolver.nearest_valid_expiry(
+                    sym, prof.min_dte_trading_days, today
+                )
             )
             if ref_px <= 0 or exp is None:
                 continue
             for opt_side in (m.Side.CE, m.Side.PE):
                 for oc in self.resolver.resolve_strike_band(
-                    sym, ref_px, opt_side, exp, width=2
+                    sym, ref_px, opt_side, exp, width=3
                 ):
                     sub_keys.append(oc.instrument_key)
                     self.md.ensure_series(oc.instrument_key, 5)
@@ -1620,13 +1647,8 @@ class ExpansionDaemon:
             self.positions.persist_open_positions()
         eff_reason = pos.pending_exit_reason or exit_reason
         profile = cfg.PROFILES[pos.profile_key]
-        has_two_way_book = bool(
-            q is not None and 0 < q.bid <= q.ask and q.bid_depth and q.ask_depth
-        )
         exit_max_age = (
-            max(float(cfg.MAX_FEED_AGE_SEC), 30.0)
-            if has_two_way_book
-            else float(cfg.MAX_FEED_AGE_SEC)
+            effective_quote_max_age(q) if q is not None else float(cfg.MAX_FEED_AGE_SEC)
         )
         if q is None or not q.is_fresh(now, exit_max_age):
             if not force_mark:
@@ -1661,7 +1683,7 @@ class ExpansionDaemon:
         if pos.tick_trail_complete and (
             not pos.tick_trail or pos.tick_trail[-1][0] != now.isoformat()
         ):
-            exit_bid = book_price(q, pos.contract, m.OrderSide.SELL, pos.lots)
+            exit_bid = book_price(q, pos.contract, m.OrderSide.SELL, pos.lots, is_exit=True)
             if exit_bid is not None:
                 underlying = self.md.latest_quote(
                     self._symbol_to_ukey.get(pos.symbol, "")
@@ -1672,7 +1694,10 @@ class ExpansionDaemon:
         u_exit_q = self.md.latest_quote(self._symbol_to_ukey.get(pos.symbol, ""))
         u_exit_px = u_exit_q.ltp if (u_exit_q is not None and u_exit_q.ltp > 0) else None
         closed = self.positions.close_position(
-            trade_id, fill, underlying_exit_px=u_exit_px
+            trade_id,
+            fill,
+            underlying_exit_px=u_exit_px,
+            exit_top5_bid_qty=(int(q.top5_bid_qty) if (q and q.bid_depth) else None),
         )
         self._last_5m_eval_bucket.pop(trade_id, None)
         self.risk.record_closed_trade(closed, profile)
@@ -1740,7 +1765,12 @@ class ExpansionDaemon:
             self._last_5m_eval_bucket[tid] = bucket
             pos.last_5m_eval_bucket_iso = bucket_iso
             q = self.md.latest_quote(pos.contract.instrument_key)
-            if q is not None and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
+            q_max_age = (
+                effective_quote_max_age(q)
+                if q is not None
+                else float(cfg.MAX_FEED_AGE_SEC)
+            )
+            if q is not None and q.is_fresh(now, q_max_age):
                 live_bid = q.bid if q.bid > 0 else 0.0
             else:
                 live_bid = pos.last_live_bid if (pos.last_live_bid or 0.0) > 0 else 0.0
@@ -1754,6 +1784,7 @@ class ExpansionDaemon:
                 live_iv=live_iv,
                 holding_trend=holding_trend,
                 u_ofi_z=u_ofi_z,
+                now=now,
             )
             if rsn:
                 self._execute_exit(tid, rsn, now)
@@ -1769,11 +1800,16 @@ class ExpansionDaemon:
             self._last_5m_eval_bucket[sid] = bucket
             sp.last_5m_eval_bucket_iso = bucket_iso
             q = self.md.latest_quote(sp.contract.instrument_key)
-            if q is not None and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
+            q_max_age = (
+                effective_quote_max_age(q)
+                if q is not None
+                else float(cfg.MAX_FEED_AGE_SEC)
+            )
+            if q is not None and q.is_fresh(now, q_max_age):
                 s_bid = (
                     q.bid
                     if q.bid > 0
-                    else (book_price(q, sp.contract, m.OrderSide.SELL, 1) or 0.0)
+                    else (book_price(q, sp.contract, m.OrderSide.SELL, 1, is_exit=True) or 0.0)
                 )
             else:
                 s_bid = sp.last_live_bid if (sp.last_live_bid or 0.0) > 0 else 0.0
@@ -1829,14 +1865,39 @@ class ExpansionDaemon:
             if quote.instrument_key == pos.contract.instrument_key:
                 u_q = self.md.latest_quote(u_key)
                 u_ltp = (
-                    u_q.ltp if u_q and u_q.is_fresh(now, cfg.MAX_FEED_AGE_SEC) else 0.0
+                    u_q.ltp
+                    if u_q and u_q.is_fresh(now, max(float(cfg.MAX_FEED_AGE_SEC), 30.0))
+                    else 0.0
                 )
                 opt_micro = self.md.microstructure(pos.contract.instrument_key, now=now)
-                sized_bid = book_price(quote, pos.contract, m.OrderSide.SELL, pos.lots)
+                prof = cfg.PROFILES[pos.profile_key]
+                qty_mult = 1 if prof.exchange == "MCX_FO" else pos.contract.lot_size
+                top_bid = quote.bid if quote.bid > 0 else quote.ltp
+                top_bid_qty = quote.bid_depth[0].qty if quote.bid_depth else 0
+                sized_bid = book_price(
+                    quote, pos.contract, m.OrderSide.SELL, pos.lots, is_exit=True
+                )
+                u_breached_now = u_ltp > 0 and (
+                    (pos.contract.side == m.Side.CE and u_ltp <= pos.underlying_sl)
+                    or (pos.contract.side == m.Side.PE and u_ltp >= pos.underlying_sl)
+                )
+                air_pocket = bool(
+                    not u_breached_now
+                    and sized_bid is not None
+                    and sized_bid > 0
+                    and quote.bid > 0
+                    and top_bid > pos.current_opt_sl
+                    and top_bid_qty >= qty_mult
+                    and sized_bid < top_bid * 0.85
+                )
+                if air_pocket:
+                    if pos.pending_exit_reason:
+                        self._execute_exit(tid, pos.pending_exit_reason, now)
+                    continue
                 eval_bid = (
                     sized_bid
                     if (sized_bid is not None and sized_bid > 0)
-                    else (quote.bid if quote.bid > 0 else quote.ltp)
+                    else top_bid
                 )
                 tick_rsn = self.positions.on_tick(
                     tid,
@@ -1853,16 +1914,7 @@ class ExpansionDaemon:
                 if not rsn and tick_rsn:
                     if sized_bid is not None and sized_bid > 0:
                         rsn = tick_rsn
-                    elif tick_rsn == "EXIT_UNDERLYING_SL" or (
-                        tick_rsn == "EXIT_OPT_SL"
-                        and exits.is_catastrophic_opt_breach(
-                            eval_bid,
-                            pos.entry_fill,
-                            pos.opt_risk_pts,
-                            u_ltp > 0,
-                            underlying_stale=u_ltp <= 0,
-                        )
-                    ):
+                    elif tick_rsn != "EXIT_RUNG3_TARGET":
                         rsn = tick_rsn
                 if rsn:
                     self._execute_exit(tid, rsn, now)
@@ -1880,10 +1932,12 @@ class ExpansionDaemon:
                     u_q = self.md.latest_quote(u_key)
                     u_ltp_sh = (
                         u_q.ltp
-                        if u_q and u_q.is_fresh(now, cfg.MAX_FEED_AGE_SEC)
+                        if u_q and u_q.is_fresh(now, max(float(cfg.MAX_FEED_AGE_SEC), 30.0))
                         else 0.0
                     )
-                    sized_sh = book_price(quote, sp.contract, m.OrderSide.SELL, 1)
+                    sized_sh = book_price(
+                        quote, sp.contract, m.OrderSide.SELL, 1, is_exit=True
+                    )
                     shadow_bid = (
                         sized_sh
                         if (sized_sh is not None and sized_sh > 0)
@@ -1917,7 +1971,9 @@ class ExpansionDaemon:
                     if pv.contract_key == quote.instrument_key:
                         pv_ukey = self._symbol_to_ukey.get(pv.symbol, "")
                         pv_uq = self.md.latest_quote(pv_ukey)
-                        if pv_uq and pv_uq.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
+                        if pv_uq and pv_uq.is_fresh(
+                            now, max(float(cfg.MAX_FEED_AGE_SEC), 30.0)
+                        ):
                             pv_u_ltp = pv_uq.ltp
                         break
                 pv_micro = self.md.microstructure(quote.instrument_key, now=now)
@@ -1951,14 +2007,20 @@ class ExpansionDaemon:
             return
         u_prof_key, u_sym = self._underlying_map[quote.instrument_key]
         u_prof = cfg.PROFILES[u_prof_key]
-        u_exp = self.resolver.nearest_valid_expiry(
-            u_sym, u_prof.min_dte_trading_days, now.date()
+        u_exp = (
+            self.resolver.resolve_aligned_expiry(
+                u_sym, u_prof.min_dte_trading_days, now.date()
+            )
+            if hasattr(self.resolver, "resolve_aligned_expiry")
+            else self.resolver.nearest_valid_expiry(
+                u_sym, u_prof.min_dte_trading_days, now.date()
+            )
         )
         if u_exp is None or quote.ltp <= 0:
             return
         for opt_side in (m.Side.CE, m.Side.PE):
             for oc in self.resolver.resolve_strike_band(
-                u_sym, quote.ltp, opt_side, u_exp, width=2
+                u_sym, quote.ltp, opt_side, u_exp, width=3
             ):
                 if oc is not None and oc.instrument_key not in self._subscribed_keys:
                     self._subscribed_keys.add(oc.instrument_key)
@@ -1973,8 +2035,14 @@ class ExpansionDaemon:
         now: datetime,
         sub_to_add: List[str],
     ) -> None:
-        exp = self.resolver.nearest_valid_expiry(
-            sym, prof.min_dte_trading_days, now.date()
+        exp = (
+            self.resolver.resolve_aligned_expiry(
+                sym, prof.min_dte_trading_days, now.date()
+            )
+            if hasattr(self.resolver, "resolve_aligned_expiry")
+            else self.resolver.nearest_valid_expiry(
+                sym, prof.min_dte_trading_days, now.date()
+            )
         )
         if exp is None:
             return
@@ -2012,11 +2080,7 @@ class ExpansionDaemon:
             )
             return False
         eff_lots = max(1, int(lots))
-        opt_max_age = (
-            max(float(cfg.MAX_FEED_AGE_SEC), 30.0)
-            if (0 < q.bid <= q.ask and q.bid_depth and q.ask_depth)
-            else float(cfg.MAX_FEED_AGE_SEC)
-        )
+        opt_max_age = effective_quote_max_age(q)
         if q.is_fresh(now, opt_max_age):
             while (
                 eff_lots > 1
@@ -2050,7 +2114,7 @@ class ExpansionDaemon:
                 )
                 return False
         ok_margin, broker_telemetry = self.check_pre_trade_margin_and_greeks(
-            sig, prof, eff_lots, now=now
+            sig, eff_lots, now=now
         )
         if not ok_margin:
             self.strategy._emit(
@@ -2328,12 +2392,24 @@ class ExpansionDaemon:
             and self._mcx_shadow_flattened_day != today_iso
         ):
             mcx_lanes = (m.Lane.MCX_CRUDE, m.Lane.MCX_NATGAS)
+            for tid, pos in list(self.positions.open_positions.items()):
+                if pos.lane in mcx_lanes:
+                    self._execute_exit(
+                        tid,
+                        "EXIT_EOD",
+                        now,
+                        force_mark=True,
+                    )
             n_mcx = sum(
-                self.shadow_lab.flatten_all("EXIT_EOD", self.md, now, lane_filter=ln)
+                self.shadow_lab.flatten_all(
+                    "EXIT_EOD", self.md, now, lane_filter=ln, force_mark=True
+                )
                 for ln in mcx_lanes
             )
             n_mcx_pv = sum(
-                self.shadow.flatten_all("EXIT_EOD", self.md, now, lane_filter=ln)
+                self.shadow.flatten_all(
+                    "EXIT_EOD", self.md, now, lane_filter=ln, force_mark=True
+                )
                 for ln in mcx_lanes
             )
             self._mcx_shadow_flattened_day = today_iso

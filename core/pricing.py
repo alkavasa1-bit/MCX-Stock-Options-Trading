@@ -82,9 +82,20 @@ def upstox_order_quantity(exchange: str, lots: int, lot_size: int) -> int:
 
 
 def book_price(
-    quote: m.Quote, contract: m.Contract, side: m.OrderSide, lots: int
+    quote: m.Quote,
+    contract: m.Contract,
+    side: m.OrderSide,
+    lots: int,
+    *,
+    is_exit: bool = False,
 ) -> Optional[float]:
-    """Volume-weighted displayed price for a whole order, before slippage."""
+    """Volume-weighted displayed price for a whole order, before slippage.
+
+    For entries (`is_exit=False`), enforces MAX_CHASE_TICKS and returns None if full
+    size is unavailable within the chase band. For exits (`is_exit=True`), walks all
+    displayed depth levels without the chase cap and fills any residual size at the
+    worst displayed level (or top quote) so stop/rung exits never stall on thin books.
+    """
     buying = side == m.OrderSide.BUY
     if quote.instrument_key != contract.instrument_key or (
         quote.ask > 0 and quote.bid > quote.ask
@@ -95,42 +106,68 @@ def book_price(
     remaining = quantity
     value = 0.0
     ref_px = quote.ask if buying else quote.bid
+    last_px = 0.0
     for level in levels[:5]:
         if level.price <= 0 or level.qty <= 0:
             continue
+        if (
+            is_exit
+            and (not buying)
+            and (
+                level.price <= cfg.MICRO_STUB_ABS_PX
+                or (ref_px > 0 and level.price < ref_px * 0.50 and last_px > 0)
+            )
+        ):
+            break
         if ref_px <= 0:
             ref_px = level.price
-        if (
-            buying
-            and ref_px > 0
-            and level.price > ref_px + cfg.MAX_CHASE_TICKS * contract.tick_size
-        ):
-            break
-        if (
-            (not buying)
-            and ref_px > 0
-            and level.price < ref_px - cfg.MAX_CHASE_TICKS * contract.tick_size
-        ):
-            break
+        if not is_exit:
+            if (
+                buying
+                and ref_px > 0
+                and level.price > ref_px + cfg.MAX_CHASE_TICKS * contract.tick_size
+            ):
+                break
+            if (
+                (not buying)
+                and ref_px > 0
+                and level.price < ref_px - cfg.MAX_CHASE_TICKS * contract.tick_size
+            ):
+                break
+        last_px = level.price
         taken = min(remaining, level.qty)
         value += taken * level.price
         remaining -= taken
         if not remaining:
             return value / quantity
+    if is_exit:
+        fallback_px = last_px if last_px > 0 else ref_px
+        if fallback_px > 0:
+            value += remaining * fallback_px
+            return value / quantity
     return None
+
+
+def effective_quote_max_age(quote: m.Quote) -> float:
+    """Single source of truth for quote staleness tolerance.
+
+    Options with an active two-way order book (valid bid <= ask with populated depth)
+    are allowed up to 30s between ticks; thin/one-sided quotes use strict MAX_FEED_AGE_SEC.
+    """
+    has_two_way_book = bool(
+        0 < quote.bid <= quote.ask and quote.bid_depth and quote.ask_depth
+    )
+    return (
+        max(float(cfg.MAX_FEED_AGE_SEC), 30.0)
+        if has_two_way_book
+        else float(cfg.MAX_FEED_AGE_SEC)
+    )
 
 
 def shadow_entry_price(
     profile: cfg.AssetProfile, contract: m.Contract, quote: m.Quote, now: datetime
 ) -> Optional[float]:
-    has_two_way_book = bool(
-        0 < quote.bid <= quote.ask and quote.bid_depth and quote.ask_depth
-    )
-    max_age = (
-        max(float(cfg.MAX_FEED_AGE_SEC), 30.0)
-        if has_two_way_book
-        else float(cfg.MAX_FEED_AGE_SEC)
-    )
+    max_age = effective_quote_max_age(quote)
     if (
         not quote.is_fresh(now, max_age)
         or quote.ask < profile.min_premium

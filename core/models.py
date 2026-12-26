@@ -1,4 +1,4 @@
-"""Shared immutable dataclasses and active state enums (v4.4)."""
+"""Shared immutable dataclasses and active state enums (v4.7)."""
 
 from __future__ import annotations
 

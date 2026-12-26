@@ -1,6 +1,5 @@
 """Upstox V3 WebSocket client with 401/403 token-expiry detection, unsub, queue
-protection
-& health telemetry (v4.0).
+protection & health telemetry (v4.7).
 """
 
 from __future__ import annotations
@@ -19,7 +18,7 @@ import urllib.error
 
 from core.clock import IST, now_ist, seconds_until_token_expiry
 from core import config as cfg
-from core.io_utils import BROWSER_USER_AGENT, https_request, https_urlopen
+from core.io_utils import https_request, https_urlopen
 from core import models as m
 
 log = logging.getLogger("expansion.v3_feed")
@@ -69,10 +68,9 @@ _DEFAULT_READ_ACCESS_TOKEN_READONLY = read_access_token_readonly
 
 
 def _load_pb2_readonly():
-    """Loads Upstox MarketDataFeed_pb2.py from feed/ first, falling back to Core Files."""
+    """Loads local Upstox MarketDataFeed_pb2.py strictly from feed/."""
     candidates = [
         Path(__file__).resolve().parent / "MarketDataFeed_pb2.py",
-        cfg.TITANIUM_CORE_DIR / "Core Files" / "MarketDataFeed_pb2.py",
     ]
     pb_path = next((p for p in candidates if p.is_file()), None)
     if pb_path is None:
@@ -151,19 +149,22 @@ class UpstoxV3FeedClient:
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/json",
-                "User-Agent": BROWSER_USER_AGENT,
+                "User-Agent": cfg.HTTP_USER_AGENT,
             },
         )
         try:
             with https_urlopen(req, timeout=15) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            if exc.code in (401, 403):
-                raise TokenExpiredError(
-                    f"Upstox WS auth rejected (HTTP {exc.code}): access token expired "
-                    "or invalid"
-                ) from exc
-            raise
+            try:
+                if exc.code in (401, 403):
+                    raise TokenExpiredError(
+                        f"Upstox WS auth rejected (HTTP {exc.code}): access token expired "
+                        "or invalid"
+                    ) from exc
+                raise
+            finally:
+                exc.close()
         data_obj = (
             payload.get("data")
             if isinstance(payload, dict) and isinstance(payload.get("data"), dict)
@@ -403,8 +404,9 @@ class UpstoxV3FeedClient:
         if not holder.HasField("optionGreeks"):
             return None, None, None, None
         g = holder.optionGreeks
+        raw_delta = float(g.delta)
         return (
-            float(g.delta),
+            raw_delta if raw_delta != 0.0 else None,
             float(getattr(g, "gamma", 0.0) or 0.0),
             float(getattr(g, "theta", 0.0) or 0.0),
             float(getattr(g, "vega", 0.0) or 0.0),
@@ -672,10 +674,6 @@ class UpstoxV3FeedClient:
             last_frame_mono = time.monotonic()
             if isinstance(raw, bytes):
                 for quote in self.decode_protobuf_frame(raw):
-                    if (not quote.is_snapshot) and (
-                        self.last_tick_ts is None or quote.ts > self.last_tick_ts
-                    ):
-                        self.last_tick_ts = quote.ts
                     self._enqueue_quote(quote)
         return connected_since, backoff
 

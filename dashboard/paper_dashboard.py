@@ -1,5 +1,5 @@
 """Local 6-Tab Interactive Decision-Cockpit Paper Trading Dashboard on 127.0.0.1:8501
-(v4.4).
+(v4.7).
 """
 
 from __future__ import annotations
@@ -507,7 +507,7 @@ def _load_open_positions_from_file(rdir: Path) -> List[Dict[str, Any]]:
                         else (
                             cfg.PROFILES[prof_key].opt_stop_confirm_ticks
                             if prof_key in cfg.PROFILES
-                            else 3
+                            else 1
                         )
                     ),
                     "peak_bid": pos.peak_bid,
@@ -716,9 +716,6 @@ def _accumulate_shadow_variants(
     base_v = variants.get("V0_BASELINE") or {}
     base_valid = base_v.get("exit_reason") not in _invalid_reasons
     base_net = float(base_v.get("net_pnl_inr", 0.0)) if base_valid else 0.0
-    v1_v = variants.get("V1_CLASSIC_3RUNG") or {}
-    v1_valid = v1_v.get("exit_reason") not in _invalid_reasons
-    v1_net = float(v1_v.get("net_pnl_inr", 0.0)) if v1_valid else base_net
     for vid, vdata in variants.items():
         if active_vids is not None and vid not in active_vids:
             continue
@@ -726,16 +723,16 @@ def _accumulate_shadow_variants(
         if rsn == "TRACKING_POST_EXIT":
             buckets["tracking"][vid] = buckets["tracking"].get(vid, 0) + 1
             continue
-        if rsn in ("MARK_AT_BASE_EXIT", "NO_TICK_TRAIL"):
+        if rsn in ("MARK_AT_BASE_EXIT", "NO_TICK_TRAIL") or rsn is None:
+            buckets["censored"][vid] = buckets["censored"].get(vid, 0) + 1
+            continue
+        if vid != "V0_BASELINE" and not base_valid:
             buckets["censored"][vid] = buckets["censored"].get(vid, 0) + 1
             continue
         net = float(vdata.get("net_pnl_inr", 0.0))
-        paired_ref = (
-            base_net if vid in ("V0_BASELINE", "V1_CLASSIC_3RUNG") else v1_net
-        )
         buckets["totals"][vid] = buckets["totals"].get(vid, 0.0) + net
         buckets["paired_base_totals"][vid] = (
-            buckets["paired_base_totals"].get(vid, 0.0) + paired_ref
+            buckets["paired_base_totals"].get(vid, 0.0) + base_net
         )
         buckets["counts"][vid] = buckets["counts"].get(vid, 0) + 1
         if net > 0:
@@ -807,14 +804,18 @@ def _build_shadow_race_specs() -> List[Tuple[str, str, str, bool]]:
             if abs(r3_nse - r3_crude) < 1e-6
             else f"{r3_nse:.1f}R/{r3_crude:.1f}R"
         )
-        base_desc = f"8-Rung Ladder · 0.3R(-0.30) → 0.5R(-0.10) → {r3_lbl} Target"
+        base_desc = f"R0.3(-0.30) → R1 → R2 → {r3_lbl} Target"
     else:
+        g1_max = float(getattr(nse_p, "post_rung2_trail_max_inr", 0.0) or 0.0)
         r3_lbl = (
             f"{r3_nse:.1f}R"
             if abs(r3_nse - r3_crude) < 1e-6
             else f"{r3_nse:.1f}R/{r3_crude:.1f}R"
         )
-        base_desc = f"R1 → R2 · {trail_r:.2f}R trail · R3 {r3_lbl}"
+        if g1_max > 0.0:
+            base_desc = f"R0.3(-0.30) → R2 + min({trail_r:.2f}R/₹{g1_max:,.0f}) · R3 {r3_lbl}"
+        else:
+            base_desc = f"R1 → R2 · {trail_r:.2f}R trail · R3 {r3_lbl}"
     specs: List[Tuple[str, str, str, bool]] = [
         (
             "V0_BASELINE",
@@ -843,8 +844,6 @@ def _build_shadow_race_specs() -> List[Tuple[str, str, str, bool]]:
         specs.append((vid, lbl, desc, False))
     return specs
 
-
-_SHADOW_RACE_SPECS: List[Tuple[str, str, str, bool]] = _build_shadow_race_specs()
 
 
 def _empty_shadow_buckets() -> Dict[str, Dict[str, Any]]:
@@ -1182,7 +1181,7 @@ def _compute_capital_summary(
     return {
         "base_capital": base_capital,
         "account_max_daily_loss_pct": round(
-            float(getattr(cfg, "ACCOUNT_MAX_DAILY_LOSS_PCT", 0.08)) * 100.0, 2
+            float(cfg.ACCOUNT_MAX_DAILY_LOSS_PCT) * 100.0, 2
         ),
         "account_max_daily_loss_rs": round(max_acct_loss, 2),
         "account_loss_remaining_rs": account_loss_remaining_rs,
@@ -1299,6 +1298,7 @@ _EDITABLE_PROFILE_KEYS = {
     "rung275_arm_r": float,
     "rung275_floor_r": float,
     "post_rung2_trail_r": float,
+    "post_rung2_trail_max_inr": float,
     "rung3_target_r": float,
     "opt_stop_confirm_ticks": int,
 }
@@ -1610,7 +1610,10 @@ def _get_quant_brief_status(rdir: Path) -> Dict[str, Any]:
 
 
 _SETUP_HUMAN_PY = {
-    "OFI_IGNITION": "Order-Flow Ignition",
+    "US_RANGE_BO": "US Range Breakout",
+    "SWEEP_VWAP_TRAP": "Sweep VWAP Trap",
+    "ORB_5M": "5m Opening Range Breakout",
+    "NR_SQUEEZE_BO": "NR Squeeze Breakout",
     "DONCHIAN_5M": "5m Breakout",
     "DONCHIAN_15M": "15m Breakout",
     "PDHL_5M": "Prior Day High/Low",
@@ -2714,7 +2717,6 @@ def _build_profiles_summary() -> List[Dict[str, Any]]:
                 "max_lots_cap": p.max_lots_cap,
                 "max_concurrent": p.max_concurrent,
                 "max_daily_trades": p.max_daily_trades,
-                "max_trade_risk_rs": round(p.max_trade_risk_rs, 0),
                 "max_daily_loss_rs": round(p.max_daily_loss_rs, 0),
                 "min_vol_ratio": p.min_vol_ratio,
                 "adx_min": p.adx_min,
@@ -2723,11 +2725,12 @@ def _build_profiles_summary() -> List[Dict[str, Any]]:
                 "max_opt_risk_pct": p.max_opt_risk_pct,
                 "exit_mode": "CLASSIC_3RUNG",
                 "rung03_arm_r": p.rung03_arm_r,
-            "rung05_arm_r": p.rung05_arm_r,
+                "rung05_arm_r": p.rung05_arm_r,
                 "stage1_r": p.rung1_arm_r,
                 "rung15_arm_r": p.rung15_arm_r,
                 "stage2_r": p.rung2_arm_r,
                 "post_rung2_trail_r": p.post_rung2_trail_r,
+                "post_rung2_trail_max_inr": p.post_rung2_trail_max_inr,
                 "hard_target_r": p.rung3_target_r,
                 "open_sl_confirm_ticks": p.opt_stop_confirm_ticks,
                 "profit_lock_confirm_ticks": cfg.PROFIT_LOCK_CONFIRM_TICKS,

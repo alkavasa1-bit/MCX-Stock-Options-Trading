@@ -1,4 +1,4 @@
-/* Interactive 6-Tab Paper Desk Dashboard Controller (v4.1 — Linear/Raycast UX, Zero Charts/Bars/Emojis) */
+/* Interactive 6-Tab Paper Desk Dashboard Controller (v4.7 — Linear/Raycast UX, Zero Charts/Bars/Emojis) */
 (() => {
   "use strict";
 
@@ -17,7 +17,10 @@
   };
 
   const SETUP_LABELS = {
-    OFI_IGNITION: "Order-Flow Ignition",
+    US_RANGE_BO: "US Range Breakout",
+    SWEEP_VWAP_TRAP: "Sweep VWAP Trap",
+    ORB_5M: "5m Opening Range Breakout",
+    NR_SQUEEZE_BO: "NR Squeeze Breakout",
     DONCHIAN_5M: "5m Breakout",
     DONCHIAN_15M: "15m Breakout",
     PDHL_5M: "Prior Day High/Low",
@@ -663,11 +666,14 @@
     }
 
     // Loss Cap Pill (Pure Typography)
-    const maxLoss = Number(cap.account_max_daily_loss_rs || 9000);
+    const hasMaxLoss = cap.account_max_daily_loss_rs != null && Number(cap.account_max_daily_loss_rs) > 0;
+    const maxLoss = hasMaxLoss ? Number(cap.account_max_daily_loss_rs) : 0;
     const usedPct = Number(cap.account_loss_used_pct || 0);
-    const lossUsed = Math.max(0, maxLoss - Number(cap.account_loss_remaining_rs ?? maxLoss));
+    const lossUsed = hasMaxLoss ? Math.max(0, maxLoss - Number(cap.account_loss_remaining_rs ?? maxLoss)) : 0;
     const lcPill = $("lossCapPill");
-    lcPill.textContent = `Loss Cap: ${fmtInr(lossUsed)} / ${fmtInr(maxLoss)} (${Math.round(usedPct)}%)`;
+    lcPill.textContent = hasMaxLoss
+      ? `Loss Cap: ${fmtInr(lossUsed)} / ${fmtInr(maxLoss)} (${Math.round(usedPct)}%)`
+      : "Loss Cap: —";
     lcPill.className = usedPct >= 75 ? "pill pill-red" : usedPct >= 40 ? "pill pill-amber" : "pill pill-muted";
 
     // Code changed banner
@@ -695,8 +701,8 @@
     setHtmlIfChanged($("tickerStrip"), tickerHtml);
 
     // Tab 1 Spatial Glass Hero + Tactile Numeric Control Rail
-    $("kpiCapital").textContent = fmtInr(cap.current_capital || 150000);
-    $("kpiCapitalSub").textContent = `Start today: ${fmtInr(cap.starting_capital || 150000)}`;
+    $("kpiCapital").textContent = cap.current_capital != null ? fmtInr(cap.current_capital) : "—";
+    $("kpiCapitalSub").textContent = `Start today: ${cap.starting_capital != null ? fmtInr(cap.starting_capital) : "—"}`;
 
     const todayPnl = Number(cap.today_realised_pnl || 0);
     $("kpiTodayPnl").textContent = fmtInr(todayPnl, true);
@@ -722,10 +728,11 @@
     const ddVal = Math.abs(todayDd);
     $("kpiTodayDd").textContent = ddVal > 0 ? `-${fmtInr(ddVal)}` : "₹0";
     $("kpiTodayDd").className = ddVal > 0 ? "neg" : "muted";
-    $("kpiMonthStart").textContent = fmtInr(cap.monthly_starting_capital ?? cap.month_start_capital ?? cap.base_capital ?? 150000);
+    const monthStartVal = cap.monthly_starting_capital ?? cap.month_start_capital ?? cap.base_capital;
+    $("kpiMonthStart").textContent = monthStartVal != null ? fmtInr(monthStartVal) : "—";
 
     const depAmt = Number(cap.deployed || 0);
-    const curCapAmt = Number(cap.current_capital || 150000);
+    const curCapAmt = Number(cap.current_capital || 0);
     const depPctNow = curCapAmt > 0 ? (depAmt / curCapAmt) * 100 : 0;
     $("kpiMargin").textContent = fmtInr(depAmt);
     $("kpiMarginSub").textContent = `Free: ${fmtInr(cap.free || 0)} · Peak: ${fmtNum(cap.peak_deployed_pct || 0, 1)}%`;
@@ -779,7 +786,7 @@
     const sc = cap.session_capital_by_lane || {};
     const fmtK = (v) => (v > 0 ? `₹${Math.round(Number(v) / 1000)}k` : "₹0");
     $("kpiPoolSplit").textContent = cap.session_pool_display || `${fmtK(sc.MCX_CRUDE)} · ${fmtK(sc.MCX_NATGAS)} · ${fmtK(sc.NSE_STOCKS)}`;
-    $("kpiPoolSplitSub").textContent = cap.session_pool_sub || "Shared ₹1,50,000 pool";
+    $("kpiPoolSplitSub").textContent = cap.session_pool_sub || "Shared capital pool";
 
     const liveBadge = $("badgeLive");
     liveBadge.textContent = String(openPos.length);
@@ -2854,7 +2861,7 @@
       const isLaneScoped = Boolean(promScope);
       const govSt = auditRow ? String(auditRow.gov_status || "") : "";
       const shouldSwitch = auditRow
-        ? ["PROMOTE_READY", "DEMOTE_READY", "REVERT_RECOMMENDED"].includes(govSt)
+        ? ["PROMOTE_READY", "DEMOTE_CANDIDATE", "REVERT_RECOMMENDED"].includes(govSt)
         : (mode === "SHADOW" && net < 0) || (mode === "LIVE" && net > 0);
       const targetMode = shouldSwitch ? (mode === "LIVE" ? "SHADOW" : "LIVE") : mode;
       const fieldKey = isLaneScoped ? `${promScope}:${fn}` : fn;
@@ -2911,7 +2918,7 @@
           const cnt = Number(row.trades || 0);
           const pillCls = toneToPill[row.gov_tone] || "pill-muted";
           const verdictHtml = `<span class="pill ${pillCls}">${esc(row.gov_label || "Collecting")}</span>`;
-          const canBeatLive = ["PROMOTE_READY", "DEMOTE_READY", "REVERT_RECOMMENDED"].includes(row.gov_status);
+          const canBeatLive = ["PROMOTE_READY", "DEMOTE_CANDIDATE", "REVERT_RECOMMENDED"].includes(row.gov_status);
           const beatFilterBtn = canBeatLive
             ? `<button type="button" class="beat-live-btn" data-shadow-focus-filter="${esc(fn)}" data-shadow-mode="${esc(mode)}" data-shadow-net="${esc(net)}" data-shadow-trades="${esc(cnt)}" title="Open this filter in Settings">Beat Live +${fmtInr(Math.abs(net))} →</button>`
             : "";
@@ -3434,6 +3441,10 @@
   }
 
   const QB_HUMAN_TOKENS = {
+    US_RANGE_BO: "US Range Breakout",
+    SWEEP_VWAP_TRAP: "Sweep VWAP Trap",
+    ORB_5M: "5m Opening Range Breakout",
+    NR_SQUEEZE_BO: "NR Squeeze Breakout",
     DONCHIAN_5M: "5m Breakout",
     DONCHIAN_15M: "15m Breakout",
     PDHL_5M: "Prior Day High/Low",
@@ -3468,7 +3479,7 @@
     EXIT_PROFIT_TARGET: "Profit Target",
     EXIT_PROFIT_LOCK: "Profit Lock",
     V0_BASELINE: "V0 Active",
-    V1_CLASSIC_3RUNG: "V1 Classic 3-Rung",
+    V1_CLASSIC_3RUNG: "V1 No Negative Shields (R0.3/R0.5 Off)",
     V2_INR_GEAR1_TRAIL: "V2 Gear 1 Runner Trail (min 0.35R / ₹1k)",
     V3_INR_GEAR2_STEP500: "V3 Gear 2 Big-Winner Step (₹500 Ratchet)",
     RISK_CONSEC_LOSS_PAUSE: "Consecutive Loss Pause",
@@ -4424,10 +4435,11 @@
     ACCOUNT_CAPITAL_RS: "Account Capital (₹)",
     ACCOUNT_MAX_DAILY_LOSS_PCT: "Account Max Daily Loss (% of Rolling Capital)",
     ACCOUNT_MAX_DAILY_LOSS_RS: "Account Max Daily Loss (₹)",
-    MCX_CRUDE_MORNING_CAP_RS: "Crude Morning Cap (₹)",
-    MCX_NATGAS_MORNING_CAP_RS: "NatGas Morning Cap (₹)",
     PROFIT_LOCK_CONFIRM_TICKS: "Profit-Lock Confirm Ticks",
     OPT_STOP_DEEP_BREACH_R: "Deep SL Bypass (R)",
+    MAX_FRICTION_SPREAD_R: "Max Friction Spread (R)",
+    MAX_FRICTION_FEE_R: "Max Friction Fee (R)",
+    MAX_FRICTION_TOTAL_R: "Max Friction Total (R)",
     SHADOW_GHOST_LAB_ENABLED: "Filter Impact Tracker",
   };
 
@@ -4808,8 +4820,6 @@
         other.push(`FILTER[${inp.dataset.wbFilter}] ${diffTxt}`);
       } else if (inp.dataset.wbScalar) {
         other.push(`${inp.dataset.wbScalar} ${diffTxt}`);
-      } else if (inp.dataset.wbTarget) {
-        other.push(`TARGET[${inp.dataset.wbTarget}] ${diffTxt}`);
       }
     });
     const parts = [];
@@ -4898,11 +4908,9 @@
       const scEntries = Object.entries(p.scalars || {});
       const fltEntries = Object.entries(p.filter_action || {});
       const profEntries = Object.entries(p.profiles || {});
-      const tgtEntries = Object.entries(p.symbol_hard_target_pts || {});
       if ($("wbGlobalCount")) $("wbGlobalCount").textContent = `${scEntries.length} fields`;
       if ($("wbFiltersCount")) $("wbFiltersCount").textContent = `${fltEntries.length} filters`;
       if ($("wbProfilesCount")) $("wbProfilesCount").textContent = `${profEntries.length} lanes`;
-      if ($("wbTargetsCount")) $("wbTargetsCount").textContent = `${tgtEntries.length} stocks`;
 
       $("wbScalarsGrid").innerHTML = scEntries
         .map(([k, v]) => {
@@ -4988,9 +4996,6 @@
         </div>`
         )
         .join("");
-
-      const wbTargetsBlock = $("wb-targets");
-      if (wbTargetsBlock) wbTargetsBlock.classList.add("hidden");
 
       bindWorkbenchDirtyTracking();
 

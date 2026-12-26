@@ -1,10 +1,10 @@
 """4-variant counterfactual shadow evaluator powered by shared execution/exits.py math
-(v4.4 Post-Exit Continuation).
+(v4.7 Post-Exit Continuation).
 """
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 import json
 import logging
@@ -20,7 +20,12 @@ from core.io_utils import (
     get_path_lock,
 )
 from core import models as m
-from core.pricing import book_price, compute_order_charges, round_to_tick
+from core.pricing import (
+    book_price,
+    compute_order_charges,
+    effective_quote_max_age,
+    round_to_tick,
+)
 from execution import exits
 
 log = logging.getLogger("shadow.evaluator")
@@ -56,8 +61,6 @@ class _PendingExitVariant:
     last_live: Optional[float]
     active_rung: int = 0
     sl_breach_ticks: int = 0
-    floor_px: float = 0.0
-    tgt_px: float = 0.0
     side: str = ""
     underlying_sl: float = 0.0
     underlying_entry: float = 0.0
@@ -70,6 +73,8 @@ class _PendingExitVariant:
     exit_stage: str = "OPEN_RISK"
     ofi_shield_armed: bool = False
     mfe_r: float = 0.0
+    gear1_active: bool = False
+    gear2_active: bool = False
 
     @property
     def current_opt_sl(self) -> float:
@@ -151,7 +156,6 @@ class _PendingExitVariant:
         return (
             self.active_rung >= 1
             or self.ofi_shield_armed
-            or self.floor_px > self.cur_sl
             or (self.entry_fill > 0.0 and self.cur_sl >= self.entry_fill)
         )
 
@@ -182,7 +186,14 @@ class _PendingExitVariant:
         if isinstance(prof_ovs, dict) and prof_ovs:
             profile = replace(profile, **prof_ovs)
         scalar_ovs: Dict[str, Any] = {}
-        for k in ("rung3_target_r", "post_rung2_trail_r"):
+        for k in (
+            "rung03_arm_r",
+            "rung03_floor_r",
+            "rung05_arm_r",
+            "rung05_floor_r",
+            "rung3_target_r",
+            "post_rung2_trail_r",
+        ):
             if k in self.vspec and self.vspec[k] is not None:
                 scalar_ovs[k] = float(self.vspec[k])
         if scalar_ovs:
@@ -190,6 +201,7 @@ class _PendingExitVariant:
         prev_b, conf_pk = self._update_confirmed_peak(bid)
         eval_bid = conf_pk if conf_pk > 0 else self.peak
         prev_rung = self.active_rung
+        prev_sl = self.cur_sl
         stage, self.cur_sl, self.active_rung, r3_exit = exits.evaluate_classic_three_rung(
             self.entry_fill,
             self.peak,
@@ -202,9 +214,12 @@ class _PendingExitVariant:
             self.active_rung,
             target_bid=bid,
             cost_slip_pts=self.cost_slip_pts,
+            units=0 if float(self.vspec.get("post_rung2_trail_max_inr", 0.0) or 0.0) > 0.0 else self.units,
         )
-        ofi_stages = ("STAGE1_OFI_SHIELD", "STAGE1_OFI_TRAIL", "STAGE2_OFI_LOCK")
-        if self.exit_stage not in ofi_stages or self.active_rung > prev_rung or r3_exit:
+        if self.cur_sl > prev_sl:
+            self.gear1_active = False
+            self.gear2_active = False
+        if self.exit_stage != "STAGE2_OFI_LOCK" or self.active_rung > prev_rung or r3_exit:
             self.exit_stage = stage
         r15_arm = float(self.vspec.get("rung15_arm_r", 0.0) or 0.0)
         r15_floor = float(self.vspec.get("rung15_floor_r", 0.0) or 0.0)
@@ -220,10 +235,11 @@ class _PendingExitVariant:
                 r15_sl = round_to_tick(self.entry_fill + lock15, tick)
                 if r15_sl > self.cur_sl:
                     self.cur_sl = r15_sl
+                    self.gear1_active = False
+                    self.gear2_active = False
                 if self.active_rung < 1:
                     self.active_rung = 1
 
-        gear1_active = False
         gear1_max_inr = float(self.vspec.get("post_rung2_trail_max_inr", 0.0) or 0.0)
         if (
             self.active_rung >= 2
@@ -238,19 +254,18 @@ class _PendingExitVariant:
             g1_sl = round_to_tick(self.peak - g1_dist_pts, tick)
             if g1_sl > self.cur_sl:
                 self.cur_sl = g1_sl
-            if g1_sl >= self.cur_sl - 1e-6:
-                gear1_active = True
+                self.gear1_active = True
+                self.gear2_active = False
 
-        gear2_active = False
         bw_step_inr = float(self.vspec.get("big_winner_step_inr", 0.0) or 0.0)
         if bw_step_inr > 0.0 and self.units > 0 and self.r_pts > 0.0:
             peak_gain_inr = (self.peak - self.entry_fill) * float(self.units)
             mfe_r = (self.peak - self.entry_fill) / self.r_pts
             bw_arm_inr = float(self.vspec.get("big_winner_arm_inr", 0.0) or 0.0)
             bw_arm_r = float(self.vspec.get("big_winner_arm_r", 0.0) or 0.0)
-            if (bw_arm_inr > 0.0 and peak_gain_inr >= bw_arm_inr) or (
-                bw_arm_r > 0.0 and mfe_r >= bw_arm_r
-            ):
+            arm_inr_ok = (bw_arm_inr <= 0.0) or (peak_gain_inr >= bw_arm_inr)
+            arm_r_ok = (bw_arm_r <= 0.0) or (mfe_r >= bw_arm_r)
+            if (bw_arm_inr > 0.0 or bw_arm_r > 0.0) and arm_inr_ok and arm_r_ok:
                 step_floor_inr = (
                     int(peak_gain_inr // bw_step_inr) * bw_step_inr
                 ) - bw_step_inr
@@ -266,17 +281,15 @@ class _PendingExitVariant:
                 )
                 if g2_sl > self.cur_sl:
                     self.cur_sl = g2_sl
-                if g2_sl >= self.cur_sl - 1e-6:
-                    gear2_active = True
-                if self.active_rung < 2:
-                    self.active_rung = 2
+                    self.gear2_active = True
+                    self.gear1_active = False
 
         if r3_exit is not None:
             exit_px = max(
                 tick, round_to_tick(bid - profile.exit_slip_ticks * tick, tick)
             )
             return (exit_px, ts_iso, r3_exit)
-        if opt_micro is not None and (self.active_rung >= 1 or self.mfe_r >= 0.45):
+        if opt_micro is not None and self.active_rung >= 2 and self.mfe_r >= float(getattr(cfg, "OFI_EXIT_MIN_MFE_R", 2.50)):
             exits.apply_dynamic_ofi_floor_to_pos(self, opt_micro, self.be_buf_pts, bid)
         if self._check_stop(
             bid,
@@ -286,20 +299,18 @@ class _PendingExitVariant:
             underlying_ltp=underlying_ltp,
         ):
             exit_px = max(tick, round(bid - profile.exit_slip_ticks * tick, 4))
-            if gear2_active:
+            if self.gear2_active:
                 exit_rsn = "EXIT_GEAR2_STEP_FLOOR"
-            elif gear1_active:
+            elif self.gear1_active:
                 exit_rsn = "EXIT_GEAR1_TRAIL_FLOOR"
             elif self.active_rung == 0:
-                if self.ofi_shield_armed:
-                    exit_rsn = "EXIT_OFI_SHIELD"
-                elif self.is_profit_locked() or self.exit_stage == "RUNG_05":
+                if self.is_profit_locked() or self.exit_stage == "RUNG_05":
                     exit_rsn = "EXIT_RUNG05_FLOOR"
                 elif self.exit_stage == "RUNG_03":
                     exit_rsn = "EXIT_RUNG03_FLOOR"
                 else:
                     exit_rsn = "EXIT_OPT_SL"
-            elif self.exit_stage in ("STAGE2_OFI_LOCK", "STAGE1_OFI_TRAIL"):
+            elif self.exit_stage == "STAGE2_OFI_LOCK":
                 exit_rsn = "EXIT_OFI_PROFIT_LOCK"
             elif self.active_rung == 1 and (r15_active or self.exit_stage == "RUNG_15"):
                 exit_rsn = "EXIT_RUNG15_FLOOR"
@@ -503,7 +514,6 @@ class ShadowEvaluator:
             cur_sl=cur_sl,
             peak=trade.entry_fill,
             last_live=trade.entry_fill,
-            tgt_px=0.0,
             side=trade.side.value,
             underlying_sl=float(trade.underlying_sl or 0.0),
             underlying_entry=float(trade.underlying_entry or 0.0),
@@ -552,8 +562,8 @@ class ShadowEvaluator:
                     exited = tracker.step_5m_bar_close(bid, ts_iso)
                     if exited is not None:
                         break
-            except Exception:
-                pass
+            except (ValueError, TypeError) as exc:
+                log.debug("Invalid tick timestamp %r during replay: %s", ts_iso, exc)
             exited = tracker.step_tick(bid, ts_iso, underlying_ltp=float(u_ltp or 0.0))
             if exited is not None:
                 break
@@ -639,6 +649,26 @@ class ShadowEvaluator:
             pv.contract_key == instrument_key for pv in self.pending_variants.values()
         )
 
+    @staticmethod
+    def _sized_exit_bid(
+        pv: _PendingExitVariant, quote: m.Quote, now: datetime
+    ) -> Optional[float]:
+        if pv.lots <= 0 or pv.lot_size <= 0:
+            return None
+        stub_c = m.Contract(
+            symbol=pv.symbol,
+            exchange=pv.exchange,
+            instrument_key=pv.contract_key,
+            trading_symbol=pv.symbol,
+            side=m.Side(pv.side) if pv.side in ("CE", "PE") else m.Side.CE,
+            strike=0.0,
+            expiry=now.date(),
+            lot_size=pv.lot_size,
+            tick_size=pv.tick_size,
+        )
+        sized = book_price(quote, stub_c, m.OrderSide.SELL, pv.lots, is_exit=True)
+        return sized if (sized is not None and sized > 0) else None
+
     def on_tick(
         self,
         instrument_key: str,
@@ -670,20 +700,9 @@ class ShadowEvaluator:
             if pv is None or pv.contract_key != instrument_key:
                 continue
             eff_bid = bid
-            if quote is not None and pv.lots > 0 and pv.lot_size > 0:
-                stub_c = m.Contract(
-                    symbol=pv.symbol,
-                    exchange=pv.exchange,
-                    instrument_key=pv.contract_key,
-                    trading_symbol=pv.symbol,
-                    side=m.Side(pv.side) if pv.side in ("CE", "PE") else m.Side.CE,
-                    strike=0.0,
-                    expiry=now.date(),
-                    lot_size=pv.lot_size,
-                    tick_size=pv.tick_size,
-                )
-                sized = book_price(quote, stub_c, m.OrderSide.SELL, pv.lots)
-                if sized is not None and sized > 0:
+            if quote is not None:
+                sized = self._sized_exit_bid(pv, quote, now)
+                if sized is not None:
                     eff_bid = sized
             exited = pv.step_tick(
                 eff_bid, ts_iso, underlying_ltp=underlying_ltp, opt_micro=opt_micro
@@ -728,13 +747,19 @@ class ShadowEvaluator:
                     entry_dt = datetime.fromisoformat(pv.entry_ts_iso)
                     if bucket <= entry_dt or (now - entry_dt).total_seconds() < 240.0:
                         continue
-                except Exception:
-                    pass
+                except ValueError as exc:
+                    log.debug("Invalid entry_ts_iso %r: %s", pv.entry_ts_iso, exc)
             pv.last_5m_eval_bucket_iso = bucket_iso
             changed = True
             q = md.latest_quote(pv.contract_key) if md is not None else None
-            if q is not None and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC) and q.bid > 0:
-                live_bid = q.bid
+            q_max_age = (
+                effective_quote_max_age(q)
+                if q is not None
+                else float(cfg.MAX_FEED_AGE_SEC)
+            )
+            if q is not None and q.is_fresh(now, q_max_age) and q.bid > 0:
+                sized = self._sized_exit_bid(pv, q, now)
+                live_bid = sized if sized is not None else q.bid
             else:
                 live_bid = pv.last_live if (pv.last_live or 0.0) > 0 else 0.0
             holding_trend, u_ofi_z = False, None
@@ -801,7 +826,7 @@ class ShadowEvaluator:
                     pv.u_sl_breach_ticks = 0
             if triggered:
                 q = md.latest_quote(pv.contract_key) if md is not None else None
-                fresh = bool(q and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC))
+                fresh = bool(q and q.is_fresh(now, effective_quote_max_age(q)))
                 bid = (
                     q.bid
                     if (q and fresh and q.bid > 0)
@@ -835,7 +860,7 @@ class ShadowEvaluator:
             ):
                 continue
             q = md.latest_quote(pv.contract_key) if md is not None else None
-            fresh = bool(q and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC))
+            fresh = bool(q and q.is_fresh(now, effective_quote_max_age(q)))
             bid = (
                 q.bid
                 if (q and fresh and q.bid > 0)
@@ -877,7 +902,7 @@ class ShadowEvaluator:
             if before_day and pv.entry_day >= before_day:
                 continue
             q = md.latest_quote(pv.contract_key) if md is not None else None
-            fresh = bool(q and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC))
+            fresh = bool(q and q.is_fresh(now, effective_quote_max_age(q)))
             if fresh and q is not None and (q.bid > 0 or q.ltp > 0):
                 bid = q.bid if q.bid > 0 else q.ltp
             elif force_mark:
@@ -917,7 +942,8 @@ class ShadowEvaluator:
                 tid = str(rec.get("trade_id") or "")
                 if tid in target_tids:
                     last_idx[tid] = idx
-            except Exception:
+            except ValueError as exc:
+                log.debug("Skipping malformed shadow_trades.jsonl line %d: %s", idx, exc)
                 parsed.append(None)
         return parsed, last_idx
 
@@ -970,12 +996,14 @@ class ShadowEvaluator:
             raw = json.loads(self._pending_file.read_text(encoding="utf-8"))
             if not isinstance(raw, list):
                 return
+            valid_keys = {f.name for f in fields(_PendingExitVariant)}
             for item in raw:
                 if not isinstance(item, dict):
                     continue
                 if item.get("profile_key") not in cfg.PROFILES:
                     continue
-                pv = _PendingExitVariant(**item)
+                filtered = {k: v for k, v in item.items() if k in valid_keys}
+                pv = _PendingExitVariant(**filtered)
                 self._add_pending((pv.trade_id, pv.variant_id), pv)
         except Exception as exc:
             log.warning("Failed loading pending_exit_variants.json: %s", exc)

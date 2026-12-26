@@ -29,6 +29,7 @@ UPSTOX_API_HOST = (
 )
 UPSTOX_SCHEME = "https"
 
+PATH_V2_BROKERAGE = "/v2/charges/brokerage"
 PATH_V2_MARGIN = "/v2/charges/margin"
 PATH_V3_FUNDS = "/v3/user/get-funds-and-margin"
 PATH_V2_MARKET_TIMINGS = "/v2/market/timings/{date}"
@@ -85,6 +86,8 @@ def retry_live_zero_fallback(
             if result is not None:
                 return result
             last_exc = LiveDataUnavailableError("Empty live-data payload")
+        except BrokerForbiddenError:
+            raise
         except Exception as exc:
             last_exc = exc
         if attempt < max_attempts:
@@ -149,10 +152,61 @@ class UpstoxBrokerAPI:
             headers=self._headers(json_body=payload is not None),
             method=method,
         )
-        if self._http_opener is not None:
-            return self._http_opener(req, self._timeout_sec)
-        with https_urlopen(req, timeout=self._timeout_sec) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        try:
+            if self._http_opener is not None:
+                return self._http_opener(req, self._timeout_sec)
+            with https_urlopen(req, timeout=self._timeout_sec) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                if exc.code == 403:
+                    path = urllib.parse.urlsplit(url).path
+                    raise BrokerForbiddenError(
+                        f"HTTP 403 Forbidden on {path}", status_code=403
+                    ) from exc
+                raise
+            finally:
+                exc.close()
+
+    def get_brokerage(
+        self,
+        *,
+        instrument_token: str,
+        quantity: int,
+        product: str = "I",
+        transaction_type: str = "BUY",
+        price: float,
+    ) -> Dict[str, Any]:
+        """Queries GET /v2/charges/brokerage for official Upstox brokerage & statutory
+        charges with strict 2-second zero-fallback retry.
+        """
+        tok = str(instrument_token).strip()
+        if not tok:
+            raise ValueError("instrument_token must be non-empty")
+        if int(quantity) <= 0:
+            raise ValueError("quantity must be > 0")
+        if float(price) <= 0:
+            raise ValueError("price must be > 0")
+        side = str(transaction_type).strip().upper()
+        if side not in ("BUY", "SELL"):
+            raise ValueError(f"Invalid transaction_type: {transaction_type}")
+        url = self._build_url(
+            PATH_V2_BROKERAGE,
+            {
+                "instrument_token": tok,
+                "quantity": int(quantity),
+                "product": str(product).strip().upper() or "I",
+                "transaction_type": side,
+                "price": round(float(price), 4),
+            },
+        )
+
+        return retry_live_zero_fallback(
+            lambda: self._request_json(url, method="GET"),
+            retry_delay_sec=self._retry_delay_sec,
+            max_attempts=self._max_retries,
+            sleep_fn=self._sleep_fn,
+        )
 
     def post_margin(self, instruments: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Queries POST /v2/charges/margin for official broker margin requirements."""
@@ -218,17 +272,7 @@ class UpstoxBrokerAPI:
         path = PATH_V2_MARKET_TIMINGS.format(
             date=urllib.parse.quote(str(date_iso), safe="")
         )
-        try:
-            return self._request_json(self._build_url(path), method="GET")
-        except urllib.error.HTTPError as exc:
-            try:
-                if exc.code == 403:
-                    raise BrokerForbiddenError(
-                        f"HTTP 403 Forbidden on {path}", status_code=403
-                    ) from exc
-                raise
-            finally:
-                exc.close()
+        return self._request_json(self._build_url(path), method="GET")
 
     def get_market_status(self, exchange: str) -> Dict[str, Any]:
         """Queries GET /v2/market/status/{exchange} (e.g. NSE, NFO, MCX).
@@ -237,17 +281,7 @@ class UpstoxBrokerAPI:
         path = PATH_V2_MARKET_STATUS.format(
             exchange=urllib.parse.quote(str(exchange).upper(), safe="")
         )
-        try:
-            return self._request_json(self._build_url(path), method="GET")
-        except urllib.error.HTTPError as exc:
-            try:
-                if exc.code == 403:
-                    raise BrokerForbiddenError(
-                        f"HTTP 403 Forbidden on {path}", status_code=403
-                    ) from exc
-                raise
-            finally:
-                exc.close()
+        return self._request_json(self._build_url(path), method="GET")
 
     def get_option_greek(self, instrument_keys: Iterable[str]) -> Dict[str, Any]:
         """Queries GET /v3/market-quote/option-greek with strict 2-second zero-fallback

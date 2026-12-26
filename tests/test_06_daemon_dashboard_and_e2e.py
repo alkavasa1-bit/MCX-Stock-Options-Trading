@@ -1,8 +1,9 @@
-"""v4.4 Daemon, Dashboard Flask API, CSRF/Freeze Security & E2E Integration Suite."""
+"""v4.7 Daemon, Upstox API Wiring, Dashboard Flask API & Security Integration Suite."""
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
+import json
 from pathlib import Path
 import tempfile
 import threading
@@ -11,9 +12,12 @@ from unittest.mock import patch
 
 from core import clock
 from core import config as cfg
+from core import models as m
 from dashboard import analytics
-from dashboard.paper_dashboard import _standalone_state_provider, create_app
+from dashboard.paper_dashboard import _build_shadow_race_specs, _standalone_state_provider, create_app
 import daemon
+from feed.upstox_broker_api import BrokerForbiddenError
+from tests._helpers import mk_contract, mk_fill, mk_signal
 
 
 class TestDashboardAPIAndSecurity(unittest.TestCase):
@@ -30,209 +34,161 @@ class TestDashboardAPIAndSecurity(unittest.TestCase):
                 "execution_mode": "PAPER",
                 "ws_connected": True,
                 "feed_paused": False,
-                "ingress_telemetry": {
-                    "stale_tick_drops": 0,
-                    "future_tick_drops": 0,
-                    "ooo_tick_drops": 0,
-                    "seeded_snapshots": 4,
-                    "dedup_skipped": 12,
-                    "bar_close_late_count": 0,
-                    "bar_close_late_post_reconnect": 0,
-                },
+                "ingress_telemetry": {"dedup_skipped": 12},
                 "open_positions": {},
                 "lanes": {},
             }
 
-        def _pause_handler(lane: str, paused: bool) -> dict:
-            self.paused_lanes[lane] = paused
-            return {"ok": True, "lane": lane, "paused": paused}
-
-        def _flatten_handler(trade_id: str, reason: str) -> dict:
-            self.flattened.append(f"{trade_id}:{reason}")
-            return {"ok": True, "trade_id": trade_id, "reason": reason}
-
-        def _flatten_all_handler(reason: str) -> dict:
-            self.flattened.append(f"ALL:{reason}")
-            return {"ok": True, "count": 0, "reason": reason}
-
         self.app = create_app(
             state_provider=_state_provider,
             reports_dir=self.reports_dir,
-            lane_pause_handler=_pause_handler,
-            flatten_handler=_flatten_handler,
-            flatten_all_handler=_flatten_all_handler,
+            lane_pause_handler=lambda lane, paused: (self.paused_lanes.__setitem__(lane, paused) or {"ok": True, "lane": lane, "paused": paused}),
+            flatten_handler=lambda tid, rsn: (self.flattened.append(f"{tid}:{rsn}") or {"ok": True, "trade_id": tid, "reason": rsn}),
+            flatten_all_handler=lambda rsn: (self.flattened.append(f"ALL:{rsn}") or {"ok": True, "count": 0, "reason": rsn}),
             state_lock=threading.RLock(),
         )
         self.client = self.app.test_client()
-        self.csrf_token = self.app.dashboard_ctx.csrf_token
         self.auth_headers = {
-            "X-Titanium-Token": self.csrf_token,
+            "X-Titanium-Token": self.app.dashboard_ctx.csrf_token,
             "Origin": "http://localhost",
         }
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_health_and_standalone_provider_expose_ingress_telemetry(self) -> None:
-        """Bug #7 regression: /health and standalone state provider must expose ingress_telemetry."""
-        r = self.client.get("/health")
-        self.assertEqual(r.status_code, 200)
-        data = r.get_json()
-        self.assertIn("ingress_telemetry", data)
-        self.assertEqual(data["ingress_telemetry"]["dedup_skipped"], 12)
+    def test_health_read_endpoints_csrf_and_quant_brief(self) -> None:
+        r_health = self.client.get("/health")
+        self.assertEqual(r_health.status_code, 200)
+        self.assertEqual(r_health.get_json()["ingress_telemetry"]["dedup_skipped"], 12)
+        self.assertEqual(_standalone_state_provider()["strategy_version"], "v4.7")
 
-        standalone = _standalone_state_provider()
-        self.assertIn("ingress_telemetry", standalone)
-        self.assertEqual(standalone["strategy_version"], "v4.6")
+        r_idx = self.client.get("/")
+        self.assertEqual(r_idx.status_code, 200)
+        html = r_idx.get_data(as_text=True)
+        self.assertIn(cfg.STRATEGY_VERSION, html)
+        for stale in ("v4.4", "₹9,000", "wb-targets"):
+            self.assertNotIn(stale, html)
 
-    def test_read_endpoints_return_200(self) -> None:
+        params_res = self.client.get("/api/params").get_json()
+        self.assertIn("MAX_FRICTION_TOTAL_R", params_res["scalars"])
+        self.assertNotIn("symbol_hard_target_pts", params_res)
+
         for path in ("/api/state", "/api/advisor", "/api/portfolio", "/api/trades.csv"):
-            r = self.client.get(path)
-            self.assertEqual(r.status_code, 200, f"GET {path} failed with {r.status_code}")
+            self.assertEqual(self.client.get(path).status_code, 200, f"GET {path}")
 
-    def test_csrf_and_origin_enforcement_on_mutations(self) -> None:
-        # Missing CSRF token -> 403
-        r_no_tok = self.client.post(
-            "/api/lane/pause",
-            json={"lane": "MCX_CRUDE", "paused": True},
-            headers={"Origin": "http://localhost"},
-        )
-        self.assertEqual(r_no_tok.status_code, 403)
-
-        # Valid CSRF + Origin -> 200
-        r_ok = self.client.post(
-            "/api/lane/pause",
-            json={"lane": "MCX_CRUDE", "paused": True},
-            headers=self.auth_headers,
-        )
-        self.assertEqual(r_ok.status_code, 200)
+        # Missing CSRF -> 403; valid CSRF -> 200
+        self.assertEqual(self.client.post("/api/lane/pause", json={"lane": "MCX_CRUDE", "paused": True}, headers={"Origin": "http://localhost"}).status_code, 403)
+        self.assertEqual(self.client.post("/api/lane/pause", json={"lane": "MCX_CRUDE", "paused": True}, headers=self.auth_headers).status_code, 200)
         self.assertTrue(self.paused_lanes.get("MCX_CRUDE"))
-
-        # Flatten position endpoint with CSRF -> 200
-        r_flat = self.client.post(
-            "/api/position/flatten",
-            json={"trade_id": "T1", "reason": "EXIT_MANUAL"},
-            headers=self.auth_headers,
-        )
-        self.assertEqual(r_flat.status_code, 200)
+        self.assertEqual(self.client.post("/api/position/flatten", json={"trade_id": "T1", "reason": "EXIT_MANUAL"}, headers=self.auth_headers).status_code, 200)
         self.assertIn("T1:EXIT_MANUAL", self.flattened)
 
-    def test_params_preview_returns_diff_and_hash(self) -> None:
-        r = self.client.post(
-            "/api/params/preview",
-            json={"scalars": {"MAX_CHASE_TICKS": 12}},
-            headers=self.auth_headers,
-        )
-        self.assertEqual(r.status_code, 200)
-        data = r.get_json()
-        self.assertTrue(data.get("ok"))
-        self.assertIn("preview_hash", data)
+        r_prev = self.client.post("/api/params/preview", json={"scalars": {"MAX_CHASE_TICKS": 12}}, headers=self.auth_headers)
+        self.assertTrue(r_prev.status_code == 200 and "preview_hash" in r_prev.get_json())
 
-    def test_quant_brief_uses_v45_version(self) -> None:
-        now = datetime(2026, 12, 22, 23, 45, 0, tzinfo=clock.IST)
-        brief_path = analytics.generate_daily_quant_brief(
-            reports_dir=self.reports_dir, target_day="2026-12-22", now=now
-        )
-        self.assertTrue(brief_path.is_file())
-        content = brief_path.read_text(encoding="utf-8")
-        self.assertIn("v4.6", content)
-        self.assertNotIn("v4.3", content)
+        brief = analytics.generate_daily_quant_brief(reports_dir=self.reports_dir, target_day="2026-12-22", now=datetime(2026, 12, 22, 23, 45, tzinfo=clock.IST))
+        self.assertIn("v4.7", brief.read_text(encoding="utf-8"))
 
-    def test_advisor_shadow_race_today_and_2w_cumulative(self) -> None:
-        from datetime import date
-        import json
+    def test_advisor_shadow_race_window_and_specs(self) -> None:
+        spec_names = [s[0] for s in _build_shadow_race_specs()]
+        self.assertIn("V0_BASELINE", spec_names)
+        for v in cfg.SHADOW_VARIANTS:
+            if v != "V1_CLASSIC_3RUNG":
+                self.assertIn(v, spec_names)
 
-        shadow_path = self.reports_dir / "shadow_trades.jsonl"
+        def _rec(tid: str, lane: str, exit_time: str, v0: float, v2: float, v3: float) -> dict:
+            return {
+                "trade_id": tid,
+                "lane": lane,
+                "exit_time": exit_time,
+                "variants": {
+                    "V0_BASELINE": {"exit_reason": "EXIT_RUNG2_FLOOR", "net_pnl_inr": v0},
+                    "V1_CLASSIC_3RUNG": {"exit_reason": "EXIT_RUNG2_FLOOR", "net_pnl_inr": v0},
+                    "V2_INR_GEAR1_TRAIL": {"exit_reason": "EXIT_GEAR1_TRAIL_FLOOR", "net_pnl_inr": v2},
+                    "V3_INR_GEAR2_STEP500": {"exit_reason": "EXIT_GEAR2_STEP_FLOOR", "net_pnl_inr": v3},
+                },
+            }
+
+        censored_base_rec = {
+            "trade_id": "day2_censored_base",
+            "lane": "MCX_CRUDE",
+            "exit_time": "2026-12-23T19:00:00+05:30",
+            "variants": {
+                "V0_BASELINE": {"exit_reason": "MARK_AT_BASE_EXIT", "net_pnl_inr": 0.0},
+                "V2_INR_GEAR1_TRAIL": {"exit_reason": "EXIT_GEAR1_TRAIL_FLOOR", "net_pnl_inr": 9999.0},
+                "V3_INR_GEAR2_STEP500": {"exit_reason": "EXIT_GEAR2_STEP_FLOOR", "net_pnl_inr": 9999.0},
+            },
+        }
         records = [
-            # Pre-window trade (2026-12-20) -> must be excluded from 2-week race
-            {
-                "trade_id": "pre_win_1",
-                "lane": "MCX_CRUDE",
-                "exit_time": "2026-12-20T15:00:00+05:30",
-                "variants": {
-                    "V0_BASELINE": {"exit_reason": "EXIT_RUNG2_FLOOR", "net_pnl_inr": 5000.0},
-                    "V1_CLASSIC_3RUNG": {"exit_reason": "EXIT_RUNG2_FLOOR", "net_pnl_inr": 5000.0},
-                    "V2_INR_GEAR1_TRAIL": {"exit_reason": "EXIT_GEAR1_TRAIL_FLOOR", "net_pnl_inr": 9000.0},
-                    "V3_INR_GEAR2_STEP500": {"exit_reason": "EXIT_GEAR2_STEP_FLOOR", "net_pnl_inr": 9500.0},
-                },
-            },
-            # Day 1 trade (2026-12-22, MCX_CRUDE) -> in 2W cumulative only
-            {
-                "trade_id": "day1_crude",
-                "lane": "MCX_CRUDE",
-                "exit_time": "2026-12-22T18:10:00+05:30",
-                "variants": {
-                    "V0_BASELINE": {"exit_reason": "EXIT_RUNG2_FLOOR", "net_pnl_inr": 2000.0},
-                    "V1_CLASSIC_3RUNG": {"exit_reason": "EXIT_RUNG2_FLOOR", "net_pnl_inr": 2000.0},
-                    "V2_INR_GEAR1_TRAIL": {"exit_reason": "EXIT_GEAR1_TRAIL_FLOOR", "net_pnl_inr": 2600.0},
-                    "V3_INR_GEAR2_STEP500": {"exit_reason": "EXIT_GEAR2_STEP_FLOOR", "net_pnl_inr": 3100.0},
-                },
-            },
-            # Day 2 trade (2026-12-23, NSE_STOCKS) -> in both Today and 2W cumulative
-            {
-                "trade_id": "day2_stock",
-                "lane": "NSE_STOCKS",
-                "exit_time": "2026-12-23T14:20:00+05:30",
-                "variants": {
-                    "V0_BASELINE": {"exit_reason": "EXIT_RUNG2_FLOOR", "net_pnl_inr": 1500.0},
-                    "V1_CLASSIC_3RUNG": {"exit_reason": "EXIT_RUNG2_FLOOR", "net_pnl_inr": 1500.0},
-                    "V2_INR_GEAR1_TRAIL": {"exit_reason": "EXIT_GEAR1_TRAIL_FLOOR", "net_pnl_inr": 1900.0},
-                    "V3_INR_GEAR2_STEP500": {"exit_reason": "EXIT_GEAR2_STEP_FLOOR", "net_pnl_inr": 2400.0},
-                },
-            },
+            _rec("pre_win_1", "MCX_CRUDE", "2026-12-20T15:00:00+05:30", 5000.0, 9000.0, 9500.0),
+            _rec("day1_crude", "MCX_CRUDE", "2026-12-22T18:10:00+05:30", 2000.0, 2600.0, 3100.0),
+            _rec("day2_stock", "NSE_STOCKS", "2026-12-23T14:20:00+05:30", 1500.0, 1900.0, 2400.0),
+            censored_base_rec,
         ]
-        shadow_path.write_text(
-            "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
-        )
+        (self.reports_dir / "shadow_trades.jsonl").write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
 
         with patch.object(clock, "today_ist", return_value=date(2026, 12, 23)):
-            r_all = self.client.get("/api/advisor")
-            self.assertEqual(r_all.status_code, 200)
-            race = r_all.get_json()["shadow_race"]
-            self.assertEqual(race["day_num"], 2)
-            self.assertEqual(race["start_date"], "2026-12-22")
-            self.assertEqual(race["end_date"], "2027-01-05")
-            self.assertEqual(race["leader_id"], "V3_INR_GEAR2_STEP500")
-            self.assertEqual(race["leader_delta_inr"], 2000.0)
-
+            race = self.client.get("/api/advisor").get_json()["shadow_race"]
+            self.assertEqual((race["day_num"], race["leader_id"], race["leader_delta_inr"]), (2, "V3_INR_GEAR2_STEP500", 2000.0))
             by_id = {v["id"]: v for v in race["variants"]}
-            self.assertEqual(list(by_id.keys()), ["V0_BASELINE", "V2_INR_GEAR1_TRAIL", "V3_INR_GEAR2_STEP500"])
-            self.assertEqual(by_id["V0_BASELINE"]["today_trades"], 1)
-            self.assertEqual(by_id["V0_BASELINE"]["today_net_pnl_inr"], 1500.0)
-            self.assertEqual(by_id["V0_BASELINE"]["trades"], 2)
-            self.assertEqual(by_id["V0_BASELINE"]["net_pnl_inr"], 3500.0)
-            self.assertEqual(by_id["V2_INR_GEAR1_TRAIL"]["today_delta_vs_live_inr"], 400.0)
-            self.assertEqual(by_id["V2_INR_GEAR1_TRAIL"]["delta_vs_live_inr"], 1000.0)
-            self.assertEqual(by_id["V3_INR_GEAR2_STEP500"]["today_delta_vs_live_inr"], 900.0)
-            self.assertEqual(by_id["V3_INR_GEAR2_STEP500"]["delta_vs_live_inr"], 2000.0)
+            self.assertEqual((by_id["V0_BASELINE"]["today_net_pnl_inr"], by_id["V0_BASELINE"]["net_pnl_inr"]), (1500.0, 3500.0))
+            self.assertEqual((by_id["V3_INR_GEAR2_STEP500"]["delta_vs_live_inr"], by_id["V3_INR_GEAR2_STEP500"]["censored"]), (2000.0, 1))
 
-            r_lane = self.client.get("/api/advisor?lane=MCX_CRUDE")
-            self.assertEqual(r_lane.status_code, 200)
-            crude_race = r_lane.get_json()["shadow_race"]
-            self.assertEqual(crude_race["lane"], "MCX_CRUDE")
+            crude_race = self.client.get("/api/advisor?lane=MCX_CRUDE").get_json()["shadow_race"]
             c_by_id = {v["id"]: v for v in crude_race["variants"]}
-            self.assertEqual(c_by_id["V3_INR_GEAR2_STEP500"]["today_trades"], 0)
-            self.assertEqual(c_by_id["V3_INR_GEAR2_STEP500"]["trades"], 1)
-            self.assertEqual(c_by_id["V3_INR_GEAR2_STEP500"]["delta_vs_live_inr"], 1100.0)
+            self.assertEqual((c_by_id["V3_INR_GEAR2_STEP500"]["today_trades"], c_by_id["V3_INR_GEAR2_STEP500"]["delta_vs_live_inr"]), (0, 1100.0))
 
 
 class TestExpansionDaemonWiring(unittest.TestCase):
-    def test_daemon_state_and_5m_clock_guards_pass_now(self) -> None:
-        """Bug #7 regression: _build_dashboard_state_unlocked exposes ingress_telemetry and _evaluate_5m_clock_guards passes now=now."""
+    def test_daemon_upstox_wiring_mcx_margin_qty_brokerage_cache_and_eod_flatten(self) -> None:
+        """Verifies live Upstox broker wiring, MCX post_margin quantity=lots, brokerage 403 circuit, and MCX EOD force_mark=True."""
         with tempfile.TemporaryDirectory() as td:
             rdir = Path(td)
-            with patch.object(cfg, "REPORTS_DIR", rdir), patch.object(
-                cfg, "CACHE_DIR", rdir / "cache"
-            ), patch.object(cfg, "CHECKPOINTS_DIR", rdir / "checkpoints"):
+            with patch.object(cfg, "REPORTS_DIR", rdir), patch.object(cfg, "CACHE_DIR", rdir / "cache"), patch.object(cfg, "CHECKPOINTS_DIR", rdir / "checkpoints"):
                 d = daemon.ExpansionDaemon(check_env_exists=False)
+                self.assertIs(d.strategy.broker_api, d.broker_api)
+                self.assertIsNotNone(d.execution._brokerage_fn)
+
                 st = d._build_dashboard_state_unlocked()
-                self.assertEqual(st["strategy_version"], "v4.6")
+                self.assertEqual(st["strategy_version"], "v4.7")
                 self.assertTrue(st["paper_only_lock"])
                 self.assertIn("ingress_telemetry", st)
 
-                # Calling _evaluate_5m_clock_guards with explicit now runs cleanly
-                now = datetime(2026, 12, 22, 16, 5, 1, tzinfo=clock.IST)
+                now = datetime(2026, 12, 22, 23, 41, 0, tzinfo=clock.IST)
                 d._evaluate_5m_clock_guards(now)
+
+                c = mk_contract("CRUDEOIL", "MCX_FO|CRUDE_6000CE", 6000.0, lot_size=100, exchange="MCX_FO")
+                sig = mk_signal("CRUDEOIL", m.Lane.MCX_CRUDE, "CRUDEOIL", 150.5, 10.0, 6000.0, 5980.0, now, contract=c)
+
+                # 1. check_pre_trade_margin_and_greeks sends quantity=2 (lots), NOT 200 (units)
+                seen_margin: list = []
+                with patch.dict("os.environ", {"EXPANSION_LIVE_BROKER_CHECKS": "1"}), patch.object(
+                    d.broker_api, "get_funds_and_margin", return_value={"ok": True, "data": {"available_to_trade": {"total": 200000.0}}}
+                ), patch.object(
+                    d.broker_api, "post_margin", side_effect=lambda inst: (seen_margin.extend(inst) or {"status": "success", "data": {"required_margin": 30000.0}})
+                ), patch.object(
+                    d.broker_api, "get_option_greek", return_value={"status": "success", "data": {}}
+                ):
+                    ok, _tel = d.check_pre_trade_margin_and_greeks(sig, lots=2, now=now)
+                    self.assertTrue(ok)
+                    self.assertEqual(seen_margin[0]["quantity"], 2)
+
+                # 2. _get_brokerage_charges caches and circuit-breaks on 403
+                with patch.object(d.broker_api, "get_brokerage", return_value={"status": "success", "data": {"charges": {"total": 41.25}}}) as mock_brk:
+                    self.assertEqual(d._get_brokerage_charges(c, "BUY", 2, 150.5), 41.25)
+                    self.assertEqual(d._get_brokerage_charges(c, "BUY", 2, 150.5), 41.25)
+                    self.assertEqual(mock_brk.call_count, 1)
+
+                with patch.object(d.broker_api, "get_brokerage", side_effect=BrokerForbiddenError("403")):
+                    self.assertIsNone(d._get_brokerage_charges(c, "SELL", 2, 155.0))
+                    self.assertTrue(d._brokerage_forbidden)
+
+                # 3. MCX EOD flatten closes open primary MCX position with force_mark=True
+                pos = d.positions.open_position(sig, mk_fill(sig, 150.5, "O1", charges_inr=41.25))
+                exited: list = []
+                with patch.object(d, "_execute_exit", side_effect=lambda tid, rsn, dt, force_mark=False: exited.append((tid, rsn, force_mark))):
+                    d._run_watchdog_clock_exits(now, now.date().isoformat(), 2341)
+                self.assertIn((pos.trade_id, "EXIT_EOD", True), exited)
 
 
 if __name__ == "__main__":

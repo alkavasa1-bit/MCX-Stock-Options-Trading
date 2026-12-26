@@ -204,6 +204,7 @@ def evaluate_classic_three_rung(
     *,
     target_bid: Optional[float] = None,
     cost_slip_pts: float = 0.0,
+    units: int = 0,
 ) -> Tuple[str, float, int, Optional[str]]:
     """Retail all-lots-together 8-rung R-ladder (R0.3 Loss Shield -> R0.5 Loss Shield ->
     R1 -> R1.5 -> R2 -> R2.5 -> R2.75 -> R3 1-tick full-size target).
@@ -231,7 +232,7 @@ def evaluate_classic_three_rung(
 
     r03_arm = float(getattr(profile, "rung03_arm_r", 0.30))
     r03_fl = float(getattr(profile, "rung03_floor_r", -0.30))
-    r05_arm = float(getattr(profile, "rung05_arm_r", 0.50))
+    r05_arm = float(getattr(profile, "rung05_arm_r", 0.0))
     r05_fl = float(getattr(profile, "rung05_floor_r", -0.10))
     r15_arm = float(getattr(profile, "rung15_arm_r", 1.15))
     r15_fl = float(getattr(profile, "rung15_floor_r", 0.65))
@@ -294,13 +295,19 @@ def evaluate_classic_three_rung(
             new_rung = max(new_rung, 1)
             r15_armed = True
 
-    # Rung 2: Runner lock (+1.50R -> +1.00R) + optional continuous trail
+    # Rung 2: Runner lock (+1.50R -> +1.00R) + optional INR-capped continuous trail
     if mfe_r >= profile.rung2_arm_r:
         lock2 = max(be_buf_pts, profile.rung2_floor_r * opt_risk_pts + cs)
         if peak_bid >= entry_fill + lock2 + tick_size:
             cand2 = round_to_tick(entry_fill + lock2, tick_size)
             if trail_r > 0.0:
-                trail_cand = round_to_tick(peak_bid - trail_r * opt_risk_pts, tick_size)
+                trail_dist = trail_r * opt_risk_pts
+                trail_max_inr = float(
+                    getattr(profile, "post_rung2_trail_max_inr", 0.0) or 0.0
+                )
+                if trail_max_inr > 0.0 and units > 0:
+                    trail_dist = min(trail_dist, trail_max_inr / float(units))
+                trail_cand = round_to_tick(peak_bid - trail_dist, tick_size)
                 cand2 = max(cand2, trail_cand)
             if cand2 > new_sl:
                 new_sl = cand2
@@ -382,27 +389,6 @@ def check_dead_trade_guard(
     ):
         return "EXIT_DEAD_TRADE"
     return None
-
-
-def evaluate_day_lock(
-    day_realised: float,
-    day_booked_high: float,
-    start_rs: float,
-    keep_pct: float,
-    halt_rs: float,
-) -> Tuple[Optional[float], bool, str]:
-    """Single-authority Account-Level Day Profit Lock (booked peak only; never
-    force-squares open runners).
-    """
-    floor: Optional[float] = None
-    if keep_pct > 0 and day_booked_high > 0 and day_booked_high >= start_rs:
-        floor = round(keep_pct * day_booked_high, 2)
-    if halt_rs > 0 and max(day_booked_high, day_realised) >= halt_rs:
-        fl_h = round(max(halt_rs, float(floor or 0.0)), 2)
-        return fl_h, True, "DAILY_PROFIT_HALT"
-    if floor is not None and day_realised <= floor:
-        return floor, True, "DAY_PROFIT_LOCK"
-    return floor, False, ""
 
 
 def compute_dynamic_microstructure_floor(
@@ -643,8 +629,7 @@ def apply_dynamic_ofi_floor_to_pos(
     executable_bid: Optional[float],
 ) -> Optional[str]:
     """Shared dynamic OFI floor update for both live Position and ShadowPosition
-    objects. STAGE1_OFI_SHIELD sets ofi_shield_armed without incrementing active_rung
-    so evaluate_classic_three_rung can still upgrade to rung1_floor_r (+0.25R).
+    objects on mature Stage-2 runners (active_rung >= 2 and mfe_r >= OFI_EXIT_MIN_MFE_R).
     """
     if not bool(getattr(opt_micro, "ofi_ready", True)):
         return None
@@ -740,14 +725,12 @@ def resolve_sl_exit_reason(pos: Any, profile: cfg.AssetProfile) -> str:
     """Shared stop-loss exit reason classifier for live and shadow positions."""
     del profile
     if pos.active_rung == 0:
-        if bool(getattr(pos, "ofi_shield_armed", False)):
-            return "EXIT_OFI_SHIELD"
         if is_profit_locked(pos) or getattr(pos, "exit_stage", "") == "RUNG_05":
             return "EXIT_RUNG05_FLOOR"
         if getattr(pos, "exit_stage", "") == "RUNG_03":
             return "EXIT_RUNG03_FLOOR"
         return "EXIT_OPT_SL"
-    if pos.exit_stage in ("STAGE2_OFI_LOCK", "STAGE1_OFI_TRAIL"):
+    if pos.exit_stage == "STAGE2_OFI_LOCK":
         return "EXIT_OFI_PROFIT_LOCK"
     if pos.active_rung == 1 and pos.exit_stage == "RUNG_15":
         return "EXIT_RUNG15_FLOOR"

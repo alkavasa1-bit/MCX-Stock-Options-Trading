@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+import logging
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 import uuid
 
 from core import clock
 from core import config as cfg
 from core.io_utils import append_jsonl_locked
 from core import models as m
-from core.pricing import book_price, compute_order_charges
+from core.pricing import book_price, compute_order_charges, effective_quote_max_age
+
+log = logging.getLogger("expansion.execution")
 
 
 class ExecutionEngine:
@@ -23,10 +26,14 @@ class ExecutionEngine:
         self,
         reports_dir: Optional[Path] = None,
         execution_mode: Optional[str] = None,
+        brokerage_fn: Optional[
+            Callable[[m.Contract, str, int, float], Optional[float]]
+        ] = None,
     ) -> None:
         self.reports_dir = reports_dir or cfg.REPORTS_DIR
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         self.execution_mode = (execution_mode or cfg.EXECUTION_MODE).upper()
+        self._brokerage_fn = brokerage_fn
         self.orders: Dict[str, m.Order] = {}
 
     def prune_old_orders(self, keep_date: date) -> int:
@@ -85,16 +92,9 @@ class ExecutionEngine:
 
         oid = f"PAPER_{uuid.uuid4().hex[:10].upper()}"
         tag = f"EXP_{symbol[:8]}_{now.strftime('%H%M%S')}"[:40]
-        has_two_way_book = bool(
-            0 < quote.bid <= quote.ask and quote.bid_depth and quote.ask_depth
-        )
-        max_quote_age = (
-            max(float(cfg.MAX_FEED_AGE_SEC), 30.0)
-            if has_two_way_book
-            else float(cfg.MAX_FEED_AGE_SEC)
-        )
+        max_quote_age = effective_quote_max_age(quote)
         raw_px = (
-            book_price(quote, contract, order_side, lots)
+            book_price(quote, contract, order_side, lots, is_exit=is_exit)
             if quote.is_fresh(now, max_quote_age)
             else None
         )
@@ -110,13 +110,28 @@ class ExecutionEngine:
             else 0.0
         )
         total_units = lots * contract.lot_size
-        chg = (
-            compute_order_charges(
-                contract.exchange, order_side.value, total_units, fill_px
-            )["total"]
-            if filled_lots
-            else 0.0
-        )
+        chg = 0.0
+        if filled_lots:
+            api_chg: Optional[float] = None
+            if self._brokerage_fn is not None:
+                try:
+                    val = self._brokerage_fn(contract, order_side.value, lots, fill_px)
+                    if val is not None and float(val) >= 0.0:
+                        api_chg = round(float(val), 2)
+                except Exception as exc:
+                    log.warning(
+                        "Upstox brokerage API call failed for %s (%s): %s",
+                        contract.trading_symbol,
+                        order_side.value,
+                        exc,
+                    )
+            chg = (
+                api_chg
+                if api_chg is not None
+                else compute_order_charges(
+                    contract.exchange, order_side.value, total_units, fill_px
+                )["total"]
+            )
 
         order = m.Order(
             order_id=oid,

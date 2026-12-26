@@ -6,6 +6,7 @@ Primary entry logic FROZEN.
 from __future__ import annotations
 
 from datetime import datetime
+import logging
 import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -16,13 +17,17 @@ from core.io_utils import append_jsonl_locked
 from core import models as m
 from core.pricing import (
     compute_opt_risk_pts,
-    compute_order_charges,
     compute_structural_risk_pts,
+    effective_quote_max_age,
     shadow_entry_price,
+    upstox_order_quantity,
 )
 from execution.risk_manager import RiskManager
 from feed.instrument_resolver import InstrumentResolver
 from feed.market_data import IndicatorSnapshot, MarketDataStore, analyze_orderbook
+
+
+log = logging.getLogger("expansion.strategy")
 
 
 class StrategyEngine:
@@ -37,6 +42,7 @@ class StrategyEngine:
         risk_manager: RiskManager,
         reports_dir: Optional[Path] = None,
         shadow_lab: Optional[Any] = None,
+        broker_api: Optional[Any] = None,
     ) -> None:
         self.md = market_data
         self.resolver = resolver
@@ -44,7 +50,36 @@ class StrategyEngine:
         self.reports_dir = reports_dir or cfg.REPORTS_DIR
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         self.shadow_lab = shadow_lab
+        self.broker_api = broker_api
         self._seen_keys: Set[str] = set()
+
+    def _resolve_live_delta(
+        self, cand: m.Contract, q: m.Quote
+    ) -> Optional[float]:
+        """Returns live option abs(delta) from WS feed or Upstox v3 Option Greek API.
+        Returns None if unavailable (zero fabricated fallback).
+        """
+        if q.delta is not None and abs(float(q.delta)) > 0:
+            return abs(float(q.delta))
+        if self.broker_api is not None and hasattr(self.broker_api, "get_option_greek"):
+            try:
+                resp = self.broker_api.get_option_greek([cand.instrument_key])
+                data = resp.get("data", {}) if isinstance(resp, dict) else {}
+                if isinstance(data, dict):
+                    entry = data.get(cand.instrument_key)
+                    if entry is None and data:
+                        entry = next(iter(data.values()), None)
+                    if isinstance(entry, dict) and entry.get("delta") is not None:
+                        d_val = abs(float(entry["delta"]))
+                        if d_val > 0:
+                            return d_val
+            except Exception as exc:
+                log.debug(
+                    "Option greek API lookup failed for %s: %s",
+                    cand.instrument_key,
+                    exc,
+                )
+        return None
 
     def prune_seen_keys(self, keep_date_iso: str) -> None:
         """Clears prior-day deduplication keys during daily rollover."""
@@ -78,8 +113,14 @@ class StrategyEngine:
         c_use, q_use = contract, quote
         delta_fb = fallback_delta
         if c_use is None or q_use is None:
-            exp = self.resolver.nearest_valid_expiry(
-                symbol, profile.min_dte_trading_days, now.date()
+            exp = (
+                self.resolver.resolve_aligned_expiry(
+                    symbol, profile.min_dte_trading_days, now.date()
+                )
+                if hasattr(self.resolver, "resolve_aligned_expiry")
+                else self.resolver.nearest_valid_expiry(
+                    symbol, profile.min_dte_trading_days, now.date()
+                )
             )
             if exp is None:
                 return
@@ -93,7 +134,7 @@ class StrategyEngine:
                     and shadow_entry_price(profile, cand, q, now) is not None
                 ):
                     c_use, q_use = cand, q
-                    delta_fb = 0.52 if cand == atm else 0.64
+                    delta_fb = self._resolve_live_delta(cand, q)
                     break
         if c_use is None or q_use is None:
             return
@@ -114,8 +155,6 @@ class StrategyEngine:
     _DIAGNOSTIC_NO_SIGNAL_REASONS = frozenset(
         {
             "INDICATORS_UNREADY",
-            "HTF_UNREADY",
-            "REGIME_MISMATCH",
             "COUNTER_NIFTY_WEAK_RS",
             "WEAK_BODY",
             "LOW_VOL",
@@ -312,8 +351,8 @@ class StrategyEngine:
         if snap.vwap <= 0 or snap.pdh <= 0 or snap.pdl <= 0:
             return None
         br = bar.bar_range
-        ce_close_strong = br <= 0 or ((bar.close - bar.low) / br) >= 0.40
-        pe_close_strong = br <= 0 or ((bar.high - bar.close) / br) >= 0.40
+        ce_close_strong = br <= 0 or ((bar.close - bar.low) / br) >= 0.55
+        pe_close_strong = br <= 0 or ((bar.high - bar.close) / br) >= 0.55
         if (
             bar.close > bar.open
             and ce_close_strong
@@ -339,8 +378,8 @@ class StrategyEngine:
         if snap.vwap <= 0:
             return None
         br = bar.bar_range
-        ce_close_strong = br <= 0 or ((bar.close - bar.low) / br) >= 0.40
-        pe_close_strong = br <= 0 or ((bar.high - bar.close) / br) >= 0.40
+        ce_close_strong = br <= 0 or ((bar.close - bar.low) / br) >= 0.55
+        pe_close_strong = br <= 0 or ((bar.high - bar.close) / br) >= 0.55
         if (
             bar.close > bar.open
             and ce_close_strong
@@ -368,8 +407,8 @@ class StrategyEngine:
         if snap.vwap <= 0:
             return None
         br = bar.bar_range
-        ce_close_strong = br <= 0 or ((bar.close - bar.low) / br) >= 0.40
-        pe_close_strong = br <= 0 or ((bar.high - bar.close) / br) >= 0.40
+        ce_close_strong = br <= 0 or ((bar.close - bar.low) / br) >= 0.55
+        pe_close_strong = br <= 0 or ((bar.high - bar.close) / br) >= 0.55
         if (
             snap.ema_fast > snap.ema_slow
             and bar.close > bar.open
@@ -476,6 +515,199 @@ class StrategyEngine:
             return m.Side.PE
         return None
 
+    def _detect_orb_5m(
+        self,
+        profile: cfg.AssetProfile,
+        underlying_key: str,
+        bar: m.Bar,
+        ref_prev: m.Bar,
+        snap: IndicatorSnapshot,
+    ) -> Optional[m.Side]:
+        """Opening Range Breakout (09:15-09:45 IST range, triggers 09:45-11:30 IST)."""
+        if not underlying_key or snap.vwap <= 0 or snap.atr14 <= 0:
+            return None
+        hm = clock.hhmm(bar.ts)
+        if not (945 <= hm <= 1130):
+            return None
+        or_h, or_l, n_bars = self.md.session_time_range(
+            underlying_key,
+            profile.signal_timeframe_min,
+            bar.ts.date(),
+            915,
+            945,
+            min_bars=4,
+        )
+        or_w = or_h - or_l
+        if n_bars < 4 or or_w < 0.5 * snap.atr14 or or_w > 4.0 * snap.atr14:
+            return None
+        if snap.vol_ratio < max(1.15, profile.min_vol_ratio):
+            return None
+        br = bar.bar_range
+        ce_strong = br <= 0 or ((bar.close - bar.low) / br) >= 0.55
+        pe_strong = br <= 0 or ((bar.high - bar.close) / br) >= 0.55
+        if (
+            bar.close > bar.open
+            and ce_strong
+            and bar.close > or_h
+            and ref_prev.close <= or_h
+            and bar.close > snap.vwap
+        ):
+            return m.Side.CE
+        if (
+            bar.close < bar.open
+            and pe_strong
+            and bar.close < or_l
+            and ref_prev.close >= or_l
+            and bar.close < snap.vwap
+        ):
+            return m.Side.PE
+        return None
+
+    def _detect_nr_squeeze_bo(
+        self,
+        profile: cfg.AssetProfile,
+        underlying_key: str,
+        bar: m.Bar,
+        snap: IndicatorSnapshot,
+    ) -> Optional[m.Side]:
+        """Volatility-compression box breakout (tight 6-bar coil -> expansion bar)."""
+        if not underlying_key or snap.vwap <= 0 or snap.atr14 <= 0:
+            return None
+        box_h, box_l, avg_rng = self.md.recent_bars_stats(
+            underlying_key,
+            profile.signal_timeframe_min,
+            lookback=6,
+            skip_latest=1,
+            avg_range_n=4,
+        )
+        box_w = box_h - box_l
+        if (
+            box_w <= 0
+            or box_w > 2.4 * snap.atr14
+            or avg_rng <= 0
+            or avg_rng > 0.90 * snap.atr14
+        ):
+            return None
+        br = bar.bar_range
+        if br < 0.90 * snap.atr14 or snap.vol_ratio < max(1.25, profile.min_vol_ratio):
+            return None
+        ce_strong = br <= 0 or ((bar.close - bar.low) / br) >= 0.55
+        pe_strong = br <= 0 or ((bar.high - bar.close) / br) >= 0.55
+        if (
+            bar.close > bar.open
+            and ce_strong
+            and bar.close > box_h
+            and bar.close > snap.vwap
+            and snap.ema_fast >= snap.ema_slow
+        ):
+            return m.Side.CE
+        if (
+            bar.close < bar.open
+            and pe_strong
+            and bar.close < box_l
+            and bar.close < snap.vwap
+            and snap.ema_fast <= snap.ema_slow
+        ):
+            return m.Side.PE
+        return None
+
+    def _detect_us_range_bo(
+        self,
+        profile: cfg.AssetProfile,
+        underlying_key: str,
+        bar: m.Bar,
+        ref_prev: m.Bar,
+        snap: IndicatorSnapshot,
+    ) -> Optional[m.Side]:
+        """MCX Crude Oil DST-aware Pre-US (Asia+Europe) Range -> NYMEX/US Open breakout."""
+        if not underlying_key or snap.vwap <= 0 or snap.atr14 <= 0:
+            return None
+        us_open = (
+            cfg.MCX_ASIA_RANGE_END_HHMM_SUMMER
+            if clock.is_us_dst(bar.ts)
+            else cfg.MCX_ASIA_RANGE_END_HHMM_WINTER
+        )
+        hm = clock.hhmm(bar.ts)
+        if not (us_open <= hm <= 2030):
+            return None
+        rng_h, rng_l, n_bars = self.md.session_time_range(
+            underlying_key,
+            profile.signal_timeframe_min,
+            bar.ts.date(),
+            900,
+            us_open,
+            min_bars=12,
+        )
+        if n_bars < 12 or (rng_h - rng_l) < 1.0 * snap.atr14:
+            return None
+        if snap.vol_ratio < max(1.15, profile.min_vol_ratio):
+            return None
+        br = bar.bar_range
+        ce_strong = br <= 0 or ((bar.close - bar.low) / br) >= 0.55
+        pe_strong = br <= 0 or ((bar.high - bar.close) / br) >= 0.55
+        if (
+            bar.close > bar.open
+            and ce_strong
+            and bar.close > rng_h
+            and ref_prev.close <= rng_h
+            and bar.close > snap.vwap
+        ):
+            return m.Side.CE
+        if (
+            bar.close < bar.open
+            and pe_strong
+            and bar.close < rng_l
+            and ref_prev.close >= rng_l
+            and bar.close < snap.vwap
+        ):
+            return m.Side.PE
+        return None
+
+    def _detect_sweep_vwap_trap(
+        self,
+        profile: cfg.AssetProfile,
+        underlying_key: str,
+        bar: m.Bar,
+        snap: IndicatorSnapshot,
+    ) -> Optional[m.Side]:
+        """MCX NatGas 1-hour swing liquidity sweep + long-wick trap reversal."""
+        if not underlying_key or snap.vwap <= 0 or snap.atr14 <= 0:
+            return None
+        if snap.er_13 < 0.22 and snap.adx14 < 12.0:
+            return None
+        sw_h, sw_l, _ = self.md.recent_bars_stats(
+            underlying_key,
+            profile.signal_timeframe_min,
+            lookback=12,
+            skip_latest=1,
+        )
+        br = bar.bar_range
+        if sw_h <= sw_l or br <= 0 or snap.vol_ratio < max(1.20, profile.min_vol_ratio):
+            return None
+        lower_wick = (min(bar.open, bar.close) - bar.low) / br
+        upper_wick = (bar.high - max(bar.open, bar.close)) / br
+        ce_strong = ((bar.close - bar.low) / br) >= 0.55
+        pe_strong = ((bar.high - bar.close) / br) >= 0.55
+        if (
+            bar.low < sw_l
+            and bar.close > sw_l
+            and bar.close > bar.open
+            and ce_strong
+            and lower_wick >= 0.40
+            and bar.close >= snap.vwap - 1.5 * snap.atr14
+        ):
+            return m.Side.CE
+        if (
+            bar.high > sw_h
+            and bar.close < sw_h
+            and bar.close < bar.open
+            and pe_strong
+            and upper_wick >= 0.40
+            and bar.close <= snap.vwap + 1.5 * snap.atr14
+        ):
+            return m.Side.PE
+        return None
+
     @staticmethod
     def _effective_adx_min(profile: cfg.AssetProfile, now: datetime) -> float:
         hm = clock.hhmm(now)
@@ -495,7 +727,16 @@ class StrategyEngine:
         adx_min: float,
         sweep_dh: float = 0.0,
         sweep_dl: float = 0.0,
+        underlying_key: str = "",
     ) -> Optional[m.Side]:
+        if setup_name == "ORB_5M":
+            return self._detect_orb_5m(profile, underlying_key, bar, ref_prev, snap)
+        if setup_name == "NR_SQUEEZE_BO":
+            return self._detect_nr_squeeze_bo(profile, underlying_key, bar, snap)
+        if setup_name == "US_RANGE_BO":
+            return self._detect_us_range_bo(profile, underlying_key, bar, ref_prev, snap)
+        if setup_name == "SWEEP_VWAP_TRAP":
+            return self._detect_sweep_vwap_trap(profile, underlying_key, bar, snap)
         if setup_name.startswith("PDHL_"):
             if snap.adx14 < adx_min:
                 return None
@@ -533,6 +774,7 @@ class StrategyEngine:
         adx_min: Optional[float] = None,
         sweep_dh: float = 0.0,
         sweep_dl: float = 0.0,
+        underlying_key: str = "",
     ) -> Tuple[List[Tuple[m.Side, str]], bool, Optional[Tuple[str, str]]]:
         """Market-first setup routing: returns ALL enabled, non-symbol-blocked
         setups matching this candle in deterministic priority order so a gated
@@ -543,13 +785,18 @@ class StrategyEngine:
         pdhl_name = f"PDHL_{tf}M"
         donchian_name = f"DONCHIAN_{tf}M"
         ordered_setups = (
+            "ORB_5M",
+            "US_RANGE_BO",
+            "SWEEP_VWAP_TRAP",
+            "NR_SQUEEZE_BO",
             pdhl_name,
             donchian_name,
             "EMA_PULLBACK",
             "VWAP_RECLAIM_REV",
             "FAILED_BO_REV",
         )
-        allowed = set(profile.allowed_setups)
+        sym_allowed = getattr(cfg, "SYMBOL_ALLOWED_SETUPS", {}).get(symbol)
+        allowed = set(sym_allowed) if sym_allowed else set(profile.allowed_setups)
         blocked_for_sym = set(
             getattr(cfg, "SYMBOL_BLOCKED_SETUPS", {}).get(symbol, ())
         )
@@ -578,6 +825,7 @@ class StrategyEngine:
                 adx_min,
                 sweep_dh=sweep_dh,
                 sweep_dl=sweep_dl,
+                underlying_key=underlying_key,
             )
             if side is not None:
                 matches.append((side, setup_name))
@@ -605,6 +853,7 @@ class StrategyEngine:
                 adx_min,
                 sweep_dh=sweep_dh,
                 sweep_dl=sweep_dl,
+                underlying_key=underlying_key,
             )
             if side is not None:
                 reason = "SETUP_DISABLED" if is_disabled else "SYMBOL_SETUP_BLOCKED"
@@ -681,6 +930,7 @@ class StrategyEngine:
         if profile.exchange == "NSE_FO" and setup_reason not in (
             "VWAP_RECLAIM_REV",
             "FAILED_BO_REV",
+            "SWEEP_VWAP_TRAP",
         ):
             rs_ev = self._check_nse_relative_strength(
                 profile_key,
@@ -800,6 +1050,7 @@ class StrategyEngine:
                 eff_adx_min,
                 sweep_dh=sweep_dh,
                 sweep_dl=sweep_dl,
+                underlying_key=underlying_key,
             )
         )
         if not matches:
@@ -1211,6 +1462,7 @@ class StrategyEngine:
         bar: m.Bar,
         now: datetime,
         cand_tags: List[str],
+        resolved_deltas: Optional[Dict[str, float]] = None,
     ) -> Tuple[Optional[str], bool]:
         """Evaluates G7 liquidity, spread, depth, delta, and option-side demand for one
         candidate. Returns `(reject_reason, spawn_ghost_on_block)` or `(None, False)`
@@ -1221,11 +1473,7 @@ class StrategyEngine:
         has_live_two_way_book = bool(
             0 < q.bid <= q.ask and q.bid_depth and q.ask_depth
         )
-        opt_max_age = (
-            max(float(cfg.MAX_FEED_AGE_SEC), 30.0)
-            if has_live_two_way_book
-            else float(cfg.MAX_FEED_AGE_SEC)
-        )
+        opt_max_age = effective_quote_max_age(q)
         if not q.is_fresh(now, opt_max_age):
             return "OPT_QUOTE_STALE", False
         if q.ltt_ms > 0:
@@ -1254,16 +1502,20 @@ class StrategyEngine:
         ):
             cand_tags.append("SPRD_TIGHT_150")
         qty_mult = 1 if profile.exchange == "MCX_FO" else cand.lot_size
-        if q.top5_ask_qty < profile.min_depth_lots_mult * qty_mult:
+        min_depth_qty = profile.min_depth_lots_mult * qty_mult
+        if q.top5_ask_qty < min_depth_qty or q.top5_bid_qty < min_depth_qty:
             return "THIN_BOOK", False
         if q.vtt < profile.min_day_vol_lots * qty_mult:
             return "LOW_OPT_DAY_VOL", False
-        if q.delta is not None and not (
-            profile.delta_bounds[0] <= abs(q.delta) <= profile.delta_bounds[1]
-        ):
+        live_delta = self._resolve_live_delta(cand, q)
+        if live_delta is None:
+            return "DELTA_UNAVAILABLE", False
+        if resolved_deltas is not None:
+            resolved_deltas[cand.instrument_key] = live_delta
+        if not (profile.delta_bounds[0] <= live_delta <= profile.delta_bounds[1]):
             return "DELTA_OUT_OF_BOUNDS", False
         return self._check_candidate_flow_and_demand(
-            cand, q, profile, profile_key, bar, cand_tags, now=now
+            cand, q, profile, profile_key, cand_tags, now=now
         )
 
     def _check_pre_entry_drift(
@@ -1319,11 +1571,9 @@ class StrategyEngine:
         q: m.Quote,
         profile: cfg.AssetProfile,
         profile_key: str,
-        bar: m.Bar,
         cand_tags: List[str],
         now: Optional[datetime] = None,
     ) -> Tuple[Optional[str], bool]:
-        del bar
         flow = analyze_orderbook(q, evap_ratio=profile.evaporating_bid_ratio)
         if flow.has_depth and self._apply_filter(
             "EVAPORATING_BID", profile_key, flow.is_evaporating_bid, cand_tags
@@ -1355,7 +1605,7 @@ class StrategyEngine:
         now: datetime,
         shadow_tags: List[str],
         *,
-        atr14: float = 0.0,
+        resolved_deltas: Optional[Dict[str, float]] = None,
     ) -> Tuple[
         Optional[m.Contract],
         Optional[m.Quote],
@@ -1366,11 +1616,19 @@ class StrategyEngine:
         last_g7_reason = "NO_QUOTE"
         last_g7_blocked: Optional[Tuple[str, m.Contract, m.Quote]] = None
         passing: List[Tuple[float, int, m.Contract, m.Quote, List[str]]] = []
+        deltas_map = resolved_deltas if resolved_deltas is not None else {}
         for idx, cand in enumerate(candidates):
             cand_tags = list(shadow_tags)
             q = self.md.latest_quote(cand.instrument_key)
             reason, ghostable = self._check_candidate_liquidity(
-                cand, q, profile, profile_key, bar, now, cand_tags
+                cand,
+                q,
+                profile,
+                profile_key,
+                bar,
+                now,
+                cand_tags,
+                resolved_deltas=deltas_map,
             )
             if reason is not None or q is None:
                 last_g7_reason = reason or "NO_QUOTE"
@@ -1380,8 +1638,8 @@ class StrategyEngine:
             qty_mult = 1 if profile.exchange == "MCX_FO" else max(1, cand.lot_size)
             depth_lots = q.top5_ask_qty / float(qty_mult)
             score = -25.0 * float(q.rel_spread) + 0.25 * math.log1p(max(0.0, depth_lots))
-            if q.delta is not None:
-                d = abs(float(q.delta))
+            d = deltas_map.get(cand.instrument_key)
+            if d is not None:
                 score -= 2.0 * abs(d - 0.55)
                 if d < 0.35:
                     score -= 1.5
@@ -1423,8 +1681,14 @@ class StrategyEngine:
     ) -> Tuple[Optional[m.DecisionEvent], Optional[m.Signal], Optional[m.RiskVerdict]]:
         profile = cfg.PROFILES[profile_key]
         lane = m.Lane(profile.lane)
-        expiry = self.resolver.nearest_valid_expiry(
-            symbol, profile.min_dte_trading_days, now.date()
+        expiry = (
+            self.resolver.resolve_aligned_expiry(
+                symbol, profile.min_dte_trading_days, now.date()
+            )
+            if hasattr(self.resolver, "resolve_aligned_expiry")
+            else self.resolver.nearest_valid_expiry(
+                symbol, profile.min_dte_trading_days, now.date()
+            )
         )
         if expiry is None:
             return (
@@ -1442,7 +1706,25 @@ class StrategyEngine:
                 None,
             )
         atm, itm1 = self.resolver.resolve_strikes(symbol, bar.close, side, expiry)
-        candidates = [c for c in (atm, itm1) if c is not None]
+        otm1: Optional[m.Contract] = None
+        if atm is not None and hasattr(self.resolver, "resolve_strike_band"):
+            band = self.resolver.resolve_strike_band(
+                symbol, bar.close, side, expiry, width=1
+            )
+            for c in band:
+                if (side == m.Side.CE and c.strike > atm.strike) or (
+                    side == m.Side.PE and c.strike < atm.strike
+                ):
+                    if otm1 is None or abs(c.strike - atm.strike) < abs(
+                        otm1.strike - atm.strike
+                    ):
+                        otm1 = c
+        candidates: List[m.Contract] = []
+        seen_ckeys: Set[str] = set()
+        for cand in (atm, itm1, otm1):
+            if cand is not None and cand.instrument_key not in seen_ckeys:
+                candidates.append(cand)
+                seen_ckeys.add(cand.instrument_key)
         if not candidates:
             return (
                 self._emit(
@@ -1459,6 +1741,7 @@ class StrategyEngine:
                 None,
             )
 
+        resolved_deltas: Dict[str, float] = {}
         (
             chosen_contract,
             chosen_quote,
@@ -1466,7 +1749,13 @@ class StrategyEngine:
             last_g7_reason,
             last_g7_blocked,
         ) = self._select_candidate_contract(
-            candidates, profile, profile_key, bar, now, shadow_tags, atr14=snap.atr14
+            candidates,
+            profile,
+            profile_key,
+            bar,
+            now,
+            shadow_tags,
+            resolved_deltas=resolved_deltas,
         )
         if chosen_contract is None or chosen_quote is None:
             if last_g7_blocked is not None:
@@ -1481,6 +1770,7 @@ class StrategyEngine:
                     now,
                     contract=b_c,
                     quote=b_q,
+                    fallback_delta=resolved_deltas.get(b_c.instrument_key),
                 )
             g7_detail = ""
             if last_g7_reason == "OPT_QUOTE_STALE":
@@ -1518,12 +1808,23 @@ class StrategyEngine:
                 None,
             )
 
-        delta_fb = 0.52 if chosen_contract == atm else 0.64
-        delta_used = (
-            abs(chosen_quote.delta)
-            if chosen_quote.delta is not None
-            else delta_fb
-        )
+        delta_used = resolved_deltas.get(chosen_contract.instrument_key)
+        if delta_used is None or delta_used <= 0:
+            return (
+                self._emit(
+                    m.DecisionEvent(
+                        now,
+                        lane,
+                        symbol,
+                        bar.ts,
+                        m.DecisionStatus.REJECTED_ELIGIBILITY,
+                        "DELTA_UNAVAILABLE",
+                        shadow_tags=tuple(chosen_shadow_tags),
+                    )
+                ),
+                None,
+                None,
+            )
         u_sl_dist = profile.sl_atr_mult * snap.atr14
         u_sl = (bar.close - u_sl_dist) if side == m.Side.CE else (bar.close + u_sl_dist)
         opt_risk_pts = compute_opt_risk_pts(
@@ -1571,6 +1872,8 @@ class StrategyEngine:
             snap=snap,
             bar=bar,
         )
+        if not entry_telemetry.get("opt_delta"):
+            entry_telemetry["opt_delta"] = round(delta_used, 4)
         entry_telemetry["u_drift_5m_atr"] = u_drift_5m_atr
         entry_telemetry["structural_risk_pts"] = structural_risk_pts
         entry_telemetry["opt_risk_pts"] = opt_risk_pts
@@ -1583,7 +1886,7 @@ class StrategyEngine:
         if self._apply_filter(
             "OI_SHORT_COVERING",
             profile_key,
-            oi_regime_val == "SHORT_COVERING",
+            side == m.Side.PE and oi_regime_val == "SHORT_COVERING",
             chosen_shadow_tags,
         ):
             self._maybe_spawn_ghost(
@@ -1596,7 +1899,7 @@ class StrategyEngine:
                 now,
                 contract=chosen_contract,
                 quote=chosen_quote,
-                fallback_delta=delta_fb,
+                fallback_delta=delta_used,
             )
             return (
                 self._emit(
@@ -1643,7 +1946,7 @@ class StrategyEngine:
                     now,
                     contract=chosen_contract,
                     quote=chosen_quote,
-                    fallback_delta=delta_fb,
+                    fallback_delta=delta_used,
                 )
                 return (
                     self._emit(
@@ -1692,7 +1995,7 @@ class StrategyEngine:
                     now,
                     contract=chosen_contract,
                     quote=chosen_quote,
-                    fallback_delta=delta_fb,
+                    fallback_delta=delta_used,
                 )
                 return (
                     self._emit(
@@ -1778,7 +2081,7 @@ class StrategyEngine:
                 now,
                 contract=chosen_contract,
                 quote=chosen_quote,
-                fallback_delta=delta_fb,
+                fallback_delta=delta_used,
             )
             return (
                 self._emit(
@@ -1820,9 +2123,14 @@ class StrategyEngine:
             entry_telemetry["filter_warmup_blind_list"] = warmup_blind_filters
 
         max_iv_spike_pct = float(cfg.MAX_PRE_ENTRY_IV_SPIKE_5M_PCT)
+        opt_iv_val = entry_telemetry.get("opt_iv")
         opt_iv_delta_5m = entry_telemetry.get("opt_iv_delta_5m")
+        iv_scale = (
+            100.0 if (opt_iv_val is not None and float(opt_iv_val) <= 1.0) else 1.0
+        )
         iv_abs_spike_ok = (
-            opt_iv_delta_5m is not None and float(opt_iv_delta_5m) >= 0.50
+            opt_iv_delta_5m is not None
+            and (float(opt_iv_delta_5m) * iv_scale) >= 0.50
         )
         opt_micro_skew = entry_telemetry.get("opt_micro_skew")
         skew_confirms_blowoff = (
@@ -1854,7 +2162,7 @@ class StrategyEngine:
                 now,
                 contract=chosen_contract,
                 quote=chosen_quote,
-                fallback_delta=delta_fb,
+                fallback_delta=delta_used,
             )
             return (
                 self._emit(
@@ -1877,16 +2185,8 @@ class StrategyEngine:
                 None,
             )
 
-        # Enriched non-blocking shadow tags for v4.6 data collection
+        # Enriched non-blocking shadow tags for data collection
         br = bar.bar_range
-        if br > 0:
-            close_pos = (
-                (bar.close - bar.low) / br
-                if side == m.Side.CE
-                else (bar.high - bar.close) / br
-            )
-            if close_pos < 0.55:
-                chosen_shadow_tags.append("CLOSE_WEAK_55")
         if setup_reason == "EMA_PULLBACK" and snap.atr14 > 0 and br > 1.80 * snap.atr14:
             chosen_shadow_tags.append("EMA_CLIMAX_BAR")
         if snap.adx14 < 15.0:
@@ -1958,15 +2258,7 @@ class StrategyEngine:
         now: datetime,
         defer_commit: bool = False,
     ) -> Tuple[Optional[m.DecisionEvent], Optional[m.Signal], Optional[m.RiskVerdict]]:
-        buy_chg = compute_order_charges(
-            profile.exchange, "BUY", chosen_contract.lot_size, chosen_quote.ask
-        )["total"]
-        sell_chg = compute_order_charges(
-            profile.exchange, "SELL", chosen_contract.lot_size, chosen_quote.ask
-        )["total"]
-        verdict = self.risk.evaluate(
-            sig, profile, open_positions, buy_chg + sell_chg, now
-        )
+        verdict = self.risk.evaluate(sig, profile, open_positions, now)
         if not verdict.approved:
             self._maybe_spawn_ghost(
                 f"RISK_{verdict.reason_code}",
@@ -1978,6 +2270,7 @@ class StrategyEngine:
                 now,
                 contract=chosen_contract,
                 quote=chosen_quote,
+                fallback_delta=sig.delta_used,
             )
             return (
                 self._emit(
@@ -1996,9 +2289,9 @@ class StrategyEngine:
                 verdict,
             )
 
-        max_sprd_r = float(getattr(cfg, "MAX_FRICTION_SPREAD_R", 0.35))
-        max_fee_r = float(getattr(cfg, "MAX_FRICTION_FEE_R", 0.25))
-        max_tot_r = float(getattr(cfg, "MAX_FRICTION_TOTAL_R", 0.45))
+        max_sprd_r = float(getattr(cfg, "MAX_FRICTION_SPREAD_R", 0.20))
+        max_fee_r = float(getattr(cfg, "MAX_FRICTION_FEE_R", 0.15))
+        max_tot_r = float(getattr(cfg, "MAX_FRICTION_TOTAL_R", 0.30))
         total_1r_inr = sig.opt_risk_pts * verdict.lots * chosen_contract.lot_size
         spread_frac = (
             (chosen_quote.abs_spread / sig.opt_risk_pts)
@@ -2070,9 +2363,6 @@ class StrategyEngine:
                 None,
                 verdict,
             )
-        if spread_frac > 0.25 or fee_frac > 0.18:
-            chosen_shadow_tags.append("FRICTION_MODERATE")
-            sig.shadow_tags = tuple(chosen_shadow_tags)
 
         live_q = self.md.latest_quote(chosen_contract.instrument_key)
         max_chase_px = sig.signal_ask + cfg.MAX_CHASE_TICKS * chosen_contract.tick_size
@@ -2088,6 +2378,7 @@ class StrategyEngine:
                 now,
                 contract=chosen_contract,
                 quote=live_q or chosen_quote,
+                fallback_delta=sig.delta_used,
             )
             return (
                 self._emit(
@@ -2111,6 +2402,14 @@ class StrategyEngine:
             if struct_pts is not None:
                 sig.entry_telemetry["structural_1r_inr"] = round(
                     float(struct_pts) * verdict.lots * chosen_contract.lot_size, 2
+                )
+            top5_bid_qty = sig.entry_telemetry.get("opt_top5_bid_qty")
+            if top5_bid_qty is not None and int(top5_bid_qty) > 0:
+                order_qty = upstox_order_quantity(
+                    profile.exchange, verdict.lots, chosen_contract.lot_size
+                )
+                sig.entry_telemetry["entry_order_qty_pct_of_top5_bid"] = round(
+                    (float(order_qty) / float(top5_bid_qty)) * 100.0, 1
                 )
         if not defer_commit:
             self._seen_keys.add(sig_id)

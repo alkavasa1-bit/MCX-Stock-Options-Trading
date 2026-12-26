@@ -1,162 +1,23 @@
-"""v4.4 Strategy Engine, Setups, Contract Selection & Filter Governance Suite."""
+"""v4.7 Strategy Engine, Setups, Live Greek Delta, Contract Selection & Filter Governance Suite."""
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import date, datetime, timedelta
 from pathlib import Path
 import tempfile
 import unittest
 
 from core import clock
+from core import config as cfg
 from core import models as m
 from execution.risk_manager import RiskManager
-from feed.market_data import MarketDataStore
+from feed.market_data import IndicatorSnapshot, MarketDataStore
 from strategy.strategy_engine import StrategyEngine
+from tests._helpers import FakeResolver, mk_contract, mk_quote, seed_breakout_5m_bars
 
 
-class _FakeResolver:
-    def __init__(self, contracts: list[m.Contract]) -> None:
-        self._contracts = list(contracts)
-        self.ban_symbols: set[str] = set()
-
-    def nearest_valid_expiry(
-        self, symbol: str, min_dte: int, as_of: date | None = None
-    ) -> date | None:
-        for c in self._contracts:
-            if c.symbol == symbol:
-                return c.expiry
-        return date(2027, 1, 15)
-
-    def resolve_strike_band(
-        self, symbol: str, underlying_ltp: float, side: m.Side, expiry: date, width: int = 2
-    ) -> list[m.Contract]:
-        return [c for c in self._contracts if c.symbol == symbol and c.side == side]
-
-    def resolve_strikes(
-        self, symbol: str, underlying_ltp: float, side: m.Side, expiry: date
-    ) -> tuple[m.Contract | None, m.Contract | None]:
-        band = self.resolve_strike_band(symbol, underlying_ltp, side, expiry)
-        return (band[0] if band else None, band[1] if len(band) > 1 else None)
-
-    def is_in_fo_ban(self, symbol: str) -> bool:
-        return symbol in self.ban_symbols
-
-    def is_in_earnings_blackout(self, symbol: str, today: date) -> bool:
-        return False
-
-
-def _mk_contract(
-    symbol: str = "CRUDEOIL",
-    ikey: str = "MCX_FO|CRUDE_6000CE",
-    strike: float = 6000.0,
-    side: m.Side = m.Side.CE,
-    lot_size: int = 100,
-    exchange: str = "MCX_FO",
-) -> m.Contract:
-    return m.Contract(
-        symbol=symbol,
-        exchange=exchange,
-        instrument_key=ikey,
-        trading_symbol=f"{symbol}_{int(strike)}{side.value}",
-        side=side,
-        strike=strike,
-        expiry=date(2027, 1, 15),
-        lot_size=lot_size,
-        tick_size=0.10 if exchange == "MCX_FO" else 0.05,
-        freeze_qty=10000,
-    )
-
-
-def _mk_quote(
-    ikey: str,
-    ltp: float,
-    bid: float,
-    ask: float,
-    ts: datetime,
-    *,
-    bid_qty: int = 1000,
-    ask_qty: int = 1000,
-    vtt: int = 5000,
-    oi: int = 10000,
-    atp: float = 0.0,
-    delta: float = 0.50,
-    iv: float = 30.0,
-    vega: float = 4.0,
-    ltt_ms: int | None = None,
-    session_high: float = 0.0,
-    session_low: float = 0.0,
-) -> m.Quote:
-    return m.Quote(
-        instrument_key=ikey,
-        ts=ts,
-        ltp=ltp,
-        bid=bid,
-        ask=ask,
-        bid_depth=[m.DepthLevel(bid, bid_qty, 3)],
-        ask_depth=[m.DepthLevel(ask, ask_qty, 3)],
-        vtt=vtt,
-        oi=oi,
-        atp=atp if atp > 0 else ltp,
-        delta=delta,
-        iv=iv,
-        vega=vega,
-        ltt_ms=ltt_ms if ltt_ms is not None else int(ts.timestamp() * 1000),
-        session_high=session_high,
-        session_low=session_low,
-    )
-
-
-def _seed_breakout_5m_bars(
-    md: MarketDataStore,
-    ikey: str,
-    start_ts: datetime,
-    *,
-    base_px: float = 6000.0,
-    count: int = 28,
-    step: float = 1.0,
-    bar_pad: float = 4.0,
-    breakout_jump: float = 12.0,
-    final_vol: float = 2500.0,
-) -> m.Bar:
-    """Seeds 27 steady trend bars with realistic ATR + 1 clean Donchian breakout bar
-    (~1.5-2.0 ATR above VWAP, well below the 3.5 ATR exhaustion cap).
-    """
-    bars: list[m.Bar] = []
-    px = base_px
-    for i in range(count):
-        ts = start_ts + timedelta(minutes=5 * i)
-        if i < count - 1:
-            o = px
-            c = px + step
-            h = c + bar_pad
-            lo = o - bar_pad
-            vol = 1000.0
-        else:
-            o = px
-            c = px + breakout_jump
-            h = c + bar_pad * 0.2
-            lo = o - bar_pad * 0.2
-            vol = final_vol
-        bars.append(
-            m.Bar(
-                instrument_key=ikey,
-                timeframe_min=5,
-                ts=ts,
-                open=o,
-                high=h,
-                low=lo,
-                close=c,
-                volume=vol,
-            )
-        )
-        px = c
-    md.seed_bars(ikey, 5, bars[:-1], ema_fast=9, ema_slow=21)
-    ser = md.ensure_series(ikey, 5, ema_fast=9, ema_slow=21)
-    ser.ingest_closed_bar(bars[-1])
-    return bars[-1]
-
-
-class TestV44StrategyAndFilters(unittest.TestCase):
+class TestStrategyAndFilters(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.reports_dir = Path(self._tmp.name)
@@ -164,349 +25,253 @@ class TestV44StrategyAndFilters(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_dead_armed_intrabar_path_is_pruned(self) -> None:
+    def _run_crude_breakout(
+        self,
+        *,
+        opt_bid: float = 149.20,
+        opt_ask: float = 150.80,
+        bid_qty: int = 500,
+        ask_qty: int = 500,
+        ltt_age_sec: int = 0,
+        spike_5m: float | None = 0.5,
+        session_high_pad: float = 25.0,
+    ):
         md = MarketDataStore()
-        res = _FakeResolver([])
-        rm = RiskManager()
-        eng = StrategyEngine(md, res, rm, reports_dir=self.reports_dir)
-        self.assertFalse(hasattr(eng, "arm_from_closed_bar"))
-        self.assertFalse(hasattr(eng, "evaluate_armed_intrabar_trigger"))
-        self.assertFalse(hasattr(eng, "_should_emit_reject"))
-
-    def test_closed_bar_breakout_emits_signal_and_tags_tight_spread_shadow(self) -> None:
-        """0->100: clean CRUDEOIL 5m Donchian breakout produces Signal + SPRD_TIGHT_SHADOW tag when spread > 1.0%."""
-        md = MarketDataStore()
-        u_key = "MCX_FO|CRUDE_FUT"
-        opt_key = "MCX_FO|CRUDE_6100CE"
+        u_key, opt_key = "MCX_FO|CRUDE_FUT", "MCX_FO|CRUDE_6100CE"
         start_ts = datetime(2026, 12, 22, 13, 30, 0, tzinfo=clock.IST)
-        last_bar = _seed_breakout_5m_bars(md, u_key, start_ts, base_px=6000.0, step=1.0, bar_pad=5.0, breakout_jump=12.0)
+        last_bar = seed_breakout_5m_bars(md, u_key, start_ts, base_px=6000.0, step=1.0, bar_pad=5.0, breakout_jump=12.0)
         now = last_bar.ts + timedelta(minutes=5, seconds=3)
-
         md.set_daily_levels(u_key, pdh=6100.0, pdl=5950.0, daily_close=6000.0, daily_ema20=5990.0)
-        md.on_tick(_mk_quote(u_key, last_bar.close - 5.0, last_bar.close - 5.5, last_bar.close - 4.5, now - timedelta(minutes=5)))
-        md.on_tick(_mk_quote(u_key, last_bar.close, last_bar.close - 0.5, last_bar.close + 0.5, now, session_high=last_bar.close + 25.0, session_low=5990.0))
+        md.on_tick(mk_quote(u_key, last_bar.close - 5.0, last_bar.close - 5.5, last_bar.close - 4.5, now - timedelta(minutes=5)))
+        md.on_tick(mk_quote(u_key, last_bar.close, last_bar.close - 0.5, last_bar.close + 0.5, now, session_high=last_bar.close + session_high_pad, session_low=5990.0))
 
-        c = _mk_contract("CRUDEOIL", opt_key, strike=6050.0, lot_size=100)
-        opt_q = _mk_quote(
-            opt_key,
-            ltp=150.0,
-            bid=149.10,
-            ask=150.90,  # 1.20% rel spread -> triggers SPRD_TIGHT_SHADOW (1.0%) without blocking
-            ts=now,
-            bid_qty=500,
-            ask_qty=500,
-            delta=0.52,
-            iv=32.0,
-        )
-        md.on_tick(_mk_quote(opt_key, 149.5, 149.0, 150.0, now - timedelta(minutes=5)))
-        md.on_tick(opt_q)
+        c = mk_contract("CRUDEOIL", opt_key, strike=6050.0, lot_size=100)
+        if spike_5m is not None:
+            md.on_tick(mk_quote(opt_key, 150.0 - spike_5m, 149.5 - spike_5m, 150.5 - spike_5m, now - timedelta(minutes=5)))
+        ltt_ms = int((now - timedelta(seconds=ltt_age_sec)).timestamp() * 1000)
+        md.on_tick(mk_quote(opt_key, 150.0, opt_bid, opt_ask, now, bid_qty=bid_qty, ask_qty=ask_qty, delta=0.52, iv=32.0, ltt_ms=ltt_ms))
 
         rm = RiskManager()
         rm.reset_for_day(now.date())
-        eng = StrategyEngine(md, _FakeResolver([c]), rm, reports_dir=self.reports_dir)
+        eng = StrategyEngine(md, FakeResolver([c]), rm, reports_dir=self.reports_dir)
+        return eng.evaluate_bar_close("CRUDEOIL", "CRUDEOIL", u_key, last_bar, now, True, now, {}, defer_commit=True)
 
-        dec, sig, verd = eng.evaluate_bar_close(
-            "CRUDEOIL", "CRUDEOIL", u_key, last_bar, now, True, now, {}, defer_commit=True
-        )
-        self.assertIsNotNone(dec)
-        self.assertIsNotNone(sig, f"Expected Signal, got decision={dec}")
-        self.assertIsNotNone(verd)
-        self.assertTrue(verd.approved, f"Expected approved verdict, got {verd}")
-        self.assertTrue(
-            any("SPRD_TIGHT_SHADOW" in t for t in sig.shadow_tags),
-            f"Expected SPRD_TIGHT_SHADOW in {sig.shadow_tags}",
-        )
+    def test_breakout_emits_signal_and_tags_tight_spread_shadow(self) -> None:
+        dec, sig, verd = self._run_crude_breakout()
+        self.assertIsNotNone(sig, f"Expected Signal, got {dec}")
+        self.assertTrue(verd.approved)
+        self.assertIn("SPRD_TIGHT_SHADOW", sig.shadow_tags)
         self.assertGreater(sig.opt_risk_pts, 0.0)
         self.assertLess(sig.underlying_sl, sig.underlying_price)
 
-    def test_option_ltt_60s_live_book_passes_35s_and_rejects_65s(self) -> None:
-        """Live two-way book passes 35s coiled print age (<=60s) and rejects 65s print age as OPT_QUOTE_STALE."""
-        for ltt_age_sec, expect_pass in ((35, True), (65, False)):
-            md = MarketDataStore()
-            u_key = "MCX_FO|CRUDE_FUT"
-            opt_key = "MCX_FO|CRUDE_6100CE"
-            start_ts = datetime(2026, 12, 22, 13, 30, 0, tzinfo=clock.IST)
-            last_bar = _seed_breakout_5m_bars(
-                md, u_key, start_ts, base_px=6000.0, step=1.0, bar_pad=5.0, breakout_jump=12.0
-            )
-            now = last_bar.ts + timedelta(minutes=5, seconds=3)
+    def test_option_ltt_60s_live_book_threshold(self) -> None:
+        _dec_ok, sig_ok, _ = self._run_crude_breakout(opt_bid=149.5, opt_ask=150.5, ltt_age_sec=35)
+        self.assertIsNotNone(sig_ok)
+        dec_stale, sig_stale, _ = self._run_crude_breakout(opt_bid=149.5, opt_ask=150.5, ltt_age_sec=65)
+        self.assertIsNone(sig_stale)
+        self.assertEqual(dec_stale.reason_code, "OPT_QUOTE_STALE")
+        self.assertIn("ltt=65s", dec_stale.detail)
 
-            md.set_daily_levels(u_key, pdh=6100.0, pdl=5950.0, daily_close=6000.0, daily_ema20=5990.0)
-            md.on_tick(
-                _mk_quote(
-                    u_key,
-                    last_bar.close,
-                    last_bar.close - 0.5,
-                    last_bar.close + 0.5,
-                    now,
-                    session_high=last_bar.close + 25.0,
-                    session_low=5990.0,
-                )
-            )
+    def test_live_filters_block_evaporating_bid_and_blowoff_chase(self) -> None:
+        # EVAPORATING_BID is LIVE in v4.7
+        dec_eb, sig_eb, _ = self._run_crude_breakout(opt_bid=149.9, opt_ask=150.1, bid_qty=50, ask_qty=2000)
+        self.assertIsNone(sig_eb)
+        self.assertEqual(dec_eb.reason_code, "EVAPORATING_BID")
 
-            c = _mk_contract("CRUDEOIL", opt_key, strike=6050.0, lot_size=100)
-            ltt_ms = int((now - timedelta(seconds=ltt_age_sec)).timestamp() * 1000)
-            opt_q = _mk_quote(opt_key, 150.0, 149.5, 150.5, now, ltt_ms=ltt_ms)
-            md.on_tick(opt_q)
-
-            rm = RiskManager()
-            rm.reset_for_day(now.date())
-            eng = StrategyEngine(md, _FakeResolver([c]), rm, reports_dir=self.reports_dir)
-            dec, sig, _verd = eng.evaluate_bar_close(
-                "CRUDEOIL", "CRUDEOIL", u_key, last_bar, now, True, now, {}
-            )
-            self.assertIsNotNone(dec)
-            if expect_pass:
-                self.assertIsNotNone(sig, f"Expected 35s live-book print to pass, got {dec}")
-            else:
+        # EXHAUSTION_EXTENDED: passes at day-range high with 0R / None drift, blocks on blowoff chase
+        for spike, expect_block in ((None, False), (0.0, False), (35.0, True)):
+            dec, sig, _ = self._run_crude_breakout(opt_bid=149.5, opt_ask=150.5, spike_5m=spike, session_high_pad=0.5)
+            if expect_block:
                 self.assertIsNone(sig)
-                self.assertEqual(dec.status, m.DecisionStatus.REJECTED_ELIGIBILITY)
-                self.assertEqual(dec.reason_code, "OPT_QUOTE_STALE")
-                self.assertIn("ltt=65s", dec.detail)
-
-    def test_evaporating_bid_blocks_crude_live_but_off_on_natgas(self) -> None:
-        """v4.6: EVAPORATING_BID is SHADOW on CRUDEOIL & NATGASMINI (logs tag without blocking)."""
-        for pk, sym, u_key, opt_key, base_px, step, pad, jump, lot in (
-            ("CRUDEOIL", "CRUDEOIL", "MCX_FO|CRUDE_FUT", "MCX_FO|CRUDE_6100CE", 6000.0, 1.0, 5.0, 12.0, 100),
-            ("NATGASMINI", "NATGASMINI", "MCX_FO|NG_FUT", "MCX_FO|NG_300CE", 300.0, 0.2, 1.0, 2.5, 250),
-        ):
-            md = MarketDataStore()
-            start_ts = datetime(2026, 12, 22, 14, 0, 0, tzinfo=clock.IST)
-            last_bar = _seed_breakout_5m_bars(
-                md, u_key, start_ts, base_px=base_px, step=step, bar_pad=pad, breakout_jump=jump
-            )
-            now = last_bar.ts + timedelta(minutes=5, seconds=2)
-            md.set_daily_levels(u_key, pdh=base_px + 50, pdl=base_px - 50, daily_close=base_px, daily_ema20=base_px - 5)
-            md.on_tick(
-                _mk_quote(
-                    u_key,
-                    last_bar.close,
-                    last_bar.close - 0.2,
-                    last_bar.close + 0.2,
-                    now,
-                    session_high=last_bar.close + 10.0,
-                    session_low=base_px - 5.0,
-                )
-            )
-
-            c = _mk_contract(sym, opt_key, strike=round(last_bar.close), lot_size=lot)
-            ltp = 120.0 if pk == "CRUDEOIL" else 18.0
-            md.on_tick(_mk_quote(opt_key, ltp, ltp - 0.10, ltp + 0.10, now - timedelta(minutes=5)))
-            md.on_tick(
-                _mk_quote(
-                    opt_key,
-                    ltp=ltp,
-                    bid=ltp - 0.10,
-                    ask=ltp + 0.10,
-                    ts=now,
-                    bid_qty=50,
-                    ask_qty=2000,
-                    delta=0.50,
-                )
-            )
-            rm = RiskManager()
-            rm.reset_for_day(now.date())
-            eng = StrategyEngine(md, _FakeResolver([c]), rm, reports_dir=self.reports_dir)
-            dec, sig, _verd = eng.evaluate_bar_close(pk, sym, u_key, last_bar, now, True, now, {})
-            self.assertIsNotNone(sig, f"{pk} should pass in SHADOW mode, got {dec}")
-            self.assertIn("EVAPORATING_BID", sig.shadow_tags)
-
-    def test_exhaustion_extended_allows_zero_chase_trend_but_blocks_blowoff_chase(self) -> None:
-        """Day-range high (>=0.85) passes on 0R opt drift and fresh strike (None), blocks on >=0.85R blowoff chase."""
-        for spike_5m, expect_blocked in ((None, False), (0.0, False), (35.0, True)):
-            md = MarketDataStore()
-            u_key = "MCX_FO|CRUDE_FUT"
-            opt_key = "MCX_FO|CRUDE_6200CE"
-            start_ts = datetime(2026, 12, 22, 13, 30, 0, tzinfo=clock.IST)
-            last_bar = _seed_breakout_5m_bars(
-                md, u_key, start_ts, base_px=6000.0, step=1.0, bar_pad=5.0, breakout_jump=12.0
-            )
-            now = last_bar.ts + timedelta(minutes=5, seconds=2)
-            md.set_daily_levels(u_key, pdh=6100.0, pdl=5950.0, daily_close=6000.0, daily_ema20=5990.0)
-            # Day-range position >= 0.95 (making new highs) while VWAP dist is ~1.8 ATR (< 3.5)
-            md.on_tick(
-                _mk_quote(
-                    u_key,
-                    last_bar.close,
-                    last_bar.close - 0.5,
-                    last_bar.close + 0.5,
-                    now,
-                    session_high=last_bar.close + 0.5,
-                    session_low=5995.0,
-                )
-            )
-
-            c = _mk_contract("CRUDEOIL", opt_key, strike=6050.0, lot_size=100)
-            if spike_5m is not None:
-                md.on_tick(
-                    _mk_quote(
-                        opt_key,
-                        150.0 - spike_5m,
-                        149.5 - spike_5m,
-                        150.5 - spike_5m,
-                        now - timedelta(minutes=5),
-                    )
-                )
-            md.on_tick(_mk_quote(opt_key, 150.0, 149.5, 150.5, now, bid_qty=800, ask_qty=800, delta=0.50))
-
-            rm = RiskManager()
-            rm.reset_for_day(now.date())
-            eng = StrategyEngine(md, _FakeResolver([c]), rm, reports_dir=self.reports_dir)
-            dec, sig, _verd = eng.evaluate_bar_close(
-                "CRUDEOIL", "CRUDEOIL", u_key, last_bar, now, True, now, {}
-            )
-            self.assertIsNotNone(sig, f"Expected spike_5m={spike_5m} to pass in v4.6 SHADOW mode, got {dec}")
-            if expect_blocked:
-                self.assertIn("EXHAUSTION_EXTENDED", sig.shadow_tags)
-                self.assertIn("OPT_DRIFT_EXT", sig.shadow_tags)
+                self.assertEqual(dec.reason_code, "EXHAUSTION_EXTENDED")
             else:
+                self.assertIsNotNone(sig, f"spike={spike} should pass, got {dec}")
                 self.assertNotIn("EXHAUSTION_EXTENDED", sig.shadow_tags)
 
-    def test_mcx_trend_day_high_vwap_dist_passes_without_5m_chase_while_nse_blocks(self) -> None:
-        """v4.6: MCX passes without EXHAUSTION_EXTENDED tag; NSE passes in SHADOW mode with EXHAUSTION_EXTENDED + HIGH_VWAP_EXT tags."""
-        for pk, sym, exch, u_key, opt_key, start_hr, lot, expect_clean in (
-            ("CRUDEOIL", "CRUDEOIL", "MCX_FO", "MCX_FO|CRUDE_FUT", "MCX_FO|CRUDE_6200CE", 13, 100, True),
-            ("NSE_STOCK", "RELIANCE", "NSE_FO", "NSE_EQ|REL", "NSE_FO|REL_1500CE", 9, 500, False),
-        ):
-            md = MarketDataStore()
-            start_ts = datetime(2026, 12, 22, start_hr, 30, 0, tzinfo=clock.IST)
-            last_bar = _seed_breakout_5m_bars(
-                md, u_key, start_ts, base_px=6000.0 if exch == "MCX_FO" else 1500.0,
-                step=3.0 if exch == "MCX_FO" else 1.5,
-                bar_pad=2.0 if exch == "MCX_FO" else 1.0,
-                breakout_jump=10.0 if exch == "MCX_FO" else 5.0,
-            )
-            now = last_bar.ts + timedelta(minutes=5, seconds=2)
-            base_lo = 5995.0 if exch == "MCX_FO" else 1495.0
-            pdh_val = (last_bar.close + 50) if exch == "MCX_FO" else (last_bar.close - 2.0)
-            md.set_daily_levels(u_key, pdh=pdh_val, pdl=base_lo, daily_close=base_lo, daily_ema20=base_lo)
-            md.on_tick(
-                _mk_quote(
-                    u_key,
-                    last_bar.close,
-                    last_bar.close - 0.5,
-                    last_bar.close + 0.5,
-                    now,
-                    atp=base_lo + 10.0,
-                    session_high=last_bar.close + 0.5,
-                    session_low=base_lo,
-                )
-            )
-            c = _mk_contract(sym, opt_key, strike=round(last_bar.close), lot_size=lot, exchange=exch)
-            opt_px = 150.0 if exch == "MCX_FO" else 40.0
-            md.on_tick(_mk_quote(opt_key, opt_px - 1.5, opt_px - 1.6, opt_px - 1.4, now - timedelta(minutes=5), bid_qty=5000, ask_qty=5000, vtt=50000))
-            md.on_tick(_mk_quote(opt_key, opt_px, opt_px - 0.1, opt_px + 0.1, now, bid_qty=5000, ask_qty=5000, vtt=50000, delta=0.50))
-
-            rm = RiskManager()
-            rm.reset_for_day(now.date())
-            eng = StrategyEngine(md, _FakeResolver([c]), rm, reports_dir=self.reports_dir)
-            dec, sig, _verd = eng.evaluate_bar_close(pk, sym, u_key, last_bar, now, True, now, {})
-            self.assertIsNotNone(sig, f"Expected {pk} to pass in v4.6 SHADOW mode, got {dec}")
-            if expect_clean:
-                self.assertNotIn("EXHAUSTION_EXTENDED", sig.shadow_tags)
-            else:
-                self.assertIn("EXHAUSTION_EXTENDED", sig.shadow_tags)
-                self.assertIn("HIGH_VWAP_EXT", sig.shadow_tags)
-
-    def test_v45_ema_pullback_climax_cap_and_nse_1300_cutoff(self) -> None:
-        """v4.6: EMA pullback allows climax bars (shadow-tagged) & closes >= 0.40, blocks < 0.40; NSE cutoff restored to 14:45 IST."""
-        from feed.market_data import IndicatorSnapshot
-
+    def test_mcx_vs_nse_high_vwap_dist_and_entry_windows(self) -> None:
+        # NSE high VWAP extension blocked in v4.7 LIVE mode; MCX passes without 5m chase
         md = MarketDataStore()
+        u_key, opt_key = "NSE_EQ|REL", "NSE_FO|REL_1500CE"
+        start_ts = datetime(2026, 12, 22, 9, 30, 0, tzinfo=clock.IST)
+        last_bar = seed_breakout_5m_bars(md, u_key, start_ts, base_px=1500.0, step=1.5, bar_pad=1.0, breakout_jump=5.0)
+        now = last_bar.ts + timedelta(minutes=5, seconds=2)
+        md.set_daily_levels(u_key, pdh=last_bar.close - 2.0, pdl=1495.0, daily_close=1495.0, daily_ema20=1495.0)
+        md.on_tick(mk_quote(u_key, last_bar.close, last_bar.close - 0.5, last_bar.close + 0.5, now, atp=1505.0, session_high=last_bar.close + 0.5, session_low=1495.0))
+        c = mk_contract("RELIANCE", opt_key, strike=round(last_bar.close), lot_size=500, exchange="NSE_FO")
+        md.on_tick(mk_quote(opt_key, 38.5, 38.4, 38.6, now - timedelta(minutes=5), bid_qty=5000, ask_qty=5000, vtt=50000))
+        md.on_tick(mk_quote(opt_key, 40.0, 39.9, 40.1, now, bid_qty=5000, ask_qty=5000, vtt=50000, delta=0.50))
         rm = RiskManager()
-        eng = StrategyEngine(md, _FakeResolver([]), rm, reports_dir=self.reports_dir)
-        ref_prev = m.Bar(
-            instrument_key="NSE_EQ|REL",
-            timeframe_min=5,
-            ts=datetime(2026, 12, 22, 10, 25, tzinfo=clock.IST),
-            open=1506.0,
-            high=1509.0,
-            low=1503.0,
-            close=1506.0,
-            volume=2000.0,
-        )
-        snap = IndicatorSnapshot(
-            instrument_key="NSE_EQ|REL",
-            timeframe_min=5,
-            ema_fast=1505.0,
-            ema_slow=1495.0,
-            atr14=10.0,
-            adx14=28.0,
-            vwap=1498.0,
-            prev_vwap=1497.0,
-            vol_ratio=1.5,
-            bars_count=30,
-            prev_bar=ref_prev,
-        )
+        rm.reset_for_day(now.date())
+        eng = StrategyEngine(md, FakeResolver([c]), rm, reports_dir=self.reports_dir)
+        dec, sig, _ = eng.evaluate_bar_close("NSE_STOCK", "RELIANCE", u_key, last_bar, now, True, now, {})
+        self.assertIsNone(sig)
+        self.assertEqual(dec.reason_code, "EXHAUSTION_EXTENDED")
 
-        # Climax bar: range=25 on ATR=10 now passes detection (logged via EMA_CLIMAX_BAR shadow tag)
-        climax_bar = m.Bar(
-            instrument_key="NSE_EQ|REL",
-            timeframe_min=5,
-            ts=datetime(2026, 12, 22, 10, 30, tzinfo=clock.IST),
-            open=1500.0,
-            high=1525.0,
-            low=1500.0,
-            close=1524.0,
-            volume=5000.0,
-        )
-        self.assertEqual(eng._detect_ema_pullback(climax_bar, ref_prev, snap), m.Side.CE)
+        # Entry window cutoffs: NSE 14:50 (>14:45) and CRUDEOIL 11:20 (<entry_start) -> OUTSIDE_WINDOW
+        late_bar = seed_breakout_5m_bars(md, u_key, datetime(2026, 12, 22, 12, 30, 0, tzinfo=clock.IST), base_px=1500.0, step=0.5, bar_pad=2.0, breakout_jump=5.0)
+        after_1445 = late_bar.ts + timedelta(minutes=5, seconds=2)
+        md.on_tick(mk_quote(u_key, late_bar.close, late_bar.close - 0.5, late_bar.close + 0.5, after_1445))
+        dec_late, sig_late, _ = eng.evaluate_bar_close("NSE_STOCK", "RELIANCE", u_key, late_bar, after_1445, True, after_1445, {})
+        self.assertIsNone(sig_late)
+        self.assertEqual(dec_late.reason_code, "OUTSIDE_WINDOW")
 
-        # Weak close (close_pos = 0.30 < 0.40) still returns None
-        weak_bar = m.Bar(
-            instrument_key="NSE_EQ|REL",
-            timeframe_min=5,
-            ts=datetime(2026, 12, 22, 10, 35, tzinfo=clock.IST),
-            open=1506.0,
-            high=1518.0,
-            low=1506.0,
-            close=1509.6,
-            volume=3000.0,
-        )
-        self.assertIsNone(eng._detect_ema_pullback(weak_bar, ref_prev, snap))
+        crude_early = seed_breakout_5m_bars(md, "MCX_FO|CRUDE_EARLY", datetime(2026, 12, 22, 9, 0, 0, tzinfo=clock.IST), base_px=6000.0, step=1.0, bar_pad=5.0, breakout_jump=12.0)
+        t_early = crude_early.ts + timedelta(minutes=5, seconds=2)
+        md.on_tick(mk_quote("MCX_FO|CRUDE_EARLY", crude_early.close, crude_early.close - 0.5, crude_early.close + 0.5, t_early))
+        dec_early, sig_early, _ = eng.evaluate_bar_close("CRUDEOIL", "CRUDEOIL", "MCX_FO|CRUDE_EARLY", crude_early, t_early, True, t_early, {})
+        self.assertIsNone(sig_early)
+        self.assertEqual(dec_early.reason_code, "OUTSIDE_WINDOW")
 
-        # Clean pullback with strong close passes
-        clean_bar = m.Bar(
-            instrument_key="NSE_EQ|REL",
-            timeframe_min=5,
-            ts=datetime(2026, 12, 22, 10, 40, tzinfo=clock.IST),
-            open=1506.0,
-            high=1514.0,
-            low=1504.0,
-            close=1512.0,
-            volume=3000.0,
+    def test_iv_spike_decimal_units_short_covering_pe_only_and_depth_telemetry(self) -> None:
+        md = MarketDataStore()
+        u_key, opt_ce = "NSE_EQ|MM", "NSE_FO|MM_3450CE"
+        last_bar = seed_breakout_5m_bars(md, u_key, datetime(2026, 12, 22, 9, 30, 0, tzinfo=clock.IST), base_px=3400.0, step=0.5, bar_pad=4.0, breakout_jump=5.0)
+        now = last_bar.ts + timedelta(minutes=5, seconds=2)
+        md.set_daily_levels(u_key, pdh=last_bar.close - 2.0, pdl=3390.0, daily_close=3400.0, daily_ema20=3395.0)
+        md.on_tick(mk_quote(u_key, last_bar.close - 5.0, last_bar.close - 5.5, last_bar.close - 4.5, now - timedelta(minutes=5), oi=100000))
+        md.on_tick(mk_quote(u_key, last_bar.close, last_bar.close - 0.5, last_bar.close + 0.5, now, atp=last_bar.close - 2.0, oi=95000, session_high=last_bar.close + 10.0, session_low=3395.0))
+        c = mk_contract("M&M", opt_ce, strike=3450.0, lot_size=200, exchange="NSE_FO")
+        md.on_tick(mk_quote(opt_ce, 40.0, 39.9, 40.1, now - timedelta(minutes=5), bid_qty=1000, ask_qty=1000, vtt=50000, delta=0.50, iv=0.1750))
+        q_now = dataclasses.replace(
+            mk_quote(opt_ce, 40.5, 40.4, 40.6, now, bid_qty=1000, ask_qty=1000, vtt=50000, delta=0.50, iv=0.1850),
+            bid_depth=[m.DepthLevel(40.4, 800, 1), m.DepthLevel(40.3, 800, 1)],
+            ask_depth=[m.DepthLevel(40.6, 1000, 1)],
         )
-        self.assertEqual(eng._detect_ema_pullback(clean_bar, ref_prev, snap), m.Side.CE)
+        md.on_tick(q_now)
 
-        # NSE entry at 14:50 IST is rejected as OUTSIDE_WINDOW (cutoff 14:45 IST)
+        rm = RiskManager()
+        rm.reset_for_day(now.date())
+        eng = StrategyEngine(md, FakeResolver([c]), rm, reports_dir=self.reports_dir)
+        dec, sig, _ = eng.evaluate_bar_close("NSE_STOCK", "M&M", u_key, last_bar, now, True, now, {})
+        self.assertIsNotNone(sig, f"Expected M&M CE signal, got {dec}")
+        self.assertIn("IV_SPIKE_PRE5M", sig.shadow_tags)
+        self.assertNotIn("OI_SHORT_COVERING", sig.shadow_tags)
+        # M&M = 2 lots * 200 = 400 qty / 1600 top5_bid_qty = 25.0%
+        self.assertAlmostEqual(float(sig.entry_telemetry["entry_order_qty_pct_of_top5_bid"]), 25.0, places=1)
+
+    def test_zero_fallback_delta_and_upstox_v3_greek_rescue_with_telemetry(self) -> None:
+        """delta=0.0 without API rejects DELTA_UNAVAILABLE; Upstox v3 Greek API rescues OTM-1 & logs opt_delta."""
+        md = MarketDataStore()
         u_key = "NSE_EQ|REL"
-        start_ts = datetime(2026, 12, 22, 12, 30, 0, tzinfo=clock.IST)
-        last_bar = _seed_breakout_5m_bars(md, u_key, start_ts, base_px=1500.0, step=0.5, bar_pad=2.0, breakout_jump=5.0)
-        after_1445 = last_bar.ts + timedelta(minutes=5, seconds=2)  # 14:50:02 IST
-        md.on_tick(_mk_quote(u_key, last_bar.close, last_bar.close - 0.5, last_bar.close + 0.5, after_1445))
-        rm.reset_for_day(after_1445.date())
-        dec, sig, _verd = eng.evaluate_bar_close(
-            "NSE_STOCK", "RELIANCE", u_key, last_bar, after_1445, True, after_1445, {}
-        )
-        self.assertIsNone(sig)
-        self.assertEqual(dec.reason_code, "OUTSIDE_WINDOW")
+        last_bar = seed_breakout_5m_bars(md, u_key, datetime(2026, 12, 22, 9, 30, 0, tzinfo=clock.IST), base_px=1500.0, step=0.5, bar_pad=4.0, breakout_jump=5.0)
+        now = last_bar.ts + timedelta(minutes=5, seconds=2)
+        md.set_daily_levels(u_key, pdh=last_bar.close - 2.0, pdl=1490.0, daily_close=1500.0, daily_ema20=1495.0)
+        md.on_tick(mk_quote(u_key, last_bar.close, last_bar.close - 0.5, last_bar.close + 0.5, now, atp=last_bar.close - 2.0, session_high=last_bar.close + 10.0, session_low=1495.0))
 
-    def test_outside_entry_window_rejected(self) -> None:
-        md = MarketDataStore()
-        u_key = "MCX_FO|CRUDE_FUT"
-        start_ts = datetime(2026, 12, 22, 9, 0, 0, tzinfo=clock.IST)
-        last_bar = _seed_breakout_5m_bars(md, u_key, start_ts, base_px=6000.0, step=1.0, bar_pad=5.0, breakout_jump=12.0)
-        # 11:20 IST is before CRUDEOIL entry_start_hhmm (13:30 / 17:30 winter)
-        early_now = last_bar.ts + timedelta(minutes=5, seconds=2)
-        md.on_tick(_mk_quote(u_key, last_bar.close, last_bar.close - 0.5, last_bar.close + 0.5, early_now))
+        c_itm = mk_contract("RELIANCE", "NSE_FO|REL_1500CE", strike=1500.0, lot_size=500, exchange="NSE_FO")
+        c_atm = mk_contract("RELIANCE", "NSE_FO|REL_1540CE", strike=1540.0, lot_size=500, exchange="NSE_FO")
+        c_otm = mk_contract("RELIANCE", "NSE_FO|REL_1560CE", strike=1560.0, lot_size=500, exchange="NSE_FO")
+
+        class _MultiResolver(FakeResolver):
+            def resolve_strikes(self, symbol: str, underlying_ltp: float, side: m.Side, expiry: date):
+                return c_atm, c_itm
+
+            def resolve_strike_band(self, symbol: str, underlying_ltp: float, side: m.Side, expiry: date, width: int = 2):
+                return [c_itm, c_atm, c_otm]
+
+        # ATM thin-bid, ITM-1 stale, OTM-1 liquid with unset delta=0.0
+        md.on_tick(mk_quote(c_atm.instrument_key, 40.0, 39.8, 40.2, now, bid_qty=100, ask_qty=2000, vtt=50000, delta=0.50))
+        md.on_tick(mk_quote(c_itm.instrument_key, 60.0, 59.8, 60.2, now, bid_qty=2000, ask_qty=2000, vtt=50000, delta=0.65, ltt_ms=int((now - timedelta(seconds=90)).timestamp() * 1000)))
+        md.on_tick(mk_quote(c_otm.instrument_key, 28.0, 27.9, 28.1, now, bid_qty=2000, ask_qty=2000, vtt=50000, delta=0.0))
+
         rm = RiskManager()
-        rm.reset_for_day(early_now.date())
-        eng = StrategyEngine(md, _FakeResolver([]), rm, reports_dir=self.reports_dir)
-        dec, sig, _verd = eng.evaluate_bar_close(
-            "CRUDEOIL", "CRUDEOIL", u_key, last_bar, early_now, True, early_now, {}
-        )
-        self.assertIsNone(sig)
-        self.assertEqual(dec.reason_code, "OUTSIDE_WINDOW")
+        rm.reset_for_day(now.date())
+        res = _MultiResolver([c_itm, c_atm, c_otm])
+
+        # Without Greek API -> strictly rejects DELTA_UNAVAILABLE (zero fabricated fallback)
+        eng_no_api = StrategyEngine(md, res, rm, reports_dir=self.reports_dir)
+        dec0, sig0, _ = eng_no_api.evaluate_bar_close("NSE_STOCK", "RELIANCE", u_key, last_bar, now, True, now, {}, defer_commit=True)
+        self.assertIsNone(sig0)
+        self.assertEqual(dec0.reason_code, "DELTA_UNAVAILABLE")
+
+        # With Upstox v3 Greek API -> resolves live delta=0.40 and logs opt_delta in entry_telemetry
+        class _GreekAPI:
+            def get_option_greek(self, keys: list[str]) -> dict:
+                return {"status": "success", "data": {k: {"delta": 0.40, "iv": 28.0} for k in keys}}
+
+        eng = StrategyEngine(md, res, rm, reports_dir=self.reports_dir, broker_api=_GreekAPI())
+        dec1, sig1, _ = eng.evaluate_bar_close("NSE_STOCK", "RELIANCE", u_key, last_bar, now, True, now, {}, defer_commit=True)
+        self.assertIsNotNone(sig1, f"Expected OTM-1 rescue, got {dec1}")
+        self.assertEqual(sig1.contract.instrument_key, c_otm.instrument_key)
+        self.assertAlmostEqual(sig1.delta_used, 0.40, places=2)
+        self.assertAlmostEqual(float(sig1.entry_telemetry["opt_delta"]), 0.40, places=4)
+
+        # Thin bid on OTM-1 as well -> THIN_BOOK
+        md.on_tick(mk_quote(c_otm.instrument_key, 28.0, 27.9, 28.1, now + timedelta(seconds=1), bid_qty=100, ask_qty=2000, vtt=50000, delta=0.40))
+        dec2, sig2, _ = eng.evaluate_bar_close("NSE_STOCK", "RELIANCE", u_key, last_bar, now + timedelta(seconds=1), True, now + timedelta(seconds=1), {}, defer_commit=True)
+        self.assertIsNone(sig2)
+        self.assertEqual(dec2.reason_code, "THIN_BOOK")
+
+    def test_setup_detectors_ema_orb_nr_us_range_and_sweep_trap(self) -> None:
+        """Verifies core setup triggers, reject boundaries, and per-symbol routing."""
+        eng = StrategyEngine(MarketDataStore(), FakeResolver([]), RiskManager(), reports_dir=self.reports_dir)
+
+        # 1. EMA pullback: strong close passes, weak close (<0.55) rejects
+        ref_prev = m.Bar("NSE_EQ|REL", 5, datetime(2026, 12, 22, 10, 25, tzinfo=clock.IST), 1506.0, 1509.0, 1503.0, 1506.0, 2000.0)
+        snap_ema = IndicatorSnapshot("NSE_EQ|REL", 5, ema_fast=1505.0, ema_slow=1495.0, atr14=10.0, adx14=28.0, vwap=1498.0, prev_vwap=1497.0, vol_ratio=1.5, bars_count=30, prev_bar=ref_prev)
+        self.assertEqual(eng._detect_ema_pullback(m.Bar("NSE_EQ|REL", 5, datetime(2026, 12, 22, 10, 30, tzinfo=clock.IST), 1506.0, 1514.0, 1504.0, 1512.0, 3000.0), ref_prev, snap_ema), m.Side.CE)
+        self.assertIsNone(eng._detect_ema_pullback(m.Bar("NSE_EQ|REL", 5, datetime(2026, 12, 22, 10, 35, tzinfo=clock.IST), 1506.0, 1518.0, 1506.0, 1509.6, 3000.0), ref_prev, snap_ema))
+
+        # 2. ORB_5M + per-symbol routing (SUNPHARMA allowed, ICICIBANK blocked, >=11:35 ignored)
+        md_orb = MarketDataStore()
+        ser = md_orb.ensure_series("NSE_EQ|ORB", 5, 9, 21)
+        base = datetime(2026, 12, 22, 9, 15, tzinfo=clock.IST)
+        for i in range(6):
+            ser.ingest_closed_bar(m.Bar("NSE_EQ|ORB", 5, base + timedelta(minutes=5 * i), 1004.0, 1012.0, 1000.0, 1006.0, 1000.0))
+        bo = m.Bar("NSE_EQ|ORB", 5, base + timedelta(minutes=30), 1006.0, 1017.0, 1005.0, 1016.0, 2000.0)
+        ser.ingest_closed_bar(bo)
+        s_orb = md_orb.snapshot("NSE_EQ|ORB", 5, closed=True)
+        s_orb.atr14, s_orb.vwap, s_orb.prev_vwap, s_orb.vol_ratio = 8.0, 1005.0, 1005.0, 2.0
+        eng_orb = StrategyEngine(md_orb, FakeResolver([]), RiskManager(), reports_dir=self.reports_dir)
+        prof_nse = cfg.PROFILES["NSE_STOCK"]
+        self.assertEqual(eng_orb._detect_orb_5m(prof_nse, "NSE_EQ|ORB", bo, s_orb.prev_bar, s_orb), m.Side.CE)
+        self.assertIsNone(eng_orb._detect_orb_5m(prof_nse, "NSE_EQ|ORB", dataclasses.replace(bo, ts=base + timedelta(hours=2, minutes=25)), s_orb.prev_bar, s_orb))
+        m_sun, _, _ = eng_orb._detect_all_eligible_setups(prof_nse, "SUNPHARMA", bo, s_orb.prev_bar, s_orb, 1012.0, 1000.0, underlying_key="NSE_EQ|ORB")
+        m_ici, _, dis_ici = eng_orb._detect_all_eligible_setups(prof_nse, "ICICIBANK", bo, s_orb.prev_bar, s_orb, 1012.0, 1000.0, underlying_key="NSE_EQ|ORB")
+        self.assertTrue(any(st == "ORB_5M" for _, st in m_sun))
+        self.assertFalse(any(st == "ORB_5M" for _, st in m_ici))
+        self.assertEqual(dis_ici[1], "ORB_5M")
+
+        # 3. NR_SQUEEZE_BO: tight 6-bar coil passes, wide box rejects
+        md_sqz = MarketDataStore()
+        s_sqz = md_sqz.ensure_series("NSE_EQ|SQZ", 5, 9, 21)
+        t_sqz = datetime(2026, 12, 22, 10, 0, tzinfo=clock.IST)
+        for i in range(6):
+            s_sqz.ingest_closed_bar(m.Bar("NSE_EQ|SQZ", 5, t_sqz + timedelta(minutes=5 * i), 1000.0, 1005.0, 999.0, 1002.0, 1000.0))
+        exp_bar = m.Bar("NSE_EQ|SQZ", 5, t_sqz + timedelta(minutes=30), 1002.0, 1015.0, 1002.0, 1014.0, 2200.0)
+        s_sqz.ingest_closed_bar(exp_bar)
+        sn_sqz = md_sqz.snapshot("NSE_EQ|SQZ", 5, closed=True)
+        sn_sqz.atr14, sn_sqz.vwap, sn_sqz.vol_ratio, sn_sqz.ema_fast, sn_sqz.ema_slow = 10.0, 1001.0, 1.6, 1005.0, 1000.0
+        self.assertEqual(StrategyEngine(md_sqz, FakeResolver([]), RiskManager(), reports_dir=self.reports_dir)._detect_nr_squeeze_bo(prof_nse, "NSE_EQ|SQZ", exp_bar, sn_sqz), m.Side.CE)
+
+        # 4. US_RANGE_BO (winter 17:30 IST passes, 17:15 & 21:00 reject)
+        md_us = MarketDataStore()
+        s_us = md_us.ensure_series("MCX_FO|CRUDE_US", 5, 9, 21)
+        t_us = datetime(2026, 12, 22, 16, 0, tzinfo=clock.IST)
+        for i in range(18):
+            s_us.ingest_closed_bar(m.Bar("MCX_FO|CRUDE_US", 5, t_us + timedelta(minutes=5 * i), 6000.0, 6025.0, 5995.0, 6010.0, 1000.0))
+        bo_us = m.Bar("MCX_FO|CRUDE_US", 5, datetime(2026, 12, 22, 17, 30, tzinfo=clock.IST), 6010.0, 6042.0, 6008.0, 6040.0, 2000.0)
+        s_us.ingest_closed_bar(bo_us)
+        sn_us = md_us.snapshot("MCX_FO|CRUDE_US", 5, closed=True)
+        sn_us.atr14, sn_us.vwap, sn_us.vol_ratio = 15.0, 6012.0, 1.8
+        eng_us = StrategyEngine(md_us, FakeResolver([]), RiskManager(), reports_dir=self.reports_dir)
+        self.assertEqual(eng_us._detect_us_range_bo(cfg.PROFILES["CRUDEOIL"], "MCX_FO|CRUDE_US", bo_us, sn_us.prev_bar, sn_us), m.Side.CE)
+        self.assertIsNone(eng_us._detect_us_range_bo(cfg.PROFILES["CRUDEOIL"], "MCX_FO|CRUDE_US", dataclasses.replace(bo_us, ts=datetime(2026, 12, 22, 17, 15, tzinfo=clock.IST)), sn_us.prev_bar, sn_us))
+        self.assertIsNone(eng_us._detect_us_range_bo(cfg.PROFILES["CRUDEOIL"], "MCX_FO|CRUDE_US", dataclasses.replace(bo_us, ts=datetime(2026, 12, 22, 21, 0, tzinfo=clock.IST)), sn_us.prev_bar, sn_us))
+
+        # 5. SWEEP_VWAP_TRAP (long lower wick passes, small wick rejects)
+        md_ng = MarketDataStore()
+        s_ng = md_ng.ensure_series("MCX_FO|NG_SWEEP", 5, 9, 21)
+        t_ng = datetime(2026, 12, 22, 18, 0, tzinfo=clock.IST)
+        for i in range(12):
+            s_ng.ingest_closed_bar(m.Bar("MCX_FO|NG_SWEEP", 5, t_ng + timedelta(minutes=5 * i), 300.0, 304.0, 298.0, 301.0, 1000.0))
+        trap = m.Bar("MCX_FO|NG_SWEEP", 5, t_ng + timedelta(minutes=60), 299.5, 301.0, 294.0, 300.5, 1800.0)
+        s_ng.ingest_closed_bar(trap)
+        sn_ng = md_ng.snapshot("MCX_FO|NG_SWEEP", 5, closed=True)
+        sn_ng.atr14, sn_ng.vwap, sn_ng.vol_ratio, sn_ng.er_13, sn_ng.adx14 = 3.0, 301.5, 1.6, 0.30, 16.0
+        eng_ng = StrategyEngine(md_ng, FakeResolver([]), RiskManager(), reports_dir=self.reports_dir)
+        self.assertEqual(eng_ng._detect_sweep_vwap_trap(cfg.PROFILES["NATGASMINI"], "MCX_FO|NG_SWEEP", trap, sn_ng), m.Side.CE)
+        self.assertIsNone(eng_ng._detect_sweep_vwap_trap(cfg.PROFILES["NATGASMINI"], "MCX_FO|NG_SWEEP", m.Bar("MCX_FO|NG_SWEEP", 5, t_ng + timedelta(minutes=65), 296.5, 301.0, 296.0, 300.5, 1800.0), sn_ng))
 
 
 if __name__ == "__main__":

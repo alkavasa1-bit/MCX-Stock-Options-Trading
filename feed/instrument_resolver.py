@@ -1,5 +1,5 @@
 """Upstox BOD JSON instrument resolver, per-exchange live holidays, DTE calculator, and
-NSE F&O ban/earnings loader (v4.4).
+NSE F&O ban/earnings loader (v4.7).
 """
 
 from __future__ import annotations
@@ -14,12 +14,11 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from core.clock import IST, now_ist, today_ist
 from core import config as cfg
 from core.io_utils import (
-    BROWSER_USER_AGENT,
     atomic_write_bytes,
     atomic_write_json,
+    atomic_write_text,
     https_request,
     https_urlopen,
-    atomic_write_text,
 )
 from core import models as m
 
@@ -130,7 +129,6 @@ class InstrumentResolver:
         """
         candidates = [
             self.cache_dir / "upstox_holidays.json",
-            cfg.TITANIUM_CORE_DIR / "data" / "cache" / "upstox_holidays.json",
         ]
         for hol_file in candidates:
             if not hol_file.is_file():
@@ -217,7 +215,7 @@ class InstrumentResolver:
                 UPSTOX_HOLIDAYS_URL,
                 headers={
                     "Accept": "application/json",
-                    "User-Agent": BROWSER_USER_AGENT,
+                    "User-Agent": cfg.HTTP_USER_AGENT,
                 },
             )
             with https_urlopen(req, timeout=15) as resp:
@@ -468,8 +466,8 @@ class InstrumentResolver:
                                 ban_file.name,
                                 (today - cached_date).days,
                             )
-                    except ValueError:
-                        pass
+                    except ValueError as exc:
+                        log.debug("Could not parse ban cache filename date %s: %s", ban_file.name, exc)
 
         self._ban_set.clear()
         if ban_file.is_file():
@@ -528,7 +526,12 @@ class InstrumentResolver:
         return None
 
     def nearest_valid_expiry(
-        self, symbol: str, min_dte: int, as_of: Optional[date] = None
+        self,
+        symbol: str,
+        min_dte: int,
+        as_of: Optional[date] = None,
+        *,
+        min_expiry: Optional[date] = None,
     ) -> Optional[date]:
         as_of = as_of or today_ist()
         opts = self._options_by_sym.get(symbol.upper(), [])
@@ -538,9 +541,45 @@ class InstrumentResolver:
         for exp in expiries:
             if exp < as_of:
                 continue
+            if min_expiry is not None and exp < min_expiry:
+                continue
             if trading_days_between(as_of, exp, hols) >= min_dte:
                 return exp
         return None
+
+    def resolve_aligned_expiry(
+        self,
+        symbol: str,
+        min_dte: int,
+        as_of: Optional[date] = None,
+        *,
+        fut_min_dte: int = 2,
+    ) -> Optional[date]:
+        """Returns nearest valid option expiry aligned with the active MCX future
+        cycle so strikes and underlying_sl never reference a rolled next-month future.
+        """
+        as_of = as_of or today_ist()
+        exp = self.nearest_valid_expiry(symbol, min_dte, as_of)
+        sym = symbol.upper()
+        if exp is None or sym not in (
+            "CRUDEOIL",
+            "CRUDEOILM",
+            "NATURALGAS",
+            "NATGASMINI",
+        ):
+            return exp
+        fut_sym = "NATURALGAS" if sym == "NATGASMINI" else sym
+        fut_info = self.nearest_future(fut_sym, as_of=as_of, min_dte=fut_min_dte)
+        if fut_info is not None and (fut_info[0] - exp).days > 14:
+            aligned = self.nearest_valid_expiry(
+                symbol,
+                min_dte,
+                as_of,
+                min_expiry=fut_info[0] - timedelta(days=10),
+            )
+            if aligned is not None:
+                return aligned
+        return exp
 
     def resolve_strikes(
         self,

@@ -460,9 +460,9 @@ _FILTER_DISPLAY = FILTER_DISPLAY
 
 _VARIANT_LABELS = {
     "V0_BASELINE": "Current Active Exit",
-    "V1_CLASSIC_3RUNG": "Classic 3-Rung Ladder",
+    "V1_CLASSIC_3RUNG": "No Negative Shields (R0.3/R0.5 Off)",
     "V2_INR_GEAR1_TRAIL": "Gear 1 Runner Trail (min 0.35R / ₹1,000, R3 3.5R)",
-    "V3_INR_GEAR2_STEP500": "Gear 2 Big-Winner Step (₹500 Ratchet ≥ ₹5k/2R, R3 3.5R)",
+    "V3_INR_GEAR2_STEP500": "Gear 2 Big-Winner Step (₹500 Ratchet ≥ ₹5k & 2R, R3 3.5R)",
 }
 
 
@@ -476,7 +476,7 @@ CLASSIC_EXIT_PROFILE_KEYS = (
 
 
 def _describe_classic_3rung_variant(
-    vid: str, label: str, spec: Dict[str, Any], any_unified: bool
+    vid: str, label: str, spec: Dict[str, Any]
 ) -> Dict[str, Any]:
     prof_ovs = spec.get("profile_overrides") or {}
     if isinstance(prof_ovs, dict) and prof_ovs:
@@ -530,18 +530,18 @@ def _describe_classic_3rung_variant(
             "id": vid,
             "label": label,
             "summary": (
-                f"Same R0.5→R2 ladder with R3 at {r3_ov:.2f}R, Gear 1 trail "
+                f"Same R0.3→R2 ladder (R0.5 off) with R3 at {r3_ov:.2f}R, Gear 1 trail "
                 f"min({pr2_ov:.2f}R, ₹{g1_max_inr:,.0f}), plus Gear 2 ₹{bw_step:,.0f} "
-                f"step-ratchet once peak profit ≥ ₹{arm_inr:,.0f} or {arm_r:.1f}R."
+                f"step-ratchet once peak profit ≥ ₹{arm_inr:,.0f} and {arm_r:.1f}R."
             ),
             "target_fields": ["post_rung2_trail_r", "rung3_target_r"],
             "changes": [
                 {
                     "param": "Gear 2 Step-Ratchet",
-                    "current": "Fixed 0.45R post-R2 trail, R3 2.0–2.25R",
+                    "current": "Gear 1 min(0.35R, ₹1,000), R3 3.50R",
                     "proposed": (
                         f"R3 {r3_ov:.2f}R · Gear 1 min({pr2_ov:.2f}R, ₹{g1_max_inr:,.0f}) · "
-                        f"Gear 2 ₹{bw_step:,.0f} step ≥ ₹{arm_inr:,.0f}/{arm_r:.1f}R"
+                        f"Gear 2 ₹{bw_step:,.0f} step ≥ ₹{arm_inr:,.0f} & {arm_r:.1f}R"
                     ),
                 }
             ],
@@ -551,14 +551,14 @@ def _describe_classic_3rung_variant(
             "id": vid,
             "label": label,
             "summary": (
-                f"Same R0.5→R2 ladder with R3 raised to {r3_ov:.2f}R and "
-                f"post-R2 runner trail capped at min({pr2_ov:.2f}R, ₹{g1_max_inr:,.0f})."
+                f"Active v4.7 runner trail: R0.3→R2 ladder (R0.5 off) with R3 at "
+                f"{r3_ov:.2f}R and post-R2 trail capped at min({pr2_ov:.2f}R, ₹{g1_max_inr:,.0f})."
             ),
             "target_fields": ["post_rung2_trail_r", "rung3_target_r"],
             "changes": [
                 {
                     "param": "Gear 1 Runner Trail",
-                    "current": "Fixed 0.45R post-R2 trail, R3 2.0–2.25R",
+                    "current": "Active v4.7 (min 0.35R / ₹1,000, R3 3.50R)",
                     "proposed": f"R3 {r3_ov:.2f}R · min({pr2_ov:.2f}R, ₹{g1_max_inr:,.0f}) trail",
                 }
             ],
@@ -583,21 +583,38 @@ def _describe_classic_3rung_variant(
                 },
             ],
         }
-    if not any_unified:
+    if spec.get("rung03_arm_r") == 0.0 and spec.get("rung05_arm_r") == 0.0:
+        ref_p = cfg.PROFILES.get("CRUDEOIL") or next(iter(cfg.PROFILES.values()))
+        r03_s = (
+            f"{ref_p.rung03_arm_r:.2f}R ({ref_p.rung03_floor_r:+.2f}R)"
+            if ref_p.rung03_arm_r > 0
+            else "disabled"
+        )
+        r05_s = (
+            f"{ref_p.rung05_arm_r:.2f}R ({ref_p.rung05_floor_r:+.2f}R)"
+            if ref_p.rung05_arm_r > 0
+            else "disabled"
+        )
         return {
             "id": vid,
             "label": label,
-            "summary": "Discrete 3-rung ladder (currently active across all lanes).",
-            "target_fields": ["rung1_arm_r", "rung2_arm_r", "rung3_target_r"],
-            "changes": [],
+            "summary": (
+                "Same R1→R3 profit ladder with negative-R shields (R0.3 & R0.5) "
+                "disabled so positions hold full -1.0R risk until R1 breakeven."
+            ),
+            "target_fields": ["rung03_arm_r", "rung05_arm_r"],
+            "changes": [
+                {
+                    "param": "rung03_arm_r / rung05_arm_r",
+                    "current": f"{r03_s} / {r05_s}",
+                    "proposed": "0.0 / 0.0 (disabled)",
+                }
+            ],
         }
     return {
         "id": vid,
         "label": label,
-        "summary": (
-            "Discrete 3-rung ladder (Rung 1 breakeven, Rung 2 profit floor, Rung 3 "
-            "hard target)."
-        ),
+        "summary": "Discrete 3-rung ladder (currently active across all lanes).",
         "target_fields": ["rung1_arm_r", "rung2_arm_r", "rung3_target_r"],
         "changes": [],
     }
@@ -623,7 +640,7 @@ def describe_exit_variant(vid: str) -> Dict[str, Any]:
             "changes": [],
         }
     if mode == "CLASSIC_3RUNG":
-        return _describe_classic_3rung_variant(vid, label, spec, False)
+        return _describe_classic_3rung_variant(vid, label, spec)
     return {
         "id": vid,
         "label": label,
@@ -707,6 +724,8 @@ def _find_best_exit_variant(
                 and not v_spec.get("rung15_arm_r")
                 and not v_spec.get("post_rung2_trail_max_inr")
                 and not v_spec.get("big_winner_step_inr")
+                and "rung03_arm_r" not in v_spec
+                and "rung05_arm_r" not in v_spec
             ):
                 continue
             cnt = int(v.get("count", 0))
@@ -1374,7 +1393,7 @@ def generate_daily_quant_brief(
     ops_status = "CLEAN" if err_alerts == 0 else f"ATTN ({err_alerts} errors)"
 
     freeze_until = str(getattr(cfg, "CODE_FREEZE_UNTIL", "") or "N/A")
-    ver = str(getattr(cfg, "STRATEGY_VERSION", "v4.4"))
+    ver = str(cfg.STRATEGY_VERSION)
     ckpt = str(getattr(cfg, "STRATEGY_CHECKPOINT", ""))
 
     lines: List[str] = [f"# Nightly Quant Brief — {day}", ""]
@@ -1517,28 +1536,15 @@ def generate_daily_quant_brief(
                 base_net = (
                     float(base_v.get("net_pnl_inr", 0.0) or 0.0) if base_valid else 0.0
                 )
-                v1_v = variants.get("V1_CLASSIC_3RUNG") or {}
-                v1_valid = (
-                    isinstance(v1_v, dict)
-                    and v1_v.get("exit_reason") not in _invalid_reasons
-                )
-                v1_net = (
-                    float(v1_v.get("net_pnl_inr", 0.0) or 0.0)
-                    if v1_valid
-                    else base_net
-                )
                 for vid, vrec in variants.items():
                     if not isinstance(vrec, dict):
                         continue
                     if vrec.get("exit_reason") in _invalid_reasons:
                         continue
-                    paired_ref = (
-                        base_net
-                        if vid in ("V0_BASELINE", "V1_CLASSIC_3RUNG")
-                        else v1_net
-                    )
+                    if vid != "V0_BASELINE" and not base_valid:
+                        continue
                     var_totals[vid] += float(vrec.get("net_pnl_inr", 0.0) or 0.0)
-                    var_paired_base[vid] += paired_ref
+                    var_paired_base[vid] += base_net
                     var_cnt[vid] += 1
             if "V0_BASELINE" in var_totals and len(var_totals) > 1:
                 lines.extend(

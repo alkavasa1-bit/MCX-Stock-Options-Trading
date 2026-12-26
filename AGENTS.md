@@ -1,4 +1,4 @@
-# AGENTS.md — MCX & Stock Options Trading Desk (`v4.4`)
+# AGENTS.md — MCX & Stock Options Trading Desk (`v4.7`)
 
 Read [NODE_MAP.md](NODE_MAP.md) first before editing any module, constant, schema, route, or ops script. It is the single authoritative architecture, dependency, and blast-radius reference.
 

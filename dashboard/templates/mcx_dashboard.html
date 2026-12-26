@@ -31,7 +31,7 @@
           <kbd class="kbd">⌘K</kbd>
         </button>
         <div class="status-pills">
-          <span class="pill pill-muted" id="lossCapPill" title="Daily Account Loss Cap Usage">Loss Cap: ₹0 / ₹9,000</span>
+          <span class="pill pill-muted" id="lossCapPill" title="Daily Account Loss Cap Usage">Loss Cap: —</span>
           <span class="pill pill-muted" id="feedPill">Feed: Standby</span>
           <span class="pill pill-red hidden" id="feedHealthAlertPill" style="cursor:pointer" title="Click to inspect System Health &amp; Daemon Logs"></span>
         </div>
@@ -142,8 +142,8 @@
           </div>
           <div class="rail-tile">
             <div class="kpi-label">Daily Loss Buffer</div>
-            <div class="rail-val pos" id="kpiLossBuf">₹9,000</div>
-            <div class="rail-sub" id="kpiLossBufSub">0% of ₹9,000 cap used</div>
+            <div class="rail-val pos" id="kpiLossBuf">—</div>
+            <div class="rail-sub" id="kpiLossBufSub">Loading cap…</div>
           </div>
           <div class="rail-tile">
             <div class="kpi-label">Session Pool Split</div>
@@ -626,7 +626,7 @@
             <h2>1. Alternative Exit Rules (Paired Replay)</h2>
             <p class="card-desc">Every exit rule is compared strictly against your active exit on the exact same uncensored trades. Click any editable rule to open its parameters in Settings.</p>
           </div>
-          <span class="pill pill-muted" id="pillarCCountPill">2 rules</span>
+          <span class="pill pill-muted" id="pillarCCountPill">—</span>
         </div>
         <div class="table-wrap">
           <table class="data-table">
@@ -738,12 +738,12 @@
         </div>
       </div>
 
-      <!-- 2-Week Shadow Comparison Card (Live v4.4 vs. Gear 1 vs. Gear 2) -->
+      <!-- 2-Week Shadow Comparison Card (Live vs. Gear 1 vs. Gear 2) -->
       <div class="card section-card" id="shadowRaceCard">
         <div class="card-head">
           <div>
-            <h2>2-Week Shadow Comparison — Live v4.4 vs. Gear 1 vs. Gear 2</h2>
-            <p class="card-desc">Daily EOD &amp; 2-week paired exit replay on identical trades. Live v4.4 stays untouched while Gear 1 and Gear 2 run in shadow.</p>
+            <h2>2-Week Shadow Comparison — Live {{ strategy_version }} vs. Gear 1 vs. Gear 2</h2>
+            <p class="card-desc">Daily EOD &amp; 2-week paired exit replay on identical trades. Live {{ strategy_version }} stays untouched while Gear 1 and Gear 2 run in shadow.</p>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <span class="pill pill-blue" id="shadowRaceWindowPill">Day 1 / 14 · 2026-12-22 → 2027-01-05</span>
@@ -806,7 +806,7 @@
           <div class="card-head">
             <div>
               <h2>Single-File Parameter Editor (trading_params.py)</h2>
-              <p class="card-desc">Edit capital, lane limits, exit thresholds, filter modes, or stock targets in one place. Every save validates rules, creates a backup, and logs a rollback checkpoint.</p>
+              <p class="card-desc">Edit capital, lane limits, exit thresholds, or filter modes in one place. Every save validates rules, creates a backup, and logs a rollback checkpoint.</p>
             </div>
             <div class="filter-actions">
               <button class="btn btn-ghost" id="btnPreviewDiff">Preview Diff</button>
@@ -852,15 +852,7 @@
               </div>
             </div>
 
-            <div class="wb-block wb-collapsed" id="wb-targets">
-              <button type="button" class="wb-acc-toggle" data-wb-acc="wb-targets" aria-expanded="false">
-                <span class="wb-acc-title">NSE Per-Stock Hard Profit Targets (Option Points) <span class="pill pill-muted" id="wbTargetsCount"></span></span>
-                <span class="wb-acc-chevron">▾</span>
-              </button>
-              <div class="wb-acc-body">
-                <div class="form-grid-5" id="wbTargetsGrid"></div>
-              </div>
-            </div>
+
           </div>
 
           <div class="diff-panel hidden" id="diffPanel">

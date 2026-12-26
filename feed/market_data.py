@@ -1,6 +1,5 @@
 """Incremental O(1) multi-timeframe bar builder, ignition ER, and orderbook flow
-analytics
-(v4.4).
+analytics (v4.7).
 """
 
 from __future__ import annotations
@@ -235,7 +234,6 @@ class _MicroTracker:
         self._update_ofi(q, ts_s)
         self._update_tape(q, trade_qty)
 
-        trade_ts_s = q.trade_ts.timestamp()
         if q.oi > 0:
             self.last_oi = q.oi
             self._oi_win.append((ts_s, q.oi))
@@ -247,10 +245,10 @@ class _MicroTracker:
         )
         if ref_px > 0 and (
             not self._px_win_15m
-            or trade_ts_s > self._px_win_15m[-1][0]
+            or ts_s > self._px_win_15m[-1][0]
             or ref_px != self._px_win_15m[-1][1]
         ):
-            self._px_win_15m.append((trade_ts_s, ref_px))
+            self._px_win_15m.append((ts_s, ref_px))
         if q.iv is not None and q.iv > 0:
             self.last_iv = q.iv
             self._iv_win.append((ts_s, q.iv))
@@ -260,7 +258,7 @@ class _MicroTracker:
         self._prune_window(self._oi_win, ts_s - 300.0)
         self._prune_window(self._iv_win, ts_s - 300.0)
         self._prune_window(self._oi_win_15m, ts_s - 900.0)
-        self._prune_window(self._px_win_15m, trade_ts_s - 900.0)
+        self._prune_window(self._px_win_15m, ts_s - 900.0)
 
     def price_ago(
         self,
@@ -412,7 +410,7 @@ class _BarSeries:
     tf_min: int
     ema_fast_n: int = 9
     ema_slow_n: int = 21
-    bars: Deque[m.Bar] = field(default_factory=lambda: deque(maxlen=200))
+    bars: Deque[m.Bar] = field(default_factory=lambda: deque(maxlen=1000))
     cur_ts: Optional[datetime] = None
     cur_o: float = 0.0
     cur_h: float = 0.0
@@ -1012,6 +1010,56 @@ class MarketDataStore:
         bars = list(s.bars)
         window = bars[-lookback:] if skip == 0 else bars[-(lookback + skip) : -skip]
         return max(b.high for b in window), min(b.low for b in window)
+
+    def session_time_range(
+        self,
+        instrument_key: str,
+        tf_min: int,
+        cur_date: date,
+        start_hhmm: int,
+        end_hhmm: int,
+        *,
+        min_bars: int = 1,
+    ) -> Tuple[float, float, int]:
+        """Returns (high, low, count) of closed bars on cur_date in [start_hhmm, end_hhmm)."""
+        s = self._series.get((instrument_key, tf_min))
+        if s is None or not s.bars:
+            return 0.0, 0.0, 0
+        window: List[m.Bar] = []
+        for b in s.bars:
+            if b.ts.date() != cur_date:
+                continue
+            hm = clock.hhmm(b.ts)
+            if start_hhmm <= hm < end_hhmm:
+                window.append(b)
+        if len(window) < max(1, int(min_bars)):
+            return 0.0, 0.0, len(window)
+        return max(b.high for b in window), min(b.low for b in window), len(window)
+
+    def recent_bars_stats(
+        self,
+        instrument_key: str,
+        tf_min: int,
+        lookback: int,
+        *,
+        skip_latest: int = 1,
+        avg_range_n: int = 0,
+    ) -> Tuple[float, float, float]:
+        """Returns (high, low, avg_range) over prior closed bars excluding skip_latest."""
+        s = self._series.get((instrument_key, tf_min))
+        skip = max(0, int(skip_latest))
+        required = lookback + skip
+        if s is None or lookback <= 0 or len(s.bars) < required:
+            return 0.0, 0.0, 0.0
+        bars = list(s.bars)
+        window = bars[-lookback:] if skip == 0 else bars[-(lookback + skip) : -skip]
+        rng_slice = (
+            window[-int(avg_range_n) :]
+            if (avg_range_n > 0 and avg_range_n < len(window))
+            else window
+        )
+        avg_rng = sum(b.bar_range for b in rng_slice) / max(1, len(rng_slice))
+        return max(b.high for b in window), min(b.low for b in window), avg_rng
 
     def session_open_price(self, instrument_key: str, tf_min: int = 15) -> float:
         quote = self.latest_quote(instrument_key)

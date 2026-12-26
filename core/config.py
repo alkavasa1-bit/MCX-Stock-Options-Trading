@@ -1,5 +1,5 @@
 """Dynamic SSOT Config Loader & Startup Validator for MCX & NSE Stock Options Desk
-(v4.4).
+(v4.7).
 
 All editable trading parameters live strictly in root `trading_params.py`. This module
 dynamically exposes every constant from `trading_params.py` via `__getattr__` so adding
@@ -18,12 +18,7 @@ from typing import Any, Dict, Optional, Tuple
 import trading_params as tp
 
 PKG_DIR = Path(__file__).resolve().parent.parent
-_DEFAULT_CORE_DIR = (
-    PKG_DIR.parent
-    if (PKG_DIR.parent / "Core Files").is_dir()
-    else Path.home() / "Desktop" / "Intraday Automated Trading"
-)
-TITANIUM_CORE_DIR = Path(os.getenv("TITANIUM_CORE_DIR", str(_DEFAULT_CORE_DIR)))
+TITANIUM_CORE_DIR = Path(os.getenv("TITANIUM_CORE_DIR", str(PKG_DIR)))
 
 
 def _has_upstox_token_key(path: Path) -> bool:
@@ -96,6 +91,22 @@ LANE_TO_PROFILE: Dict[str, str] = {
     "NSE_STOCKS": "NSE_STOCK",
 }
 
+_VALID_SETUPS = frozenset(
+    {
+        "ORB_5M",
+        "NR_SQUEEZE_BO",
+        "US_RANGE_BO",
+        "SWEEP_VWAP_TRAP",
+        "PDHL_5M",
+        "PDHL_15M",
+        "DONCHIAN_5M",
+        "DONCHIAN_15M",
+        "EMA_PULLBACK",
+        "VWAP_RECLAIM_REV",
+        "FAILED_BO_REV",
+    }
+)
+
 
 @dataclass(frozen=True)
 class AssetProfile:
@@ -138,15 +149,9 @@ class AssetProfile:
     max_lots_cap: int
     max_concurrent: int
     max_daily_trades: int
-    min_trade_risk_rs: float = 0.0
-    max_trade_risk_rs: float = 0.0
     consec_loss_limit: int = 0
     consec_loss_cooldown_min: int = 0
     post_loss_cooldown_bars: int = 0
-    post_win_cooldown_bars: int = 0
-    day_lock_start_rs: float = 0.0
-    day_lock_keep_pct: float = 0.0
-    daily_profit_halt_rs: float = 0.0
     dead_trade_max_bars: int = 0
     min_opt_risk_pct: float = 0.08
     allowed_setups: Tuple[str, ...] = ()
@@ -154,7 +159,7 @@ class AssetProfile:
     max_opt_ltt_age_sec: float = 60.0
     rung03_arm_r: float = 0.30
     rung03_floor_r: float = -0.30
-    rung05_arm_r: float = 0.50
+    rung05_arm_r: float = 0.0
     rung05_floor_r: float = -0.10
     rung15_arm_r: float = 1.15
     rung15_floor_r: float = 0.65
@@ -162,7 +167,8 @@ class AssetProfile:
     rung25_floor_r: float = 1.55
     rung275_arm_r: float = 2.50
     rung275_floor_r: float = 2.10
-    post_rung2_trail_r: float = 0.0
+    post_rung2_trail_r: float = 0.35
+    post_rung2_trail_max_inr: float = 1000.0
 
 
 def _build_profiles(params_mod: Any = tp) -> Dict[str, AssetProfile]:
@@ -232,7 +238,7 @@ def compute_account_max_daily_loss_rs(
     override) away from its derived base value, honors that explicit override.
     """
     base_cap = float(getattr(tp, "ACCOUNT_CAPITAL_RS", 150_000.0))
-    pct = float(getattr(tp, "ACCOUNT_MAX_DAILY_LOSS_PCT", 0.08))
+    pct = float(getattr(tp, "ACCOUNT_MAX_DAILY_LOSS_PCT", 0.12))
     derived_base = round(base_cap * pct, 2)
     cur_rs = float(getattr(tp, "ACCOUNT_MAX_DAILY_LOSS_RS", derived_base))
     # Also check module-level override on core.config (used by patch.object(cfg,
@@ -300,7 +306,7 @@ def _validate_account_limits(pm: Any) -> None:
         )
     if pm.ACCOUNT_CAPITAL_RS <= 0.0 or pm.ACCOUNT_MAX_DAILY_LOSS_RS <= 0.0:
         raise ConfigValidationError("Account capital and daily loss limit must be > 0")
-    acct_loss_pct = float(getattr(pm, "ACCOUNT_MAX_DAILY_LOSS_PCT", 0.08))
+    acct_loss_pct = float(getattr(pm, "ACCOUNT_MAX_DAILY_LOSS_PCT", 0.12))
     if not (0.0 < acct_loss_pct <= 1.0):
         raise ConfigValidationError(
             f"ACCOUNT_MAX_DAILY_LOSS_PCT must be in (0, 1], got {acct_loss_pct}"
@@ -336,19 +342,10 @@ def _validate_profile_core(name: str, p: AssetProfile) -> None:
         raise ConfigValidationError(f"{name}: entry_start must be < entry_end")
     if p.signal_timeframe_min not in (5, 15):
         raise ConfigValidationError(f"{name}: signal_timeframe_min must be 5 or 15")
-    valid_setups = {
-        "PDHL_5M",
-        "PDHL_15M",
-        "DONCHIAN_5M",
-        "DONCHIAN_15M",
-        "EMA_PULLBACK",
-        "VWAP_RECLAIM_REV",
-        "FAILED_BO_REV",
-    }
     if not p.allowed_setups:
         raise ConfigValidationError(f"{name}: allowed_setups must be non-empty")
     for setup_name in p.allowed_setups:
-        if setup_name not in valid_setups:
+        if setup_name not in _VALID_SETUPS:
             raise ConfigValidationError(
                 f"{name}: invalid allowed_setups entry {setup_name!r}"
             )
@@ -429,13 +426,13 @@ def _validate_profile_exits(name: str, p: AssetProfile) -> None:
         raise ConfigValidationError(
             f"{name}: invalid post_rung2_trail_r={p.post_rung2_trail_r}"
         )
+    if p.post_rung2_trail_max_inr < 0.0:
+        raise ConfigValidationError(
+            f"{name}: post_rung2_trail_max_inr must be >= 0"
+        )
 
 
 def _validate_profile_bounds(name: str, p: AssetProfile) -> None:
-    if p.day_lock_start_rs < 0.0 or not (0.0 <= p.day_lock_keep_pct < 1.0):
-        raise ConfigValidationError(f"{name}: invalid day lock parameters")
-    if p.daily_profit_halt_rs < 0.0:
-        raise ConfigValidationError(f"{name}: daily_profit_halt_rs must be >= 0")
     if p.stagnation_tighten_bars < 0 or p.stagnation_tighten_bars > 10:
         raise ConfigValidationError(f"{name}: stagnation_tighten_bars must be 0..10")
     if not (0.0 < p.min_opt_risk_pct < p.max_opt_risk_pct <= 1.0):
@@ -453,9 +450,13 @@ def _validate_profile_bounds(name: str, p: AssetProfile) -> None:
         raise ConfigValidationError(
             f"{name}: max_opt_ltt_age_sec must be > 0, got {p.max_opt_ltt_age_sec}"
         )
-    if p.post_loss_cooldown_bars < 0 or p.post_win_cooldown_bars < 0:
+    if p.post_loss_cooldown_bars < 0:
         raise ConfigValidationError(
-            f"{name}: post_loss_cooldown_bars and post_win_cooldown_bars must be >= 0"
+            f"{name}: post_loss_cooldown_bars must be >= 0"
+        )
+    if p.consec_loss_limit < 0 or p.consec_loss_cooldown_min < 0:
+        raise ConfigValidationError(
+            f"{name}: consec_loss_limit and consec_loss_cooldown_min must be >= 0"
         )
 
 
@@ -491,7 +492,28 @@ def validate_config(
             prof = profs.get(pkey)
             if prof is None:
                 continue
-            if not isinstance(lots_val, int) or not (1 <= lots_val <= prof.max_lots_cap):
+            if (
+                isinstance(lots_val, bool)
+                or not isinstance(lots_val, int)
+                or not (1 <= lots_val <= prof.max_lots_cap)
+            ):
                 raise ConfigValidationError(
                     f"FIXED_LOTS_BY_SYMBOL[{sym}]={lots_val} must be 1..{prof.max_lots_cap}"
                 )
+    sym_setups = getattr(pm, "SYMBOL_ALLOWED_SETUPS", None)
+    if isinstance(sym_setups, dict):
+        known_syms = set(getattr(pm, "STOCK_UNIVERSE", ())) | {"CRUDEOIL", "NATGASMINI"}
+        for sym, setups_val in sym_setups.items():
+            if sym not in known_syms:
+                raise ConfigValidationError(
+                    f"SYMBOL_ALLOWED_SETUPS contains unknown symbol {sym!r}"
+                )
+            if not setups_val:
+                raise ConfigValidationError(
+                    f"SYMBOL_ALLOWED_SETUPS[{sym}] must be non-empty"
+                )
+            for sn in setups_val:
+                if sn not in _VALID_SETUPS:
+                    raise ConfigValidationError(
+                        f"SYMBOL_ALLOWED_SETUPS[{sym}] has invalid setup {sn!r}"
+                    )

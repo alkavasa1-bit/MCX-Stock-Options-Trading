@@ -12,8 +12,6 @@ from typing import Any, Dict, Optional, Sequence
 import urllib.parse
 import urllib.request
 
-from core import config as cfg
-
 logger = logging.getLogger("expansion.io_utils")
 _LOCK_REGISTRY_GUARD = threading.Lock()
 _PATH_LOCKS: Dict[str, threading.RLock] = {}
@@ -241,5 +239,3 @@ def run_dashboard_server(app: Any, host: str, port: int) -> None:
         use_reloader=False,
         threaded=True,
     )
-
-BROWSER_USER_AGENT = cfg.HTTP_USER_AGENT

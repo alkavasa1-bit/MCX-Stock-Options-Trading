@@ -26,6 +26,7 @@ from core.pricing import (
     book_price,
     compute_opt_risk_pts,
     compute_order_charges,
+    effective_quote_max_age,
     round_to_tick,
     shadow_entry_price,
 )
@@ -216,12 +217,12 @@ class ShadowStrategyLab:
             return None
 
         entry_fill = round(price + profile.entry_slip_ticks * contract.tick_size, 4)
-        default_delta = float(fallback_delta) if fallback_delta is not None else 0.52
-        delta_used = (
-            abs(quote.delta)
-            if (quote.delta is not None and abs(quote.delta) > 0)
-            else default_delta
-        )
+        if quote.delta is not None and abs(quote.delta) > 0:
+            delta_used = abs(quote.delta)
+        elif fallback_delta is not None and abs(float(fallback_delta)) > 0:
+            delta_used = abs(float(fallback_delta))
+        else:
+            return None
         u_sl_dist = profile.sl_atr_mult * atr_val
         entry_chg = compute_order_charges(
             contract.exchange, "BUY", contract.lot_size, entry_fill
@@ -387,9 +388,10 @@ class ShadowStrategyLab:
             pos.active_rung,
             target_bid=target_bid,
             cost_slip_pts=cost_slip_pts,
+            units=pos.contract.lot_size,
         )
         if (
-            pos.exit_stage not in ("STAGE2_OFI_LOCK", "STAGE1_OFI_TRAIL", "STAGE1_OFI_SHIELD")
+            pos.exit_stage != "STAGE2_OFI_LOCK"
             or new_rng > pos.active_rung
             or r3_exit
         ):
@@ -490,7 +492,16 @@ class ShadowStrategyLab:
             pos.contract.tick_size,
             profile.exit_slip_ticks,
         )
-        pos.mae_r = min(pos.mae_r, (live_bid - pos.entry_fill) / pos.opt_risk_pts)
+        u_breached_mae = underlying_ltp > 0 and (
+            (pos.contract.side == m.Side.CE and underlying_ltp <= pos.underlying_sl)
+            or (pos.contract.side == m.Side.PE and underlying_ltp >= pos.underlying_sl)
+        )
+        u_healthy_mae = (underlying_ltp > 0) and (not u_breached_mae)
+        u_stale_mae = underlying_ltp <= 0
+        if not exits.is_micro_stub_glitch(
+            live_bid, pos.entry_fill, u_healthy_mae, underlying_stale=u_stale_mae
+        ):
+            pos.mae_r = min(pos.mae_r, (live_bid - pos.entry_fill) / pos.opt_risk_pts)
         prev_bid = pos.last_live_bid
         conf_pk, new_last = exits.confirmed_peak(prev_bid, live_bid)
         pos.last_live_bid = new_last
@@ -513,7 +524,11 @@ class ShadowStrategyLab:
         )
         if floor_exit is not None:
             return self._close_shadow(sid, live_bid, floor_exit, now)
-        if opt_micro is not None and (pos.active_rung >= 1 or pos.mfe_r >= 0.45):
+        if (
+            opt_micro is not None
+            and pos.active_rung >= 2
+            and pos.mfe_r >= float(getattr(cfg, "OFI_EXIT_MIN_MFE_R", 2.50))
+        ):
             exits.apply_dynamic_ofi_floor_to_pos(pos, opt_micro, be_buf, live_bid)
         stop_exit = self._check_shadow_stop_breach(
             pos,
@@ -580,15 +595,14 @@ class ShadowStrategyLab:
                 continue
             q = md.latest_quote(pos.contract.instrument_key)
             fresh_px: Optional[float] = None
-            if q and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
-                sized_px = book_price(q, pos.contract, m.OrderSide.SELL, 1)
+            if q and q.is_fresh(now, effective_quote_max_age(q)):
+                sized_px = book_price(
+                    q, pos.contract, m.OrderSide.SELL, 1, is_exit=True
+                )
                 if sized_px is not None and sized_px > 0:
                     fresh_px = sized_px
                 elif q.bid > 0:
                     fresh_px = q.bid
-            ref_bid = fresh_px if fresh_px is not None else (pos.last_live_bid or pos.entry_fill)
-            if ref_bid <= 0:
-                continue
             if not exits.is_profit_locked(pos) and exits.is_catastrophic_underlying_breach(
                 pos.contract.side, underlying_ltp, pos.underlying_entry, pos.underlying_sl
             ):
@@ -701,8 +715,8 @@ class ShadowStrategyLab:
             ):
                 q = md.latest_quote(pos.contract.instrument_key)
                 px = (
-                    book_price(q, pos.contract, m.OrderSide.SELL, 1)
-                    if q and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC)
+                    book_price(q, pos.contract, m.OrderSide.SELL, 1, is_exit=True)
+                    if q and q.is_fresh(now, effective_quote_max_age(q))
                     else None
                 )
                 if px is None:
@@ -728,8 +742,8 @@ class ShadowStrategyLab:
                 continue
             q = md.latest_quote(pos.contract.instrument_key)
             px = (
-                book_price(q, pos.contract, m.OrderSide.SELL, 1)
-                if q and q.is_fresh(now, cfg.MAX_FEED_AGE_SEC)
+                book_price(q, pos.contract, m.OrderSide.SELL, 1, is_exit=True)
+                if q and q.is_fresh(now, effective_quote_max_age(q))
                 else None
             )
             if px is None:

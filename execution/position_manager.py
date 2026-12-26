@@ -44,6 +44,7 @@ def evaluate_three_rung_management(
     *,
     target_bid: Optional[float] = None,
     cost_slip_pts: float = 0.0,
+    update_mae: bool = True,
 ) -> Optional[str]:
     """Updates MFE/MAE and evaluates the retail R-Rung Floor + Trail."""
     if live_bid <= 0:
@@ -58,7 +59,8 @@ def evaluate_three_rung_management(
 
     gain_pts = pos.peak_bid - pos.entry_fill
     pos.mfe_r = max(pos.mfe_r, gain_pts / pos.opt_risk_pts)
-    pos.mae_r = min(pos.mae_r, (live_bid - pos.entry_fill) / pos.opt_risk_pts)
+    if update_mae:
+        pos.mae_r = min(pos.mae_r, (live_bid - pos.entry_fill) / pos.opt_risk_pts)
 
     stage, new_sl, new_rung, r3_exit = exits.evaluate_classic_three_rung(
         entry_fill=pos.entry_fill,
@@ -72,9 +74,9 @@ def evaluate_three_rung_management(
         active_rung=pos.active_rung,
         target_bid=target_bid,
         cost_slip_pts=cost_slip_pts,
+        units=pos.total_units,
     )
-    ofi_stages = ("STAGE1_OFI_SHIELD", "STAGE1_OFI_TRAIL", "STAGE2_OFI_LOCK")
-    if pos.exit_stage not in ofi_stages or new_rung > pos.active_rung or r3_exit:
+    if pos.exit_stage != "STAGE2_OFI_LOCK" or new_rung > pos.active_rung or r3_exit:
         pos.exit_stage = stage
     if new_sl > pos.current_opt_sl:
         pos.current_opt_sl = new_sl
@@ -241,6 +243,8 @@ class PositionManager:
             raise ValueError("Cannot open a position without an entry fill")
         trade_id = f"TRD_{uuid.uuid4().hex[:10].upper()}"
         eff_opt_risk_pts = sig.opt_risk_pts
+        eff_u_sl = sig.underlying_sl
+        telem = dict(sig.entry_telemetry)
         if (
             abs(fill.fill_price - sig.signal_ask) > 1e-6
             and sig.delta_used > 0
@@ -248,18 +252,43 @@ class PositionManager:
             and sig.underlying_sl > 0
             and sig.profile_key in cfg.PROFILES
         ):
+            prof = cfg.PROFILES[sig.profile_key]
+            u_sl_dist = abs(sig.underlying_price - sig.underlying_sl)
             eff_opt_risk_pts = compute_opt_risk_pts(
-                cfg.PROFILES[sig.profile_key],
+                prof,
                 sig.contract.tick_size,
                 fill.fill_price,
                 sig.delta_used,
-                abs(sig.underlying_price - sig.underlying_sl),
+                u_sl_dist,
             )
+            min_opt_pct = float(
+                getattr(prof, "min_opt_risk_pct", cfg.MIN_OPT_RISK_PCT)
+            )
+            min_opt_risk = max(
+                4.0 * sig.contract.tick_size, min_opt_pct * fill.fill_price
+            )
+            max_opt_risk = prof.max_opt_risk_pct * fill.fill_price
+            raw_struct = sig.delta_used * u_sl_dist
+            clamp_mode = (
+                "FLOOR"
+                if raw_struct < min_opt_risk
+                else ("CAP" if raw_struct > max_opt_risk else "STRUCTURAL")
+            )
+            if clamp_mode == "FLOOR":
+                u_sl_dist = max(
+                    u_sl_dist, eff_opt_risk_pts / max(0.25, sig.delta_used)
+                )
+                eff_u_sl = (
+                    (sig.underlying_price - u_sl_dist)
+                    if sig.contract.side == m.Side.CE
+                    else (sig.underlying_price + u_sl_dist)
+                )
+            telem["opt_risk_pts"] = eff_opt_risk_pts
+            telem["risk_clamp_mode"] = clamp_mode
         init_sl = max(
             sig.contract.tick_size,
             round_to_tick(fill.fill_price - eff_opt_risk_pts, sig.contract.tick_size),
         )
-        telem = dict(sig.entry_telemetry)
         if extra_telemetry:
             telem.update(extra_telemetry)
         pos = m.Position(
@@ -275,7 +304,7 @@ class PositionManager:
             current_opt_sl=init_sl,
             opt_risk_pts=eff_opt_risk_pts,
             underlying_entry=sig.underlying_price,
-            underlying_sl=sig.underlying_sl,
+            underlying_sl=eff_u_sl,
             underlying_sl_active=True,
             state=m.PositionState.OPEN_ACTIVE,
             peak_bid=fill.fill_price,
@@ -457,7 +486,17 @@ class PositionManager:
             book_walk_pts=book_walk,
         )
 
-        pos.mae_r = min(pos.mae_r, (live_bid - pos.entry_fill) / pos.opt_risk_pts)
+        u_breached_mae = (
+            (pos.contract.side == m.Side.CE and underlying_ltp <= pos.underlying_sl)
+            or (pos.contract.side == m.Side.PE and underlying_ltp >= pos.underlying_sl)
+        ) if underlying_ltp > 0 else False
+        u_healthy_mae = (underlying_ltp > 0) and (not u_breached_mae)
+        u_stale_mae = underlying_ltp <= 0
+        is_stub_tick = exits.is_micro_stub_glitch(
+            live_bid, pos.entry_fill, u_healthy_mae, underlying_stale=u_stale_mae
+        )
+        if not is_stub_tick:
+            pos.mae_r = min(pos.mae_r, (live_bid - pos.entry_fill) / pos.opt_risk_pts)
         if require_2tick_peak:
             conf_pk, new_last = exits.confirmed_peak(pos.last_live_bid, live_bid)
             pos.last_live_bid = new_last
@@ -479,6 +518,7 @@ class PositionManager:
                 be_buf_pts,
                 target_bid=replay_bid,
                 cost_slip_pts=cost_slip_pts,
+                update_mae=not is_stub_tick,
             )
             if pos.peak_bid > prev_peak:
                 pos.entry_telemetry["peak_ts"] = now.isoformat()
@@ -488,13 +528,14 @@ class PositionManager:
             if r3_exit is not None:
                 return r3_exit
 
-            if opt_micro is not None and (pos.active_rung >= 1 or pos.mfe_r >= 0.45):
-                dyn_stage = exits.apply_dynamic_ofi_floor_to_pos(
+            if (
+                opt_micro is not None
+                and pos.active_rung >= 2
+                and pos.mfe_r >= float(getattr(cfg, "OFI_EXIT_MIN_MFE_R", 2.50))
+            ):
+                exits.apply_dynamic_ofi_floor_to_pos(
                     pos, opt_micro, be_buf_pts, replay_bid
                 )
-                if dyn_stage == "STAGE1_OFI_SHIELD":
-                    pos.underlying_sl_active = False
-                    pos.state = m.PositionState.OPEN_LOCKED
 
         shadow_exit_triggered = False
         if profile.exchange == "MCX_FO" and replay_bid > 0:
@@ -525,6 +566,7 @@ class PositionManager:
         trade_id: str,
         live_bid: float,
         *,
+        now: Optional[datetime] = None,
         live_iv: Optional[float] = None,
         holding_trend: bool = False,
         u_ofi_z: Optional[float] = None,
@@ -562,7 +604,7 @@ class PositionManager:
 
         if profile.exchange == "MCX_FO" and live_bid > 0:
             exits.evaluate_mcx_shadow_exits(
-                pos, live_bid, clock.now_ist(), live_iv=live_iv
+                pos, live_bid, now or clock.now_ist(), live_iv=live_iv
             )
 
         exits.apply_stagnation_tighten_to_pos(
@@ -610,6 +652,7 @@ class PositionManager:
         exit_fill: m.FillEvent,
         *,
         underlying_exit_px: Optional[float] = None,
+        exit_top5_bid_qty: Optional[int] = None,
     ) -> m.ClosedTrade:
         pos = self.open_positions[trade_id]
         if exit_fill.filled_lots != pos.lots or exit_fill.fill_price <= 0:
@@ -624,6 +667,8 @@ class PositionManager:
             pos.mae_r = min(pos.mae_r, fill_r)
 
         telem = dict(pos.entry_telemetry)
+        if exit_top5_bid_qty is not None and int(exit_top5_bid_qty) > 0:
+            telem["exit_top5_bid_qty"] = int(exit_top5_bid_qty)
         struct_r_pts = float(telem.get("structural_risk_pts") or 0.0)
         if struct_r_pts > 0 and pos.total_units > 0:
             telem["structural_net_r"] = round(

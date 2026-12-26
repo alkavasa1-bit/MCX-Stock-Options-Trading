@@ -47,6 +47,31 @@ def is_us_dst(dt: datetime) -> bool:
     return bool(ny.dst() and ny.dst() != timedelta(0))
 
 
+def mcx_close_hhmm(now: Optional[datetime] = None) -> int:
+    """DST-aware MCX market close HHMM in IST (23:30 US summer, 23:55 US winter)."""
+    dt = to_ist(now)
+    return 2330 if is_us_dst(dt) else 2355
+
+
+def is_exchange_market_open(
+    exchange: str, now: Optional[datetime] = None, *, is_holiday: bool = False
+) -> bool:
+    """Returns True when the specified exchange ('MCX_FO' or 'NSE_FO'/'NSE_EQ') is
+    within Dec 2026 regular trading hours in IST (and not a weekend/holiday).
+    SEBI CAS 2.0 (eff. Dec 7, 2026): NSE F&O trades 09:15-15:45 IST; MCX trades
+    09:00-23:30 IST (US summer) / 09:00-23:55 IST (US winter).
+    """
+    if is_holiday:
+        return False
+    dt = to_ist(now)
+    if dt.weekday() >= 5:
+        return False
+    hm = hhmm(dt)
+    if str(exchange or "").upper() == "MCX_FO":
+        return 900 <= hm <= mcx_close_hhmm(dt)
+    return 915 <= hm <= 1545
+
+
 def mcx_shutdown_hhmm(now: Optional[datetime] = None) -> int:
     """DST-aware MCX nightly EOD summary / standby cutoff HHMM in IST."""
     dt = to_ist(now)

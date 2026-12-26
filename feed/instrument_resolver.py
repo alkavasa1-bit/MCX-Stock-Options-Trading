@@ -261,8 +261,19 @@ class InstrumentResolver:
         ban_files = sorted(self.cache_dir.glob("nse_fo_ban_*.txt"))
         hol_file = self.cache_dir / "upstox_holidays.json"
         today = today_ist()
+        bod_age_days: Optional[int] = None
+        if bod_files:
+            try:
+                bod_dt = date.fromisoformat(
+                    bod_files[-1].name.replace("bod_complete_", "").replace(".json.gz", "")
+                )
+                bod_age_days = max(0, (today - bod_dt).days)
+            except ValueError:
+                bod_age_days = None
         return {
             "bod_latest": bod_files[-1].name if bod_files else "none",
+            "bod_age_days": bod_age_days,
+            "bod_stale": bool(bod_age_days is None or bod_age_days > 3),
             "ban_latest": ban_files[-1].name if ban_files else "none",
             "ban_count": len(self._ban_set),
             "ban_symbols": sorted(self._ban_set),
@@ -430,6 +441,19 @@ class InstrumentResolver:
                         "No cached Upstox BOD JSON available and download failed"
                     ) from exc
                 today_file = cached[-1]
+                try:
+                    cached_dt = date.fromisoformat(
+                        today_file.name.replace("bod_complete_", "").replace(".json.gz", "")
+                    )
+                    age_days = (today - cached_dt).days
+                    if age_days > 3:
+                        log.warning(
+                            "Using stale Upstox BOD cache %s (%d days old) — lot sizes/expiries may be outdated",
+                            today_file.name,
+                            age_days,
+                        )
+                except ValueError:
+                    pass
 
         if records is None:
             with gzip.open(today_file, "rt", encoding="utf-8") as fh:

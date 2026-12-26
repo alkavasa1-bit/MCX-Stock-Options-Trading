@@ -36,21 +36,27 @@ def compute_trade_giveback(
     net_r: float,
     net_pnl_inr: float,
     one_r_inr: float,
-) -> Dict[str, float]:
-    """Canonical SSOT giveback on a consistent NET basis (no mixed NET-R / GROSS-INR
-    drift).
+) -> Dict[str, Optional[float]]:
+    """Canonical SSOT giveback and capture-% on a consistent NET basis (no mixed
+    NET-R / GROSS-INR drift).
     """
     if mfe_r <= 0.05:
-        return {"giveback_net_r": 0.0, "giveback_net_inr": 0.0}
+        return {
+            "giveback_net_r": 0.0,
+            "giveback_net_inr": 0.0,
+            "capture_pct": None,
+        }
     gb_r = max(0.0, float(mfe_r) - float(net_r))
     gb_inr = (
         max(0.0, float(mfe_r) * float(one_r_inr) - float(net_pnl_inr))
         if one_r_inr > 0.0
         else 0.0
     )
+    cap_pct = round(max(0.0, min(100.0, (float(net_r) / float(mfe_r)) * 100.0)), 1)
     return {
         "giveback_net_r": round(gb_r, 3),
         "giveback_net_inr": round(gb_inr, 2),
+        "capture_pct": cap_pct,
     }
 
 
@@ -563,51 +569,26 @@ def _describe_classic_3rung_variant(
                 }
             ],
         }
-    r15_arm = float(spec.get("rung15_arm_r", 0.0) or 0.0)
-    r15_floor = float(spec.get("rung15_floor_r", 0.0) or 0.0)
-    if r15_arm > 0.0 and r15_floor > 0.0:
-        return {
-            "id": vid,
-            "label": label,
-            "summary": (
-                f"Adds an intermediate Rung 1.5 floor on Classic 3-Rung: at "
-                f"+{r15_arm:.2f}R confirmed peak, lock +{r15_floor:.2f}R floor "
-                "(Rung 2 & Rung 3 unchanged)."
-            ),
-            "target_fields": ["rung1_arm_r", "rung1_floor_r", "rung2_arm_r"],
-            "changes": [
-                {
-                    "param": "rung15_arm_r → rung15_floor_r",
-                    "current": "None (gap between R1 and R2)",
-                    "proposed": f"{r15_arm:.2f}R → +{r15_floor:.2f}R floor",
-                },
-            ],
-        }
-    if spec.get("rung03_arm_r") == 0.0 and spec.get("rung05_arm_r") == 0.0:
+    if spec.get("rung03_arm_r") == 0.0:
         ref_p = cfg.PROFILES.get("CRUDEOIL") or next(iter(cfg.PROFILES.values()))
         r03_s = (
             f"{ref_p.rung03_arm_r:.2f}R ({ref_p.rung03_floor_r:+.2f}R)"
             if ref_p.rung03_arm_r > 0
             else "disabled"
         )
-        r05_s = (
-            f"{ref_p.rung05_arm_r:.2f}R ({ref_p.rung05_floor_r:+.2f}R)"
-            if ref_p.rung05_arm_r > 0
-            else "disabled"
-        )
         return {
             "id": vid,
             "label": label,
             "summary": (
-                "Same R1→R3 profit ladder with negative-R shields (R0.3 & R0.5) "
-                "disabled so positions hold full -1.0R risk until R1 breakeven."
+                "Classic R1→R3 profit ladder with R0.3 shield and post-R2 trail "
+                "disabled so positions hold full -1.0R risk until R1."
             ),
-            "target_fields": ["rung03_arm_r", "rung05_arm_r"],
+            "target_fields": ["rung03_arm_r", "post_rung2_trail_r"],
             "changes": [
                 {
-                    "param": "rung03_arm_r / rung05_arm_r",
-                    "current": f"{r03_s} / {r05_s}",
-                    "proposed": "0.0 / 0.0 (disabled)",
+                    "param": "rung03_arm_r",
+                    "current": r03_s,
+                    "proposed": "0.0 (disabled)",
                 }
             ],
         }
@@ -721,11 +702,9 @@ def _find_best_exit_variant(
             if (
                 spec_mode == "CLASSIC_3RUNG"
                 and not v_spec.get("profile_overrides")
-                and not v_spec.get("rung15_arm_r")
                 and not v_spec.get("post_rung2_trail_max_inr")
                 and not v_spec.get("big_winner_step_inr")
                 and "rung03_arm_r" not in v_spec
-                and "rung05_arm_r" not in v_spec
             ):
                 continue
             cnt = int(v.get("count", 0))
@@ -1532,6 +1511,7 @@ def generate_daily_quant_brief(
                 base_valid = (
                     isinstance(base_v, dict)
                     and base_v.get("exit_reason") not in _invalid_reasons
+                    and base_v.get("exit_mark_source") != "STALE_LAST_KNOWN"
                 )
                 base_net = (
                     float(base_v.get("net_pnl_inr", 0.0) or 0.0) if base_valid else 0.0
@@ -1539,7 +1519,10 @@ def generate_daily_quant_brief(
                 for vid, vrec in variants.items():
                     if not isinstance(vrec, dict):
                         continue
-                    if vrec.get("exit_reason") in _invalid_reasons:
+                    if (
+                        vrec.get("exit_reason") in _invalid_reasons
+                        or vrec.get("exit_mark_source") == "STALE_LAST_KNOWN"
+                    ):
                         continue
                     if vid != "V0_BASELINE" and not base_valid:
                         continue
@@ -1629,6 +1612,7 @@ def generate_daily_quant_brief(
         g
         for g in _load_jsonl_safe(rdir / "shadow_ghosts.jsonl")
         if str(g.get("exit_ts") or g.get("entry_ts") or "")[:10] == day
+        and g.get("exit_mark_source") != "STALE_LAST_KNOWN"
     ]
     tagged_by_name: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for t in day_trades:

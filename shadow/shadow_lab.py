@@ -72,7 +72,6 @@ class ShadowPosition:
     underlying_sl: float
     session_bucket: str = "US"
     active_rung: int = 0
-    ofi_shield_armed: bool = False
     exit_stage: str = "OPEN_RISK"
     mfe_r: float = 0.0
     mae_r: float = 0.0
@@ -135,7 +134,7 @@ class ShadowStrategyLab:
                 rec["lane"] = m.Lane(rec["lane"])
                 rec.setdefault("entry_iv", None)
                 rec.setdefault("entry_vega", None)
-                rec.setdefault("ofi_shield_armed", False)
+                rec.pop("ofi_shield_armed", None)
                 rec.setdefault("bars_since_peak", 0)
                 rec.setdefault("last_5m_eval_bucket_iso", "")
                 sp = ShadowPosition(**rec)
@@ -318,7 +317,13 @@ class ShadowStrategyLab:
         return pos
 
     def _close_shadow(
-        self, shadow_id: str, exit_bid: float, exit_reason: str, now: datetime
+        self,
+        shadow_id: str,
+        exit_bid: float,
+        exit_reason: str,
+        now: datetime,
+        *,
+        exit_mark_source: Optional[str] = None,
     ) -> Dict[str, Any]:
         pos = self.open_shadows[shadow_id]
         profile = cfg.PROFILES[pos.profile_key]
@@ -333,7 +338,7 @@ class ShadowStrategyLab:
         net = round(gross - total_chg, 2)
         net_r = round(net / max(1.0, pos.opt_risk_pts * units), 4)
 
-        rec = {
+        rec: Dict[str, Any] = {
             "shadow_id": pos.shadow_id,
             "category": pos.category,
             "tag": pos.tag,
@@ -361,6 +366,8 @@ class ShadowStrategyLab:
             "strategy_version": cfg.STRATEGY_VERSION,
             "checkpoint": cfg.STRATEGY_CHECKPOINT,
         }
+        if exit_mark_source:
+            rec["exit_mark_source"] = exit_mark_source
         append_jsonl_locked(self._ghosts_file, rec)
         del self.open_shadows[shadow_id]
         self.persist_state()
@@ -390,12 +397,7 @@ class ShadowStrategyLab:
             cost_slip_pts=cost_slip_pts,
             units=pos.contract.lot_size,
         )
-        if (
-            pos.exit_stage != "STAGE2_OFI_LOCK"
-            or new_rng > pos.active_rung
-            or r3_exit
-        ):
-            pos.exit_stage = stg
+        pos.exit_stage = stg
         pos.current_opt_sl = max(pos.current_opt_sl, new_sl)
         pos.active_rung = max(pos.active_rung, new_rng)
         return r3_exit
@@ -524,12 +526,7 @@ class ShadowStrategyLab:
         )
         if floor_exit is not None:
             return self._close_shadow(sid, live_bid, floor_exit, now)
-        if (
-            opt_micro is not None
-            and pos.active_rung >= 2
-            and pos.mfe_r >= float(getattr(cfg, "OFI_EXIT_MIN_MFE_R", 2.50))
-        ):
-            exits.apply_dynamic_ofi_floor_to_pos(pos, opt_micro, be_buf, live_bid)
+
         stop_exit = self._check_shadow_stop_breach(
             pos,
             profile,
@@ -746,14 +743,16 @@ class ShadowStrategyLab:
                 if q and q.is_fresh(now, effective_quote_max_age(q))
                 else None
             )
+            mark_src: Optional[str] = None
             if px is None:
                 if force_mark and pos.last_live_bid > 0:
                     px = pos.last_live_bid
+                    mark_src = "STALE_LAST_KNOWN"
                 else:
                     pos.pending_exit_reason = reason
                     self.persist_state()
                     continue
-            self._close_shadow(sid, px, reason, now)
+            self._close_shadow(sid, px, reason, now, exit_mark_source=mark_src)
             closed += 1
         return closed
 
@@ -770,6 +769,8 @@ def _summarize_jsonl_by_tag(
             continue
         try:
             rec = json.loads(ln)
+            if rec.get("exit_mark_source") == "STALE_LAST_KNOWN":
+                continue
             if exit_day and str(rec.get("exit_ts", ""))[:10] != exit_day:
                 continue
             if lf and lf != "ALL" and str(rec.get("lane", "")).upper() != lf:

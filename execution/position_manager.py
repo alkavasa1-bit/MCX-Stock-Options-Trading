@@ -76,8 +76,7 @@ def evaluate_three_rung_management(
         cost_slip_pts=cost_slip_pts,
         units=pos.total_units,
     )
-    if pos.exit_stage != "STAGE2_OFI_LOCK" or new_rung > pos.active_rung or r3_exit:
-        pos.exit_stage = stage
+    pos.exit_stage = stage
     if new_sl > pos.current_opt_sl:
         pos.current_opt_sl = new_sl
     if new_rung > pos.active_rung:
@@ -190,7 +189,6 @@ def load_open_positions_from_disk(reports_dir: Path) -> Dict[str, m.Position]:
                 else peak_bid_v,
                 exit_stage=str(d.get("exit_stage", "OPEN_RISK")),
                 active_rung=int(d.get("active_rung", 0)),
-                ofi_shield_armed=bool(d.get("ofi_shield_armed", False)),
                 bars_held=int(d.get("bars_held", 0)),
                 bars_since_peak=int(d.get("bars_since_peak", 0)),
                 mfe_r=float(d.get("mfe_r", 0.0)),
@@ -508,7 +506,6 @@ class PositionManager:
         prev_rung = pos.active_rung
         prev_sl = pos.current_opt_sl
         prev_peak = pos.peak_bid
-        prev_shield = pos.ofi_shield_armed
         can_execute = executable_bid is None or executable_bid > 0
         if can_execute:
             r3_exit = evaluate_three_rung_management(
@@ -528,14 +525,7 @@ class PositionManager:
             if r3_exit is not None:
                 return r3_exit
 
-            if (
-                opt_micro is not None
-                and pos.active_rung >= 2
-                and pos.mfe_r >= float(getattr(cfg, "OFI_EXIT_MIN_MFE_R", 2.50))
-            ):
-                exits.apply_dynamic_ofi_floor_to_pos(
-                    pos, opt_micro, be_buf_pts, replay_bid
-                )
+
 
         shadow_exit_triggered = False
         if profile.exchange == "MCX_FO" and replay_bid > 0:
@@ -547,7 +537,6 @@ class PositionManager:
         if (
             pos.active_rung != prev_rung
             or pos.current_opt_sl > prev_sl
-            or pos.ofi_shield_armed != prev_shield
             or shadow_exit_triggered
         ):
             self.persist_open_positions()
@@ -663,7 +652,6 @@ class PositionManager:
         net_r = round(net / max(1.0, pos.position_1r_inr), 4)
         if pos.opt_risk_pts > 0 and exit_fill.fill_price > 0:
             fill_r = (exit_fill.fill_price - pos.entry_fill) / pos.opt_risk_pts
-            pos.mfe_r = max(pos.mfe_r, fill_r)
             pos.mae_r = min(pos.mae_r, fill_r)
 
         telem = dict(pos.entry_telemetry)
@@ -829,7 +817,6 @@ class PositionManager:
                 "last_live_bid": p.last_live_bid,
                 "exit_stage": p.exit_stage,
                 "active_rung": p.active_rung,
-                "ofi_shield_armed": p.ofi_shield_armed,
                 "bars_held": p.bars_held,
                 "bars_since_peak": p.bars_since_peak,
                 "mfe_r": p.mfe_r,

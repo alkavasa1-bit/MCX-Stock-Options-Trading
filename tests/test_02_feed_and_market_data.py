@@ -206,9 +206,6 @@ class TestBrokerApiCandleFetcherAndResolver(unittest.TestCase):
             api_403.get_brokerage(instrument_token="MCX_FO|123", quantity=2, product="I", transaction_type="BUY", price=150.0)
 
         api_423 = UpstoxBrokerAPI(host="mock", token_provider=lambda: "tok", max_retries=2, http_opener=_err(423), sleep_fn=lambda _: None)
-        res_423 = api_423.get_funds_and_margin(now=datetime(2026, 12, 22, 12, 0, tzinfo=clock.IST))
-        self.assertFalse(res_423["ok"])
-        self.assertTrue(res_423["maintenance_window"])
         with self.assertRaises(LiveDataUnavailableError):
             api_423.get_option_greek(["MCX_FO|12345"])
 

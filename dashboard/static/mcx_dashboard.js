@@ -37,16 +37,9 @@
   const EXIT_LABELS = {
     EXIT_PROFIT_TARGET: "Profit Target",
     EXIT_PROFIT_LOCK: "Profit Lock",
-    EXIT_OFI_PROFIT_LOCK: "Flow Profit Lock",
-    EXIT_OFI_SHIELD: "OFI BE Shield",
-    EXIT_GREEN_SHIELD: "Green Shield",
     EXIT_RUNG03_FLOOR: "Rung 0.3 Shield (-0.30R)",
-    EXIT_RUNG05_FLOOR: "Rung 0.5 Shield (-0.10R)",
     EXIT_RUNG1_FLOOR: "Rung 1 Floor",
-    EXIT_RUNG15_FLOOR: "Rung 1.5 Floor",
     EXIT_RUNG2_FLOOR: "Rung 2 Floor",
-    EXIT_RUNG25_FLOOR: "Rung 2.5 Floor",
-    EXIT_RUNG275_FLOOR: "Rung 2.75 Floor",
     EXIT_RUNG3_TARGET: "Rung 3 Target",
     EXIT_GEAR1_TRAIL_FLOOR: "Gear 1 Trail Floor",
     EXIT_GEAR2_STEP_FLOOR: "Gear 2 ₹500 Step",
@@ -751,8 +744,8 @@
 
     const openPos = st.open_positions || [];
     const openSh = st.open_shadows || [];
-    const unr = openPos.reduce((a, p) => a + Number(p.unrealized_inr || 0), 0);
-    const shUnr = openSh.reduce((a, s) => a + Number(s.unrealized_inr || 0), 0);
+    const unr = Number(st.total_unrealized_inr ?? 0);
+    const shUnr = Number(st.total_shadow_unrealized_inr ?? 0);
     const openPnlEl = $("kpiOpenPnl");
     if (openPnlEl) {
       openPnlEl.textContent = openPos.length ? fmtInr(unr, true) : "₹0";
@@ -767,16 +760,7 @@
     $("openPosBadge").textContent = `${openPos.length} open`;
 
     const lossRem = Number(cap.account_loss_remaining_rs ?? maxLoss);
-    const openRiskRs = openPos.reduce((acc, p) => {
-      const units = Number(p.total_units || (Number(p.lots || 0) * Number(p.lot_size || 0)));
-      const entry = Number(p.entry_fill || 0);
-      const sl = Number(p.current_opt_sl || 0);
-      const chg = Number(p.entry_charges_inr || 0);
-      if (entry > 0 && sl > 0 && units > 0) {
-        return acc + Math.max(0, (entry - sl) * units + chg);
-      }
-      return acc + Math.max(0, Number(p.one_r_inr || p.position_1r_inr || 0));
-    }, 0);
+    const openRiskRs = Number(st.total_open_risk_inr ?? 0);
     $("kpiLossBuf").textContent = fmtInr(lossRem);
     $("kpiLossBuf").className = `rail-val ${usedPct >= 75 || (openPos.length > 0 && openRiskRs > lossRem) ? "neg" : usedPct >= 40 ? "warn" : "pos"}`;
     $("kpiLossBufSub").innerHTML = openPos.length > 0
@@ -1209,10 +1193,10 @@
   // =========================================================================
   function buildOpenOrderRowFromPosition(p) {
     const unr = p.unrealized_inr != null ? Number(p.unrealized_inr) : null;
-    const entryChg = Math.round(Number(p.entry_charges_inr || 0) * 100) / 100;
-    const netUnr = unr != null ? Math.round((unr - entryChg) * 100) / 100 : null;
+    const entryChg = Number(p.entry_charges_inr || 0);
+    const netUnr = p.net_unrealized_inr != null ? Number(p.net_unrealized_inr) : null;
     const pos1r = Number(p.position_1r_inr || 0);
-    const liveNetR = netUnr != null && pos1r > 0 ? Math.round((netUnr / pos1r) * 100) / 100 : null;
+    const liveNetR = p.unrealized_r != null ? Number(p.unrealized_r) : null;
     return {
       kind: "OPEN",
       trade_id: p.trade_id,
@@ -1296,9 +1280,7 @@
                 ? `<strong class="${pnlCls(o.net_pnl_inr)}">${fmtInr(o.net_pnl_inr, true)}</strong>`
                 : `<span class="muted">—</span>`;
 
-            const oneR = Number(o.position_1r_inr || 0) > 0
-              ? Number(o.position_1r_inr)
-              : Number(o.initial_opt_risk_pts || 0) * Number(o.lots || 0) * Number(o.lot_size || 0);
+            const oneR = Number(o.position_1r_inr || 0);
             const r1Sub = oneR > 0 ? `<div class="sub-cell muted">1R ${fmtInr(oneR)}</div>` : "";
             const rCell =
               o.net_r != null
@@ -1307,8 +1289,8 @@
 
             const mfeR = o.mfe_r != null ? Number(o.mfe_r) : null;
             const maeR = o.mae_r != null ? Number(o.mae_r) : null;
-            const mfeInr = mfeR != null && oneR > 0 ? Math.round(mfeR * oneR) : null;
-            const maeInr = maeR != null && oneR > 0 ? Math.round(maeR * oneR) : null;
+            const mfeInr = o.mfe_inr != null ? Math.round(Number(o.mfe_inr)) : null;
+            const maeInr = o.mae_inr != null ? Math.round(Number(o.mae_inr)) : null;
             const peakCell =
               mfeR != null
                 ? `<span class="${pnlCls(mfeR)}">+${fmtNum(mfeR, 2)}R${mfeInr != null ? ` (${fmtInr(mfeInr, true)})` : ""}</span><div class="sub-cell muted">Low ${fmtNum(maeR, 2)}R${maeInr != null ? ` (${fmtInr(maeInr, true)})` : ""}</div>`
@@ -1316,17 +1298,19 @@
 
             let givebackCell = `<span class="muted">—</span>`;
             let captureCell = `<span class="muted">—</span>`;
-            if (!isOpen && !isRejected && mfeR != null && mfeR > 0.05 && o.net_r != null) {
-              const gbR = o.giveback_net_r != null ? Number(o.giveback_net_r) : Math.max(0, mfeR - Number(o.net_r));
-              const gbInr = o.giveback_net_inr != null ? Math.round(Number(o.giveback_net_inr)) : (oneR > 0 ? Math.max(0, Math.round(mfeR * oneR - Number(o.net_pnl_inr || 0))) : null);
+            if (!isOpen && !isRejected && mfeR != null && mfeR > 0.05 && o.giveback_net_r != null) {
+              const gbR = Number(o.giveback_net_r);
+              const gbInr = o.giveback_net_inr != null ? Math.round(Number(o.giveback_net_inr)) : null;
               if (gbR > 0.01) {
                 givebackCell = `<span class="warn">-${fmtNum(gbR, 2)}R</span>${gbInr != null ? `<div class="sub-cell muted">${fmtInr(gbInr)}</div>` : ""}`;
               } else {
                 givebackCell = `<span class="pos">0.00R</span><div class="sub-cell muted">At peak</div>`;
               }
-              const capPct = Math.round(Math.max(0, Math.min(100, (Number(o.net_r) / mfeR) * 100)));
-              const capCls = capPct >= 60 ? "pos" : capPct >= 30 ? "warn" : "neg";
-              captureCell = `<span class="${capCls}">${capPct}%</span>`;
+              if (o.capture_pct != null) {
+                const capPct = Math.round(Number(o.capture_pct));
+                const capCls = capPct >= 60 ? "pos" : capPct >= 30 ? "warn" : "neg";
+                captureCell = `<span class="${capCls}">${capPct}%</span>`;
+              }
             }
 
             const exitCell = isOpen
@@ -1465,13 +1449,6 @@
     for (const t of trades) {
       if (t.giveback_net_inr != null) {
         gb += Math.max(0, Number(t.giveback_net_inr || 0));
-      } else {
-        const mfeR = Number(t.mfe_r || 0);
-        const riskPts = Number(t.initial_opt_risk_pts || 0);
-        const qty = Number(t.lots || 0) * Number(t.lot_size || 0);
-        if (mfeR > 0.05 && riskPts > 0 && qty > 0) {
-          gb += Math.max(0, mfeR * riskPts * qty - Number(t.net_pnl_inr || 0));
-        }
       }
     }
     return gb;
@@ -1492,12 +1469,10 @@
 
   function tradeGivebackInfo(t) {
     const mfeR = Number(t.mfe_r ?? 0);
-    const netR = Number(t.net_r ?? 0);
-    const oneR = Number(t.initial_opt_risk_pts || 0) * Number(t.lots || 0) * Number(t.lot_size || 0);
     if (!(mfeR > 0.05)) return { gbR: 0, gbInr: 0, capPct: null };
-    const gbR = t.giveback_net_r != null ? Number(t.giveback_net_r) : Math.max(0, mfeR - netR);
-    const gbInr = t.giveback_net_inr != null ? Math.round(Number(t.giveback_net_inr)) : (oneR > 0 ? Math.max(0, Math.round(mfeR * oneR - Number(t.net_pnl_inr || 0))) : 0);
-    const capPct = Math.round(Math.max(0, Math.min(100, (netR / mfeR) * 100)));
+    const gbR = t.giveback_net_r != null ? Number(t.giveback_net_r) : 0;
+    const gbInr = t.giveback_net_inr != null ? Math.round(Number(t.giveback_net_inr)) : 0;
+    const capPct = t.capture_pct != null ? Math.round(Number(t.capture_pct)) : null;
     return { gbR, gbInr, capPct };
   }
 
@@ -1516,10 +1491,10 @@
     if (qv === "MFE_1R") return mfe >= 1.0;
     if (qv === "OPT_SL") return er === "EXIT_OPT_SL";
     if (qv === "UND_SL") return er === "EXIT_UNDERLYING_SL";
-    if (qv === "TIME_DEAD") return er === "EXIT_STALL_TIME" || er === "EXIT_DEAD_TRADE";
+    if (qv === "TIME_DEAD") return er === "EXIT_DEAD_TRADE";
     if (qv === "GIVEBACK_05") return mfe >= 0.5 && (mfe - nr) >= 0.5;
     if (qv === "GREEN_TO_RED") return mfe >= 0.5 && net <= 0;
-    if (qv === "GREEN_SHIELD") return er === "EXIT_RUNG03_FLOOR" || er === "EXIT_RUNG05_FLOOR" || er === "EXIT_RUNG1_FLOOR" || er === "EXIT_RUNG15_FLOOR" || er === "EXIT_RUNG2_FLOOR" || er === "EXIT_RUNG25_FLOOR" || er === "EXIT_RUNG275_FLOOR" || er === "EXIT_OFI_SHIELD" || er === "EXIT_GREEN_SHIELD";
+    if (qv === "GREEN_SHIELD") return er === "EXIT_RUNG03_FLOOR" || er === "EXIT_RUNG1_FLOOR" || er === "EXIT_RUNG2_FLOOR";
     if (qv === "V4") return String(t.strategy_version || "").startsWith("v4");
     return true;
   }
@@ -1878,8 +1853,8 @@
         } else {
           losses += 1;
         }
-        if (mfeR > 0.05) {
-          capSum += Math.max(0, Math.min(100, (nr / mfeR) * 100));
+        if (t.capture_pct != null) {
+          capSum += Number(t.capture_pct);
           capCnt += 1;
         }
       }
@@ -1990,12 +1965,12 @@
     $("journalBody").innerHTML = sorted.length
       ? sorted
           .map((t) => {
-            const oneR = Number(t.initial_opt_risk_pts || 0) * Number(t.lots || 0) * Number(t.lot_size || 0);
+            const oneR = Number(t.position_1r_inr || 0);
             const r1Sub = oneR > 0 ? `<div class="sub-cell muted">1R ${fmtInr(oneR)}</div>` : "";
             const mfeR = t.mfe_r != null ? Number(t.mfe_r) : null;
             const maeR = t.mae_r != null ? Number(t.mae_r) : null;
-            const mfeInr = mfeR != null && oneR > 0 ? Math.round(mfeR * oneR) : null;
-            const maeInr = maeR != null && oneR > 0 ? Math.round(maeR * oneR) : null;
+            const mfeInr = t.mfe_inr != null ? Math.round(Number(t.mfe_inr)) : null;
+            const maeInr = t.mae_inr != null ? Math.round(Number(t.mae_inr)) : null;
             const peakCell =
               mfeR != null
                 ? `<span class="${pnlCls(mfeR)}">+${fmtNum(mfeR, 2)}R${mfeInr != null ? ` (${fmtInr(mfeInr, true)})` : ""}</span><div class="sub-cell muted">Low ${fmtNum(maeR, 2)}R${maeInr != null ? ` (${fmtInr(maeInr, true)})` : ""}</div>`
@@ -2003,17 +1978,19 @@
 
             let givebackCell = `<span class="muted">—</span>`;
             let captureCell = `<span class="muted">—</span>`;
-            if (mfeR != null && mfeR > 0.05 && t.net_r != null) {
-              const gbR = t.giveback_net_r != null ? Number(t.giveback_net_r) : Math.max(0, mfeR - Number(t.net_r));
-              const gbInr = t.giveback_net_inr != null ? Math.round(Number(t.giveback_net_inr)) : (oneR > 0 ? Math.max(0, Math.round(mfeR * oneR - Number(t.net_pnl_inr || 0))) : null);
+            if (mfeR != null && mfeR > 0.05 && t.giveback_net_r != null) {
+              const gbR = Number(t.giveback_net_r);
+              const gbInr = t.giveback_net_inr != null ? Math.round(Number(t.giveback_net_inr)) : null;
               if (gbR > 0.01) {
                 givebackCell = `<span class="warn">-${fmtNum(gbR, 2)}R</span>${gbInr != null ? `<div class="sub-cell muted">${fmtInr(gbInr)}</div>` : ""}`;
               } else {
                 givebackCell = `<span class="pos">0.00R</span><div class="sub-cell muted">At peak</div>`;
               }
-              const capPct = Math.round(Math.max(0, Math.min(100, (Number(t.net_r) / mfeR) * 100)));
-              const capCls = capPct >= 60 ? "pos" : capPct >= 30 ? "warn" : "neg";
-              captureCell = `<span class="${capCls}">${capPct}%</span>`;
+              if (t.capture_pct != null) {
+                const capPct = Math.round(Number(t.capture_pct));
+                const capCls = capPct >= 60 ? "pos" : capPct >= 30 ? "warn" : "neg";
+                captureCell = `<span class="${capCls}">${capPct}%</span>`;
+              }
             }
 
             return `
@@ -2195,8 +2172,9 @@
           const isBase = vid === "V0_BASELINE";
           const lbl = (vMeta[vid] && vMeta[vid].label) || vid.replaceAll("_", " ");
           const reason = String(v.exit_reason || "");
+          const isStaleMark = v.exit_mark_source === "STALE_LAST_KNOWN";
           const isTracking = !isBase && reason === "TRACKING_POST_EXIT";
-          const isCensored = !isBase && (reason === "MARK_AT_BASE_EXIT" || reason === "NO_TICK_TRAIL");
+          const isCensored = !isBase && (reason === "MARK_AT_BASE_EXIT" || reason === "NO_TICK_TRAIL" || isStaleMark);
           const vNet = Number(v.net_pnl_inr || 0);
           const delta = vNet - actualNet;
           if (isTracking) {
@@ -2210,10 +2188,11 @@
         </tr>`;
           }
           if (isCensored) {
+            const censoredLbl = isStaleMark ? "Stale Mark (Censored)" : humanExit(reason);
             return `
         <tr>
           <td><strong>${esc(lbl)}</strong></td>
-          <td class="muted" title="Historical trade closed before this rule hit its stop or target (no post-exit ticks were recorded)">${esc(humanExit(reason))}</td>
+          <td class="muted" title="Censored from shadow stats (no fresh live tick at exit)">${esc(censoredLbl)}</td>
           <td class="num muted">—</td>
           <td class="num muted">—</td>
           <td class="num muted">—</td>
@@ -2236,10 +2215,8 @@
       const lotsVal = Number(t.lots || 0);
       const lotSzVal = Number(t.lot_size || 0);
       const riskPts = Number(t.initial_opt_risk_pts || 0);
-      const riskRs = riskPts * lotsVal * lotSzVal;
-      const mfeR = Number(t.mfe_r || 0);
-      const netR = Number(t.net_r || 0);
-      const capSub = mfeR > 0.05 ? ` · ${Math.round(Math.max(0, Math.min(100, (netR / mfeR) * 100)))}% cap` : "";
+      const riskRs = Number(t.position_1r_inr || 0);
+      const capSub = t.capture_pct != null ? ` · ${Math.round(Number(t.capture_pct))}% cap` : "";
       const tagsHtml = Array.isArray(t.shadow_tags) && t.shadow_tags.length
         ? t.shadow_tags.map((tg) => `<span class="pill pill-muted">${esc(humanGate(String(tg).replace(/^GHOST:/, "")))}</span>`).join(" ")
         : "<span class=\"muted\">None</span>";
@@ -2304,12 +2281,8 @@
     if (dim === "by_stage") {
       const stageDefs = [
         { key: "RUNG_3", label: "Rung 3 · Hard Target", items: [] },
-        { key: "RUNG_275", label: "Rung 2.75 · +2.10R Floor", items: [] },
-        { key: "RUNG_25", label: "Rung 2.5 · +1.55R Floor", items: [] },
         { key: "RUNG_2", label: "Rung 2 · +1.00R Floor", items: [] },
-        { key: "RUNG_15", label: "Rung 1.5 · +0.65R Floor", items: [] },
-        { key: "RUNG_1", label: "Rung 1 · +0.35R Floor", items: [] },
-        { key: "RUNG_05", label: "Rung 0.5 · -0.10R Shield", items: [] },
+        { key: "RUNG_1", label: "Rung 1 · Profit Floor", items: [] },
         { key: "RUNG_03", label: "Rung 0.3 · -0.30R Shield", items: [] },
         { key: "OPEN_RISK", label: "Stage 0 · Open Risk (SL / Time Cut)", items: [] },
       ];
@@ -2394,14 +2367,13 @@
     const rowsHtml = sorted
       .map((t) => {
         const dt = String(t.exit_ts || t.entry_ts || "").slice(0, 16).replace("T", " ");
-        const oneR = Number(t.initial_opt_risk_pts || 0) * Number(t.lots || 0) * Number(t.lot_size || 0);
         const mfeR = Number(t.mfe_r || 0);
         const maeR = Number(t.mae_r || 0);
         const netR = Number(t.net_r || 0);
-        const gbR = t.giveback_net_r != null ? Number(t.giveback_net_r) : (mfeR > 0.05 ? Math.max(0, mfeR - netR) : 0);
-        const gbInr = t.giveback_net_inr != null ? Math.round(Number(t.giveback_net_inr)) : (mfeR > 0.05 && oneR > 0 ? Math.max(0, Math.round(mfeR * oneR - Number(t.net_pnl_inr || 0))) : 0);
+        const gbR = t.giveback_net_r != null ? Number(t.giveback_net_r) : null;
+        const gbInr = t.giveback_net_inr != null ? Math.round(Number(t.giveback_net_inr)) : 0;
         const gbCell =
-          mfeR > 0.05
+          mfeR > 0.05 && gbR != null
             ? gbR > 0.01
               ? `<span class="warn">-${fmtNum(gbR, 2)}R</span>${gbInr > 0 ? ` <span class="muted">(${fmtInr(gbInr)})</span>` : ""}`
               : `<span class="pos">0.00R</span>`
@@ -2485,8 +2457,8 @@
           } else if (net < 0) {
             grossLosses += Math.abs(net);
           }
-          if (mfe > 0.05) {
-            capSum += Math.max(0, Math.min(100, (nr / mfe) * 100));
+          if (t.capture_pct != null) {
+            capSum += Number(t.capture_pct);
             capCnt += 1;
           }
         }
@@ -3457,29 +3429,20 @@
     INTRABAR_PDHL: "Intrabar Prior Day H/L",
     FAILED_BO_REV: "Failed Breakout Reversal",
     RUNG_3: "Rung 3 Target",
-    RUNG_275: "Rung 2.75 Floor",
-    RUNG_25: "Rung 2.5 Floor",
     RUNG_2: "Rung 2 Floor",
-    RUNG_15: "Rung 1.5 Floor",
     RUNG_1: "Rung 1 Floor",
-    RUNG_05: "Rung 0.5 Shield (-0.10R)",
     RUNG_03: "Rung 0.3 Shield (-0.30R)",
     EXIT_RUNG3_TARGET: "Rung 3 Target",
-    EXIT_RUNG275_FLOOR: "Rung 2.75 Floor",
-    EXIT_RUNG25_FLOOR: "Rung 2.5 Floor",
     EXIT_RUNG2_FLOOR: "Rung 2 Floor",
-    EXIT_RUNG15_FLOOR: "Rung 1.5 Floor",
     EXIT_RUNG1_FLOOR: "Rung 1 Floor",
-    EXIT_RUNG05_FLOOR: "Rung 0.5 Shield (-0.10R)",
     EXIT_RUNG03_FLOOR: "Rung 0.3 Shield (-0.30R)",
-    EXIT_OFI_SHIELD: "OFI BE Shield",
     EXIT_DEAD_TRADE: "Dead Trade Exit",
     EXIT_OPT_SL: "Option Stop",
     EXIT_UNDERLYING_SL: "Underlying Stop",
     EXIT_PROFIT_TARGET: "Profit Target",
     EXIT_PROFIT_LOCK: "Profit Lock",
     V0_BASELINE: "V0 Active",
-    V1_CLASSIC_3RUNG: "V1 No Negative Shields (R0.3/R0.5 Off)",
+    V1_CLASSIC_3RUNG: "V1 Classic 3-Rung (R0.3 & Trail Off)",
     V2_INR_GEAR1_TRAIL: "V2 Gear 1 Runner Trail (min 0.35R / ₹1k)",
     V3_INR_GEAR2_STEP500: "V3 Gear 2 Big-Winner Step (₹500 Ratchet)",
     RISK_CONSEC_LOSS_PAUSE: "Consecutive Loss Pause",

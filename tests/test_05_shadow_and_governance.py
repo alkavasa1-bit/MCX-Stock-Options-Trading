@@ -215,6 +215,92 @@ class TestFilterGovernanceAndMcxShadowHooks(unittest.TestCase):
             self.assertFalse(StrategyEngine._apply_filter(fname, "NSE_STOCK", True, nse_tags))
             self.assertNotIn(fname, nse_tags)
 
+    def test_v1_classic_3rung_disables_gear1_trail_and_r03(self) -> None:
+        v1 = cfg.SHADOW_VARIANTS["V1_CLASSIC_3RUNG"]
+        self.assertEqual(float(v1.get("rung03_arm_r", -1.0)), 0.0)
+        self.assertEqual(float(v1.get("post_rung2_trail_r", -1.0)), 0.0)
+        self.assertEqual(float(v1.get("post_rung2_trail_max_inr", -1.0)), 0.0)
+
+        ev = ShadowEvaluator(reports_dir=self.reports_dir)
+        t0 = datetime(2026, 12, 22, 16, 0, 0, tzinfo=clock.IST)
+        trail = [
+            [(t0 + timedelta(seconds=10)).isoformat(), 130.0, 6060.0],
+            [(t0 + timedelta(seconds=20)).isoformat(), 130.0, 6060.0],
+            [(t0 + timedelta(seconds=30)).isoformat(), 150.0, 6100.0],
+            [(t0 + timedelta(seconds=40)).isoformat(), 150.0, 6100.0],
+            [(t0 + timedelta(seconds=50)).isoformat(), 141.0, 6085.0],
+        ]
+        ct = _mk_trail_trade(t0 + timedelta(minutes=2), entry_fill=100.0, opt_risk_pts=20.0, exit_fill=141.0, exit_reason="EXIT_RUNG2_FLOOR", trail=trail)
+        ev.evaluate_closed_trade(ct, track_open=True)
+        # At 141.0 after 150.0 peak: V0_BASELINE (Gear-1 trail 143.0) exited, while V1_CLASSIC_3RUNG (static R2 floor 120.0) stays pending
+        pending_vids = {pv.variant_id for pv in ev.pending_variants.values()}
+        self.assertIn("V1_CLASSIC_3RUNG", pending_vids)
+
+    def test_phase3_stale_last_known_tagging_and_censoring(self) -> None:
+        from dashboard.analytics import generate_daily_quant_brief
+        from dashboard.filter_governance import evaluate_filter_governance
+        from dashboard.paper_dashboard import _accumulate_shadow_variants
+        from feed.market_data import MarketDataStore
+        from shadow.shadow_lab import summarize_shadow_ghosts
+
+        t0 = datetime(2026, 12, 22, 16, 0, 0, tzinfo=clock.IST)
+        # 1. ShadowEvaluator force_mark without fresh quote tags STALE_LAST_KNOWN
+        ev = ShadowEvaluator(reports_dir=self.reports_dir)
+        trail = [
+            [(t0 + timedelta(seconds=10)).isoformat(), 130.0, 6060.0],
+            [(t0 + timedelta(seconds=20)).isoformat(), 130.0, 6060.0],
+            [(t0 + timedelta(seconds=30)).isoformat(), 150.0, 6100.0],
+            [(t0 + timedelta(seconds=40)).isoformat(), 150.0, 6100.0],
+            [(t0 + timedelta(seconds=50)).isoformat(), 141.0, 6085.0],
+        ]
+        ct = _mk_trail_trade(
+            t0 + timedelta(minutes=2),
+            entry_fill=100.0,
+            opt_risk_pts=20.0,
+            exit_fill=141.0,
+            exit_reason="EXIT_RUNG2_FLOOR",
+            trail=trail,
+        )
+        ev.evaluate_closed_trade(ct, track_open=True)
+        md_empty = MarketDataStore()
+        closed_n = ev.flatten_all("EXIT_EOD", md_empty, t0 + timedelta(hours=3), force_mark=True)
+        self.assertGreaterEqual(closed_n, 1)
+
+        shadow_rows = [
+            json.loads(ln)
+            for ln in (self.reports_dir / "shadow_trades.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        v1_res = shadow_rows[-1]["variants"]["V1_CLASSIC_3RUNG"]
+        self.assertEqual(v1_res.get("exit_mark_source"), "STALE_LAST_KNOWN")
+
+        buckets = {"totals": {}, "paired_base_totals": {}, "counts": {}, "wins": {}, "censored": {}, "tracking": {}}
+        _accumulate_shadow_variants(shadow_rows[-1]["variants"], None, buckets)
+        self.assertEqual(buckets["censored"].get("V1_CLASSIC_3RUNG"), 1)
+        self.assertNotIn("V1_CLASSIC_3RUNG", buckets["counts"])
+
+        # 2. ShadowStrategyLab force_mark without fresh quote tags STALE_LAST_KNOWN & is excluded everywhere
+        lab = ShadowStrategyLab(reports_dir=self.reports_dir)
+        c = mk_contract("CRUDEOIL", "MCX_FO|CRUDE_6000CE", 6000.0, lot_size=100, exchange="MCX_FO")
+        q = mk_quote("MCX_FO|CRUDE_6000CE", bid=100.0, ask=101.0, ltp=100.5, ts=t0, delta=0.5)
+        sp = lab.spawn_blocked_ghost("OVEREXTENDED", "CRUDEOIL", "CRUDEOIL", m.Side.CE, t0, 6000.0, 20.0, c, q, t0)
+        self.assertIsNotNone(sp)
+        self.assertEqual(lab.flatten_all("EXIT_EOD", md_empty, t0 + timedelta(hours=3), force_mark=True), 1)
+
+        ghost_rows = [
+            json.loads(ln)
+            for ln in (self.reports_dir / "shadow_ghosts.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        self.assertEqual(ghost_rows[-1].get("exit_mark_source"), "STALE_LAST_KNOWN")
+        self.assertEqual(summarize_shadow_ghosts(self.reports_dir), {})
+
+        fg = evaluate_filter_governance(self.reports_dir, [], ghost_rows)
+        self.assertEqual(fg.get("ghost_count", 0), 0)
+
+        brief = generate_daily_quant_brief(self.reports_dir, target_day="2026-12-22")
+        self.assertIsNotNone(brief)
+
 
 if __name__ == "__main__":
     unittest.main()

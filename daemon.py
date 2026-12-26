@@ -216,14 +216,14 @@ def is_trading_day(
 
 
 def is_any_market_open(now: Optional[datetime] = None) -> bool:
-    """Returns True during NSE (09:00-15:45 CAS 2.0) or MCX (09:00-23:55) Mon-Fri IST
-    windows.
+    """Returns True during NSE (09:00-15:45 CAS 2.0) or MCX (09:00-23:30 summer /
+    23:55 winter) Mon-Fri IST windows.
     """
     dt = now or clock.now_ist()
     if dt.weekday() >= 5:
         return False
     hm = clock.hhmm(dt)
-    return 855 <= hm <= 2355
+    return 855 <= hm <= clock.mcx_close_hhmm(dt)
 
 
 def _fetch_v3_candles(
@@ -495,8 +495,6 @@ class ExpansionDaemon:
             "generated_at": dt.isoformat(),
             "strategy_version": cfg.STRATEGY_VERSION,
             "checkpoint": cfg.STRATEGY_CHECKPOINT,
-            "execution_mode": cfg.EXECUTION_MODE,
-            "paper_only_lock": cfg.PAPER_ONLY_LOCK,
             "performance": get_performance_summary(trades=closed),
             "shadow_ghosts": summarize_shadow_ghosts(cfg.REPORTS_DIR, exit_day=day),
         }
@@ -640,98 +638,6 @@ class ExpansionDaemon:
             )
         return None
 
-    def check_pre_trade_margin_and_greeks(
-        self,
-        sig: m.Signal,
-        lots: int,
-        now: Optional[datetime] = None,
-    ) -> Tuple[bool, Dict[str, Any]]:
-        """Pre-trade Upstox margin, funds, and option-greek telemetry check (#47-B).
-        Active in non-paper mode or when EXPANSION_LIVE_BROKER_CHECKS=1; safely
-        returns (True, telemetry) with paper/offline fallback so paper execution
-        never stalls when offline.
-        """
-        live_checks = (not cfg.PAPER_ONLY_LOCK) or (
-            os.getenv("EXPANSION_LIVE_BROKER_CHECKS", "0").strip() == "1"
-        )
-        telemetry: Dict[str, Any] = {"broker_checks_enabled": live_checks}
-        if not live_checks:
-            return True, telemetry
-
-        dt = now or clock.now_ist()
-        qty = upstox_order_quantity(sig.contract.exchange, int(lots), int(sig.contract.lot_size))
-        segment = "COM" if sig.lane in (m.Lane.MCX_CRUDE, m.Lane.MCX_NATGAS) else "SEC"
-        avail_margin: Optional[float] = None
-        req_margin: Optional[float] = None
-
-        try:
-            funds = self.broker_api.get_funds_and_margin(segment=segment, now=dt)
-            telemetry["funds_ok"] = bool(funds.get("ok"))
-            if funds.get("ok") and isinstance(funds.get("data"), dict):
-                att = funds["data"].get("available_to_trade")
-                if isinstance(att, dict):
-                    cash = att.get("cash_available_to_trade")
-                    if isinstance(cash, dict) and cash.get("total") is not None:
-                        avail_margin = float(cash["total"])
-                    elif att.get("total") is not None:
-                        avail_margin = float(att["total"])
-                if avail_margin is not None:
-                    telemetry["available_margin_inr"] = avail_margin
-        except Exception as exc:
-            log.warning("Pre-trade funds check failed (%s): %s", sig.symbol, exc)
-
-        try:
-            mresp = self.broker_api.post_margin(
-                [
-                    {
-                        "instrument_key": sig.contract.instrument_key,
-                        "quantity": qty,
-                        "transaction_type": "BUY",
-                        "product": "I",
-                    }
-                ]
-            )
-            mdata = mresp.get("data", mresp) if isinstance(mresp, dict) else {}
-            if isinstance(mdata, dict):
-                req_margin = float(
-                    mdata.get("required_margin") or mdata.get("final_margin") or 0.0
-                )
-                telemetry["required_margin_inr"] = req_margin
-        except Exception as exc:
-            log.warning("Pre-trade margin check failed (%s): %s", sig.symbol, exc)
-
-        try:
-            gresp = self.broker_api.get_option_greek([sig.contract.instrument_key])
-            gdata = gresp.get("data", gresp) if isinstance(gresp, dict) else {}
-            if isinstance(gdata, dict) and gdata:
-                first_val = next(iter(gdata.values()))
-                if isinstance(first_val, dict):
-                    telemetry["broker_iv"] = first_val.get("iv")
-                    telemetry["broker_delta"] = first_val.get("delta")
-        except Exception as exc:
-            log.warning("Pre-trade option-greek check failed (%s): %s", sig.symbol, exc)
-
-        if not cfg.PAPER_ONLY_LOCK and (avail_margin is None or req_margin is None):
-            log.error(
-                "Pre-trade margin check inconclusive in LIVE mode for %s; blocking",
-                sig.symbol,
-            )
-            return False, telemetry
-        if (
-            avail_margin is not None
-            and req_margin is not None
-            and req_margin > 0.0
-            and avail_margin < req_margin
-        ):
-            log.warning(
-                "Pre-trade margin shortfall for %s: available=%.2f < required=%.2f",
-                sig.contract.trading_symbol,
-                avail_margin,
-                req_margin,
-            )
-            return False, telemetry
-        return True, telemetry
-
     def build_dashboard_state(self) -> Dict[str, Any]:
         with self._state_lock:
             return self._build_dashboard_state_unlocked()
@@ -807,6 +713,14 @@ class ExpansionDaemon:
                 p, prof, be_buf, cost_slip_pts=cost_slip
             )
             unr_inr = round((ltp_opt - p.entry_fill) * p.total_units, 2)
+            entry_chg = round(p.entry_charges_inr, 2)
+            net_unr_inr = round(unr_inr - entry_chg, 2)
+            pos_1r_inr = round(p.position_1r_inr, 2)
+            unr_r = round(net_unr_inr / pos_1r_inr, 2) if pos_1r_inr > 0 else 0.0
+            open_risk_inr = round(
+                max(0.0, (p.entry_fill - p.current_opt_sl) * p.total_units + entry_chg),
+                2,
+            )
             s1_trg = float(milestones.get("stage1_trigger_px", 0.0) or 0.0)
             s2_trg = float(milestones.get("stage2_trigger_px", 0.0) or 0.0)
             tp_trg = float(milestones.get("target_px", 0.0) or 0.0)
@@ -822,9 +736,9 @@ class ExpansionDaemon:
                     "lot_size": p.contract.lot_size,
                     "entry_ts": p.entry_ts.isoformat(),
                     "entry_fill": p.entry_fill,
-                    "entry_charges_inr": round(p.entry_charges_inr, 2),
+                    "entry_charges_inr": entry_chg,
                     "initial_opt_sl": p.initial_opt_sl,
-                    "position_1r_inr": round(p.position_1r_inr, 2),
+                    "position_1r_inr": pos_1r_inr,
                     "live_bid": round(ltp_opt, 2),
                     "last_live_bid": round(p.last_live_bid, 2)
                     if p.last_live_bid is not None
@@ -847,6 +761,9 @@ class ExpansionDaemon:
                         float(milestones.get("cur_locked_net_inr", 0.0) or 0.0), 2
                     ),
                     "unrealized_inr": unr_inr,
+                    "net_unrealized_inr": net_unr_inr,
+                    "unrealized_r": unr_r,
+                    "open_risk_inr": open_risk_inr,
                     "current_opt_sl": p.current_opt_sl,
                     "sl_breach_ticks": int(p.sl_breach_ticks),
                     "sl_confirm_ticks": int(
@@ -1100,18 +1017,27 @@ class ExpansionDaemon:
                 cfg.PROFILES["CRUDEOIL"],
                 now=now_ist,
                 open_count=open_by_lane["MCX_CRUDE"],
+                is_holiday=self.resolver.is_exchange_holiday(
+                    now_ist.date(), cfg.PROFILES["CRUDEOIL"].exchange
+                ),
             ),
             "MCX_NATGAS": self.risk.lane_status(
                 m.Lane.MCX_NATGAS,
                 cfg.PROFILES["NATGASMINI"],
                 now=now_ist,
                 open_count=open_by_lane["MCX_NATGAS"],
+                is_holiday=self.resolver.is_exchange_holiday(
+                    now_ist.date(), cfg.PROFILES["NATGASMINI"].exchange
+                ),
             ),
             "NSE_STOCKS": self.risk.lane_status(
                 m.Lane.NSE_STOCKS,
                 cfg.PROFILES["NSE_STOCK"],
                 now=now_ist,
                 open_count=open_by_lane["NSE_STOCKS"],
+                is_holiday=self.resolver.is_exchange_holiday(
+                    now_ist.date(), cfg.PROFILES["NSE_STOCK"].exchange
+                ),
             ),
         }
         tick_age = (
@@ -1123,8 +1049,6 @@ class ExpansionDaemon:
             "server_ts": now_ist.isoformat(),
             "strategy_version": cfg.STRATEGY_VERSION,
             "checkpoint": cfg.STRATEGY_CHECKPOINT,
-            "execution_mode": cfg.EXECUTION_MODE,
-            "paper_only_lock": cfg.PAPER_ONLY_LOCK,
             "auto_start_hhmm": cfg.AUTO_START_HHMM,
             "auto_shutdown_enabled": cfg.AUTO_SHUTDOWN_ENABLED,
             "auto_shutdown_hhmm": mcx_shutdown_hhmm(now_ist),
@@ -1653,6 +1577,7 @@ class ExpansionDaemon:
         if q is None or not q.is_fresh(now, exit_max_age):
             if not force_mark:
                 return
+            pos.entry_telemetry["exit_mark_source"] = "STALE_LAST_KNOWN"
             mark_px = (
                 (q.bid if (q and q.bid > 0) else 0.0)
                 or pos.last_live_bid
@@ -1747,10 +1672,10 @@ class ExpansionDaemon:
         return holding_trend, u_ofi_z
 
     def _evaluate_5m_clock_guards(self, now: datetime) -> None:
-        """Phase 4 fix #1: Drives PositionManager & ShadowLab on_5m_bar_close on the 5m
-        clock so illiquid options with zero prints cannot bypass EXIT_DEAD_TRADE,
-        EXIT_IV_CRUSH_STALL, or EXIT_STALL_TIME. Requires >=240s elapsed since entry
-        before first bar increment so late-bucket entries are not penalized.
+        """Drives PositionManager & ShadowLab on_5m_bar_close on the 5m clock so
+        illiquid options with zero prints cannot bypass EXIT_DEAD_TRADE or
+        EXIT_IV_CRUSH_STALL. Requires >=240s elapsed since entry before first bar
+        increment so late-bucket entries are not penalized.
         """
         bucket = now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
         bucket_iso = bucket.isoformat()
@@ -1895,9 +1820,9 @@ class ExpansionDaemon:
                         self._execute_exit(tid, pos.pending_exit_reason, now)
                     continue
                 eval_bid = (
-                    sized_bid
-                    if (sized_bid is not None and sized_bid > 0)
-                    else top_bid
+                    top_bid
+                    if top_bid > 0
+                    else (sized_bid or 0.0)
                 )
                 tick_rsn = self.positions.on_tick(
                     tid,
@@ -2080,7 +2005,7 @@ class ExpansionDaemon:
             )
             return False
         eff_lots = max(1, int(lots))
-        opt_max_age = effective_quote_max_age(q)
+        opt_max_age = effective_quote_max_age(q, is_exit=False)
         if q.is_fresh(now, opt_max_age):
             while (
                 eff_lots > 1
@@ -2113,24 +2038,6 @@ class ExpansionDaemon:
                     )
                 )
                 return False
-        ok_margin, broker_telemetry = self.check_pre_trade_margin_and_greeks(
-            sig, eff_lots, now=now
-        )
-        if not ok_margin:
-            self.strategy._emit(
-                m.DecisionEvent(
-                    now,
-                    sig.lane,
-                    sig.symbol,
-                    sig.bar_ts,
-                    m.DecisionStatus.INVALIDATED_PRE_EXEC,
-                    "MARGIN_SHORTFALL",
-                    detail=f"{sig.contract.trading_symbol} lots={eff_lots}",
-                    signal_id=sig.signal_id,
-                    shadow_tags=sig.shadow_tags,
-                )
-            )
-            return False
         fill = self.execution.submit_paper_order(
             lane=sig.lane,
             profile=prof,
@@ -2162,7 +2069,6 @@ class ExpansionDaemon:
         extra_tel: Dict[str, Any] = {"fill_mode": fill_mode}
         if eff_lots < lots:
             extra_tel["downsized_from_lots"] = int(lots)
-        extra_tel.update(broker_telemetry)
         self.positions.open_position(sig, fill, extra_telemetry=extra_tel)
         self.md.ensure_series(sig.contract.instrument_key, 5)
         if sig.contract.instrument_key not in self._subscribed_keys:

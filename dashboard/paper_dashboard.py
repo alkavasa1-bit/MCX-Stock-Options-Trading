@@ -276,7 +276,8 @@ def _read_latest_orders(
         net_pnl = float(t.get("net_pnl_inr", 0.0) or 0.0)
         net_r = float(t.get("net_r", 0.0) or 0.0)
         mfe_r = float(t.get("mfe_r", 0.0) or 0.0)
-        _, gb = _trade_one_r_and_giveback(t)
+        mae_r = float(t.get("mae_r", 0.0) or 0.0)
+        one_r, gb = _trade_one_r_and_giveback(t)
         rows.append(
             {
                 "kind": "CLOSED",
@@ -296,12 +297,15 @@ def _read_latest_orders(
                 "charges_inr": float(t.get("charges_inr", 0.0) or 0.0),
                 "gross_pnl_inr": float(t.get("gross_pnl_inr", 0.0) or 0.0),
                 "net_pnl_inr": net_pnl,
-                "position_1r_inr": round(r_pts * lots * lot_size, 2),
+                "position_1r_inr": round(one_r if one_r > 0 else r_pts * lots * lot_size, 2),
                 "net_r": net_r,
                 "mfe_r": mfe_r,
-                "mae_r": float(t.get("mae_r", 0.0) or 0.0),
+                "mae_r": mae_r,
+                "mfe_inr": round(mfe_r * one_r, 2) if one_r > 0 else None,
+                "mae_inr": round(mae_r * one_r, 2) if one_r > 0 else None,
                 "giveback_net_r": gb["giveback_net_r"],
                 "giveback_net_inr": gb["giveback_net_inr"],
+                "capture_pct": gb["capture_pct"],
                 "giveback_basis": "NET_CONSISTENT",
                 "bars_held": t.get("bars_held"),
                 "exit_reason": t.get("exit_reason"),
@@ -323,13 +327,23 @@ def _read_latest_orders(
             continue
         unr = op.get("unrealized_inr")
         entry_chg = round(float(op.get("entry_charges_inr", 0.0) or 0.0), 2)
-        net_unr = round(float(unr) - entry_chg, 2) if unr is not None else None
+        net_unr = (
+            round(float(op["net_unrealized_inr"]), 2)
+            if op.get("net_unrealized_inr") is not None
+            else (round(float(unr) - entry_chg, 2) if unr is not None else None)
+        )
         pos_1r = float(op.get("position_1r_inr", 0.0) or 0.0)
         live_net_r = (
-            round(float(net_unr) / pos_1r, 2)
-            if (net_unr is not None and pos_1r > 0)
-            else None
+            round(float(op["unrealized_r"]), 2)
+            if op.get("unrealized_r") is not None
+            else (
+                round(float(net_unr) / pos_1r, 2)
+                if (net_unr is not None and pos_1r > 0)
+                else None
+            )
         )
+        op_mfe_r = op.get("mfe_r")
+        op_mae_r = op.get("mae_r")
         rows.append(
             {
                 "kind": "OPEN",
@@ -353,8 +367,10 @@ def _read_latest_orders(
                 "net_r": live_net_r,
                 "current_opt_sl": op.get("current_opt_sl"),
                 "exit_stage": op.get("exit_stage"),
-                "mfe_r": op.get("mfe_r"),
-                "mae_r": op.get("mae_r"),
+                "mfe_r": op_mfe_r,
+                "mae_r": op_mae_r,
+                "mfe_inr": round(float(op_mfe_r) * pos_1r, 2) if (op_mfe_r is not None and pos_1r > 0) else None,
+                "mae_inr": round(float(op_mae_r) * pos_1r, 2) if (op_mae_r is not None and pos_1r > 0) else None,
                 "bars_held": op.get("bars_held"),
                 "exit_reason": None,
                 "state": "OPEN",
@@ -435,6 +451,11 @@ def _load_open_positions_from_file(rdir: Path) -> List[Dict[str, Any]]:
             total_units = pos.lots * c.lot_size
             live_bid = float(pos.last_live_bid if pos.last_live_bid is not None else pos.peak_bid)
             unr_inr = round((live_bid - pos.entry_fill) * total_units, 2)
+            entry_chg = round(float(pos.entry_charges_inr), 2)
+            net_unr_inr = round(unr_inr - entry_chg, 2)
+            pos_1r_inr = round(pos.opt_risk_pts * total_units, 2)
+            unr_r = round(net_unr_inr / pos_1r_inr, 2) if pos_1r_inr > 0 else 0.0
+            open_risk_inr = round(max(0.0, (pos.entry_fill - pos.current_opt_sl) * total_units + entry_chg), 2)
             prof_key = pos.profile_key
             milestones: Dict[str, Any] = {}
             if prof_key in cfg.PROFILES:
@@ -498,7 +519,10 @@ def _load_open_positions_from_file(rdir: Path) -> List[Dict[str, Any]]:
                         2,
                     ),
                     "unrealized_inr": unr_inr,
-                    "entry_charges_inr": round(float(pos.entry_charges_inr), 2),
+                    "net_unrealized_inr": net_unr_inr,
+                    "unrealized_r": unr_r,
+                    "open_risk_inr": open_risk_inr,
+                    "entry_charges_inr": entry_chg,
                     "current_opt_sl": pos.current_opt_sl,
                     "sl_breach_ticks": pos.sl_breach_ticks,
                     "sl_confirm_ticks": int(
@@ -714,7 +738,10 @@ def _accumulate_shadow_variants(
 ) -> None:
     _invalid_reasons = ("MARK_AT_BASE_EXIT", "NO_TICK_TRAIL", "TRACKING_POST_EXIT", None)
     base_v = variants.get("V0_BASELINE") or {}
-    base_valid = base_v.get("exit_reason") not in _invalid_reasons
+    base_valid = (
+        base_v.get("exit_reason") not in _invalid_reasons
+        and base_v.get("exit_mark_source") != "STALE_LAST_KNOWN"
+    )
     base_net = float(base_v.get("net_pnl_inr", 0.0)) if base_valid else 0.0
     for vid, vdata in variants.items():
         if active_vids is not None and vid not in active_vids:
@@ -723,7 +750,11 @@ def _accumulate_shadow_variants(
         if rsn == "TRACKING_POST_EXIT":
             buckets["tracking"][vid] = buckets["tracking"].get(vid, 0) + 1
             continue
-        if rsn in ("MARK_AT_BASE_EXIT", "NO_TICK_TRAIL") or rsn is None:
+        if (
+            rsn in ("MARK_AT_BASE_EXIT", "NO_TICK_TRAIL")
+            or rsn is None
+            or vdata.get("exit_mark_source") == "STALE_LAST_KNOWN"
+        ):
             buckets["censored"][vid] = buckets["censored"].get(vid, 0) + 1
             continue
         if vid != "V0_BASELINE" and not base_valid:
@@ -1285,18 +1316,10 @@ _EDITABLE_PROFILE_KEYS = {
     "max_opt_risk_pct": float,
     "rung03_arm_r": float,
     "rung03_floor_r": float,
-    "rung05_arm_r": float,
-    "rung05_floor_r": float,
     "rung1_arm_r": float,
     "rung1_floor_r": float,
-    "rung15_arm_r": float,
-    "rung15_floor_r": float,
     "rung2_arm_r": float,
     "rung2_floor_r": float,
-    "rung25_arm_r": float,
-    "rung25_floor_r": float,
-    "rung275_arm_r": float,
-    "rung275_floor_r": float,
     "post_rung2_trail_r": float,
     "post_rung2_trail_max_inr": float,
     "rung3_target_r": float,
@@ -2020,7 +2043,7 @@ def _compute_brief_exit_friction_and_capture(
     gs_rows = [
         t
         for t in session_trades
-        if str(t.get("exit_reason") or "") == "EXIT_GREEN_SHIELD"
+        if str(t.get("exit_reason") or "") == "EXIT_RUNG03_FLOOR"
     ]
     gs_giveback = 0.0
     for t in gs_rows:
@@ -2039,7 +2062,7 @@ def _compute_brief_exit_friction_and_capture(
     st_rows = [
         t
         for t in session_trades
-        if str(t.get("exit_reason") or "") == "EXIT_STALL_TIME"
+        if str(t.get("exit_reason") or "") == "EXIT_DEAD_TRADE"
     ]
     exit_friction = {
         "green_shield": {
@@ -2127,6 +2150,8 @@ def _split_market_pnl(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
 def _find_top_ghost_mvp(rdir: Path, target_date: str) -> Optional[Dict[str, Any]]:
     ghost_by_tag: Dict[str, List[float]] = {}
     for g in _read_jsonl_all(rdir / "shadow_ghosts.jsonl"):
+        if g.get("exit_mark_source") == "STALE_LAST_KNOWN":
+            continue
         dt = str(g.get("exit_ts") or g.get("entry_ts") or "")[:10]
         if dt == target_date:
             tag = str(g.get("tag") or "UNKNOWN")
@@ -2725,9 +2750,7 @@ def _build_profiles_summary() -> List[Dict[str, Any]]:
                 "max_opt_risk_pct": p.max_opt_risk_pct,
                 "exit_mode": "CLASSIC_3RUNG",
                 "rung03_arm_r": p.rung03_arm_r,
-                "rung05_arm_r": p.rung05_arm_r,
                 "stage1_r": p.rung1_arm_r,
-                "rung15_arm_r": p.rung15_arm_r,
                 "stage2_r": p.rung2_arm_r,
                 "post_rung2_trail_r": p.post_rung2_trail_r,
                 "post_rung2_trail_max_inr": p.post_rung2_trail_max_inr,
@@ -2865,6 +2888,56 @@ def _normalize_raw_state(st: Dict[str, Any], rdir: Path) -> None:
             for k, v in st["lane_status"].items()
             if isinstance(v, dict)
         }
+    open_pos = st.get("open_positions") or []
+    open_sh = st.get("open_shadows") or []
+    st.setdefault(
+        "total_unrealized_inr",
+        round(sum(float(p.get("unrealized_inr", 0.0) or 0.0) for p in open_pos), 2),
+    )
+    st.setdefault(
+        "total_net_unrealized_inr",
+        round(
+            sum(
+                float(
+                    p.get(
+                        "net_unrealized_inr",
+                        float(p.get("unrealized_inr", 0.0) or 0.0)
+                        - float(p.get("entry_charges_inr", 0.0) or 0.0),
+                    )
+                )
+                for p in open_pos
+            ),
+            2,
+        ),
+    )
+    st.setdefault(
+        "total_shadow_unrealized_inr",
+        round(sum(float(s.get("unrealized_inr", 0.0) or 0.0) for s in open_sh), 2),
+    )
+    st.setdefault(
+        "total_open_risk_inr",
+        round(
+            sum(
+                float(
+                    p.get(
+                        "open_risk_inr",
+                        max(
+                            0.0,
+                            (
+                                float(p.get("entry_fill", 0.0) or 0.0)
+                                - float(p.get("current_opt_sl", 0.0) or 0.0)
+                            )
+                            * float(p.get("lots", 0) or 0)
+                            * float(p.get("lot_size", 0) or 0)
+                            + float(p.get("entry_charges_inr", 0.0) or 0.0),
+                        ),
+                    )
+                )
+                for p in open_pos
+            ),
+            2,
+        ),
+    )
 
 
 def _state_cache_ttl(cached_data: Optional[Dict[str, Any]]) -> float:
@@ -3007,8 +3080,6 @@ def _route_health(ctx: _DashboardCtx):
             "ok": True,
             "pid": os.getpid(),
             "boot_ts": ctx.boot_ts,
-            "execution_mode": "PAPER",
-            "paper_only_lock": True,
             "ws_connected": bool(st.get("ws_connected", False)),
             "feed_state": str(st.get("feed_state", "")),
             "market_closed": bool(st.get("market_closed", False)),
@@ -3168,9 +3239,15 @@ def _route_api_orders(ctx: _DashboardCtx):
 
 def _enrich_trade_row(t: Dict[str, Any]) -> Dict[str, Any]:
     row = dict(t)
-    _, gb = _trade_one_r_and_giveback(row)
+    one_r, gb = _trade_one_r_and_giveback(row)
+    mfe_r = float(row.get("mfe_r", 0.0) or 0.0)
+    mae_r = float(row.get("mae_r", 0.0) or 0.0)
+    row["position_1r_inr"] = round(one_r, 2)
     row["giveback_net_r"] = gb["giveback_net_r"]
     row["giveback_net_inr"] = gb["giveback_net_inr"]
+    row["capture_pct"] = gb["capture_pct"]
+    row["mfe_inr"] = round(mfe_r * one_r, 2) if one_r > 0 else None
+    row["mae_inr"] = round(mae_r * one_r, 2) if one_r > 0 else None
     row["giveback_basis"] = "NET_CONSISTENT"
     return row
 
@@ -3302,6 +3379,8 @@ def _route_api_advisor(ctx: _DashboardCtx):
     lf_upper = lane_q.strip().upper()
     ghost_bucket: Dict[str, List[Dict[str, Any]]] = {}
     for g in scoped_ghosts:
+        if g.get("exit_mark_source") == "STALE_LAST_KNOWN":
+            continue
         if (
             lf_upper
             and lf_upper != "ALL"
@@ -3856,8 +3935,6 @@ def _standalone_state_provider(rdir: Optional[Path] = None) -> Dict[str, Any]:
         "strategy_version": cfg.STRATEGY_VERSION,
         "checkpoint": cfg.STRATEGY_CHECKPOINT,
         "market_closed": market_closed,
-        "execution_mode": "PAPER",
-        "paper_only_lock": True,
         "auto_start_hhmm": cfg.AUTO_START_HHMM,
         "auto_shutdown_enabled": cfg.AUTO_SHUTDOWN_ENABLED,
         "auto_shutdown_hhmm": clock.mcx_shutdown_hhmm(now_ist),

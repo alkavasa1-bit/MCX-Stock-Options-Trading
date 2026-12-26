@@ -319,7 +319,6 @@ class Position:
     last_live_bid: Optional[float] = None
     exit_stage: str = "OPEN_RISK"
     active_rung: int = 0
-    ofi_shield_armed: bool = False
     bars_held: int = 0
     bars_since_peak: int = 0
     mfe_r: float = 0.0

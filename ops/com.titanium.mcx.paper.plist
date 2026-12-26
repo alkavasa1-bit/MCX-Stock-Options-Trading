@@ -16,8 +16,6 @@
 
     <key>EnvironmentVariables</key>
     <dict>
-        <key>EXPANSION_EXECUTION_MODE</key>
-        <string>PAPER</string>
         <key>TITANIUM_ENV_FILE</key>
         <string>/Users/raj/Desktop/Intraday Automated Trading/.env</string>
         <key>TITANIUM_DATA_DIR</key>

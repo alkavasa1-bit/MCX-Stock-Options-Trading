@@ -53,34 +53,63 @@ def _iter_prod_py_files() -> list[Path]:
 
 class TestConfigAndValidators(unittest.TestCase):
     def test_structural_ssot_invariants(self) -> None:
-        """Checks safety locks, ladder monotonicity, setup routing parity, and startup validation."""
+        """Checks paper-only structural purge, ladder monotonicity, setup routing parity, and startup validation."""
         self.assertEqual(cfg.STRATEGY_VERSION, "v4.7")
-        self.assertTrue(cfg.PAPER_ONLY_LOCK)
-        self.assertEqual(cfg.EXECUTION_MODE, "PAPER")
         self.assertLess(cfg.SPRD_TIGHT_SHADOW_100_PCT, cfg.SPRD_TIGHT_SHADOW_150_PCT)
         self.assertEqual(set(cfg.SYMBOL_ALLOWED_SETUPS.keys()), set(cfg.STOCK_UNIVERSE))
 
+        # Structural paper-only invariant: zero live order/margin/mode scaffolding in prod or ops
+        forbidden_live_tokens = (
+            "PAPER_ONLY_LOCK",
+            "EXECUTION_MODE",
+            "EXPANSION_EXECUTION_MODE",
+            "EXPANSION_LIVE_BROKER_CHECKS",
+            "post_margin",
+            "get_funds_and_margin",
+            "PATH_V2_MARGIN",
+            "PATH_V3_FUNDS",
+            "check_pre_trade_margin_and_greeks",
+            "/v2/order/",
+            "/v3/order/",
+        )
+        for fp in (*_iter_prod_py_files(), ROOT / "ops" / "com.titanium.mcx.paper.plist", ROOT / "ops" / "start_detached.sh"):
+            src = fp.read_text(encoding="utf-8", errors="ignore")
+            for tok in forbidden_live_tokens:
+                self.assertNotIn(tok, src, f"Forbidden live-scaffold token {tok!r} in {fp.relative_to(ROOT)}")
+
+        # Structural R-rung & exit SSOT invariant: zero zombie rungs or dead exit reasons in prod/JS
+        forbidden_exit_tokens = (
+            "RUNG_05",
+            "RUNG_15",
+            "RUNG_25",
+            "RUNG_275",
+            "STAGE2_OFI_LOCK",
+            "EXIT_GREEN_SHIELD",
+            "EXIT_STALL_TIME",
+            "EXIT_OFI_SHIELD",
+            "EXIT_OFI_PROFIT_LOCK",
+            "apply_dynamic_ofi_floor_to_pos",
+            "compute_dynamic_microstructure_floor",
+        )
+        for fp in (*_iter_prod_py_files(), ROOT / "dashboard" / "static" / "mcx_dashboard.js"):
+            src = fp.read_text(encoding="utf-8", errors="ignore")
+            for tok in forbidden_exit_tokens:
+                self.assertNotIn(tok, src, f"Forbidden zombie exit token {tok!r} in {fp.relative_to(ROOT)}")
+
         for pk, prof in cfg.PROFILES.items():
-            self.assertTrue(prof.paper_only, f"{pk} must remain paper_only")
             self.assertEqual(prof.signal_timeframe_min, 5, f"{pk} signal_timeframe_min")
-            # Strictly monotonic R-ladder arms & floors
+            # Strictly monotonic 4-stage R-ladder: R0.3 -> R1 -> R2 -> R3
             arms = [
+                prof.rung03_arm_r,
                 prof.rung1_arm_r,
-                prof.rung15_arm_r,
                 prof.rung2_arm_r,
-                prof.rung25_arm_r,
-                prof.rung275_arm_r,
                 prof.rung3_target_r,
             ]
             self.assertEqual(arms, sorted(set(arms)), f"{pk} non-monotonic rung arms")
-            for arm, flr in (
-                (prof.rung1_arm_r, prof.rung1_floor_r),
-                (prof.rung15_arm_r, prof.rung15_floor_r),
-                (prof.rung2_arm_r, prof.rung2_floor_r),
-                (prof.rung25_arm_r, prof.rung25_floor_r),
-                (prof.rung275_arm_r, prof.rung275_floor_r),
-            ):
-                self.assertLess(flr, arm, f"{pk} floor {flr} must be < arm {arm}")
+            self.assertLess(prof.rung03_floor_r, 0.0, f"{pk} R0.3 floor must be negative")
+            self.assertLess(prof.rung1_floor_r, prof.rung1_arm_r, f"{pk} R1 floor must be < R1 arm")
+            self.assertLess(prof.rung2_floor_r, prof.rung2_arm_r, f"{pk} R2 floor must be < R2 arm")
+            self.assertLess(prof.rung1_floor_r, prof.rung2_floor_r, f"{pk} R1 floor must be < R2 floor")
 
         cfg.validate_config(check_env_exists=False)
 
@@ -91,8 +120,6 @@ class TestConfigAndValidators(unittest.TestCase):
             self.assertTrue(set(ovs.keys()).issubset(set(cfg.FILTER_ACTION.keys())))
 
     def test_validator_rejects_unsafe_configs(self) -> None:
-        with self.assertRaises(cfg.ConfigValidationError):
-            cfg.validate_config(execution_mode="LIVE", check_env_exists=False)
         with self.assertRaises(cfg.ConfigValidationError):
             cfg.validate_config(dashboard_port=8500, check_env_exists=False)
 
@@ -223,7 +250,7 @@ class TestStaticHygieneAndArchitecture(unittest.TestCase):
         with plist_path.open("rb") as fh:
             pl = plistlib.load(fh)
         self.assertEqual(pl.get("Label"), "com.titanium.mcx.paper")
-        self.assertEqual((pl.get("EnvironmentVariables") or {}).get("EXPANSION_EXECUTION_MODE", "PAPER"), "PAPER")
+        self.assertNotIn("EXPANSION_EXECUTION_MODE", pl.get("EnvironmentVariables") or {})
         self.assertTrue(any("daemon.py" in str(a) for a in (pl.get("ProgramArguments") or [])))
 
         nm = (ROOT / "NODE_MAP.md").read_text(encoding="utf-8")
@@ -233,6 +260,28 @@ class TestStaticHygieneAndArchitecture(unittest.TestCase):
             if f"`{fp.relative_to(ROOT).as_posix()}`" not in nm
         ]
         self.assertEqual(missing, [], f"Files missing from NODE_MAP.md: {missing}")
+
+    def test_phase3_no_ofi_shield_armed_and_dumb_glass_js(self) -> None:
+        offenders = []
+        for fp in _iter_prod_py_files():
+            src = fp.read_text(encoding="utf-8")
+            for idx, ln in enumerate(src.splitlines(), 1):
+                if "ofi_shield_armed" in ln and 'pop("ofi_shield_armed"' not in ln:
+                    offenders.append(f"{fp.relative_to(ROOT)}:{idx}")
+        self.assertEqual(offenders, [], f"Dead ofi_shield_armed references found: {offenders}")
+
+        js_src = (ROOT / "dashboard" / "static" / "mcx_dashboard.js").read_text(encoding="utf-8")
+        forbidden_js_math = (
+            "(entry - sl) * units",
+            "mfeR * riskPts * qty",
+            "(netR / mfeR) * 100",
+            "(Number(o.net_r) / mfeR) * 100",
+            "(Number(t.net_r) / mfeR) * 100",
+            "(nr / mfeR) * 100",
+            "(nr / mfe) * 100",
+        )
+        for pat in forbidden_js_math:
+            self.assertNotIn(pat, js_src, f"Client-side math must be backend-owned: {pat}")
 
 
 if __name__ == "__main__":

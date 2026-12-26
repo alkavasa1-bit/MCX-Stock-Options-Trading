@@ -71,7 +71,6 @@ class _PendingExitVariant:
     bars_since_peak: int = 0
     last_5m_eval_bucket_iso: str = ""
     exit_stage: str = "OPEN_RISK"
-    ofi_shield_armed: bool = False
     mfe_r: float = 0.0
     gear1_active: bool = False
     gear2_active: bool = False
@@ -153,11 +152,7 @@ class _PendingExitVariant:
         return False
 
     def is_profit_locked(self) -> bool:
-        return (
-            self.active_rung >= 1
-            or self.ofi_shield_armed
-            or (self.entry_fill > 0.0 and self.cur_sl >= self.entry_fill)
-        )
+        return exits.is_profit_locked(self)
 
     def _update_confirmed_peak(self, bid: float) -> Tuple[Optional[float], float]:
         prev_b = self.last_live
@@ -189,10 +184,9 @@ class _PendingExitVariant:
         for k in (
             "rung03_arm_r",
             "rung03_floor_r",
-            "rung05_arm_r",
-            "rung05_floor_r",
             "rung3_target_r",
             "post_rung2_trail_r",
+            "post_rung2_trail_max_inr",
         ):
             if k in self.vspec and self.vspec[k] is not None:
                 scalar_ovs[k] = float(self.vspec[k])
@@ -219,26 +213,7 @@ class _PendingExitVariant:
         if self.cur_sl > prev_sl:
             self.gear1_active = False
             self.gear2_active = False
-        if self.exit_stage != "STAGE2_OFI_LOCK" or self.active_rung > prev_rung or r3_exit:
-            self.exit_stage = stage
-        r15_arm = float(self.vspec.get("rung15_arm_r", 0.0) or 0.0)
-        r15_floor = float(self.vspec.get("rung15_floor_r", 0.0) or 0.0)
-        r15_active = (
-            r15_arm > 0.0
-            and r15_floor > 0.0
-            and self.r_pts > 0.0
-            and (self.peak - self.entry_fill) >= r15_arm * self.r_pts
-        )
-        if r15_active:
-            lock15 = max(r15_floor * self.r_pts + self.cost_slip_pts, self.be_buf_pts)
-            if self.peak >= self.entry_fill + lock15 + tick:
-                r15_sl = round_to_tick(self.entry_fill + lock15, tick)
-                if r15_sl > self.cur_sl:
-                    self.cur_sl = r15_sl
-                    self.gear1_active = False
-                    self.gear2_active = False
-                if self.active_rung < 1:
-                    self.active_rung = 1
+        self.exit_stage = stage
 
         gear1_max_inr = float(self.vspec.get("post_rung2_trail_max_inr", 0.0) or 0.0)
         if (
@@ -289,8 +264,7 @@ class _PendingExitVariant:
                 tick, round_to_tick(bid - profile.exit_slip_ticks * tick, tick)
             )
             return (exit_px, ts_iso, r3_exit)
-        if opt_micro is not None and self.active_rung >= 2 and self.mfe_r >= float(getattr(cfg, "OFI_EXIT_MIN_MFE_R", 2.50)):
-            exits.apply_dynamic_ofi_floor_to_pos(self, opt_micro, self.be_buf_pts, bid)
+        del opt_micro
         if self._check_stop(
             bid,
             self.cur_sl,
@@ -299,27 +273,7 @@ class _PendingExitVariant:
             underlying_ltp=underlying_ltp,
         ):
             exit_px = max(tick, round(bid - profile.exit_slip_ticks * tick, 4))
-            if self.gear2_active:
-                exit_rsn = "EXIT_GEAR2_STEP_FLOOR"
-            elif self.gear1_active:
-                exit_rsn = "EXIT_GEAR1_TRAIL_FLOOR"
-            elif self.active_rung == 0:
-                if self.is_profit_locked() or self.exit_stage == "RUNG_05":
-                    exit_rsn = "EXIT_RUNG05_FLOOR"
-                elif self.exit_stage == "RUNG_03":
-                    exit_rsn = "EXIT_RUNG03_FLOOR"
-                else:
-                    exit_rsn = "EXIT_OPT_SL"
-            elif self.exit_stage == "STAGE2_OFI_LOCK":
-                exit_rsn = "EXIT_OFI_PROFIT_LOCK"
-            elif self.active_rung == 1 and (r15_active or self.exit_stage == "RUNG_15"):
-                exit_rsn = "EXIT_RUNG15_FLOOR"
-            elif self.active_rung >= 2 and self.exit_stage == "RUNG_275":
-                exit_rsn = "EXIT_RUNG275_FLOOR"
-            elif self.active_rung >= 2 and self.exit_stage == "RUNG_25":
-                exit_rsn = "EXIT_RUNG25_FLOOR"
-            else:
-                exit_rsn = f"EXIT_RUNG{self.active_rung}_FLOOR"
+            exit_rsn = exits.resolve_sl_exit_reason(self, profile)
             return (exit_px, ts_iso, exit_rsn)
         if (
             not self.is_profit_locked()
@@ -405,7 +359,12 @@ class _PendingExitVariant:
         return None
 
     def build_result(
-        self, exit_px: float, exit_ts: str, exit_rsn: str
+        self,
+        exit_px: float,
+        exit_ts: str,
+        exit_rsn: str,
+        *,
+        exit_mark_source: Optional[str] = None,
     ) -> Dict[str, object]:
         gross = round((exit_px - self.entry_fill) * self.units, 2)
         sell_chg = compute_order_charges(self.exchange, "SELL", self.units, exit_px)[
@@ -413,7 +372,7 @@ class _PendingExitVariant:
         ]
         total_chg = round(self.entry_chg + sell_chg, 2)
         net = round(gross - total_chg, 2)
-        return {
+        out: Dict[str, object] = {
             "exit_time": exit_ts,
             "exit_price": exit_px,
             "exit_reason": exit_rsn,
@@ -422,15 +381,25 @@ class _PendingExitVariant:
             "net_pnl_inr": net,
             "net_r": round(net / max(1.0, self.r_pts * self.units), 4),
         }
+        if exit_mark_source:
+            out["exit_mark_source"] = exit_mark_source
+        return out
 
     def finalize_at_mark(
-        self, bid: float, ts_iso: str, reason: str
+        self,
+        bid: float,
+        ts_iso: str,
+        reason: str,
+        *,
+        exit_mark_source: Optional[str] = None,
     ) -> Dict[str, object]:
         profile = self._profile()
         tick = self.tick_size
         ref_bid = bid if bid > 0 else (self.last_live or self.entry_fill)
         exit_px = max(tick, round(ref_bid - profile.exit_slip_ticks * tick, 4))
-        return self.build_result(exit_px, ts_iso, reason)
+        return self.build_result(
+            exit_px, ts_iso, reason, exit_mark_source=exit_mark_source
+        )
 
 
 class ShadowEvaluator:
@@ -827,12 +796,18 @@ class ShadowEvaluator:
             if triggered:
                 q = md.latest_quote(pv.contract_key) if md is not None else None
                 fresh = bool(q and q.is_fresh(now, effective_quote_max_age(q)))
-                bid = (
+                fresh_bid = (
                     q.bid
                     if (q and fresh and q.bid > 0)
                     else (q.ltp if (q and fresh and q.ltp > 0) else 0.0)
-                ) or (pv.last_live or pv.entry_fill)
-                res = pv.finalize_at_mark(bid, ts_iso, "EXIT_UNDERLYING_SL")
+                )
+                if fresh_bid > 0:
+                    bid, mark_src = fresh_bid, None
+                else:
+                    bid, mark_src = (pv.last_live or pv.entry_fill), "STALE_LAST_KNOWN"
+                res = pv.finalize_at_mark(
+                    bid, ts_iso, "EXIT_UNDERLYING_SL", exit_mark_source=mark_src
+                )
                 self._pop_pending(key)
                 updates_by_trade.setdefault(pv.trade_id, {})[pv.variant_id] = res
                 completed.append((pv.trade_id, pv.variant_id, res))
@@ -861,12 +836,18 @@ class ShadowEvaluator:
                 continue
             q = md.latest_quote(pv.contract_key) if md is not None else None
             fresh = bool(q and q.is_fresh(now, effective_quote_max_age(q)))
-            bid = (
+            fresh_bid = (
                 q.bid
                 if (q and fresh and q.bid > 0)
                 else (q.ltp if (q and fresh and q.ltp > 0) else 0.0)
-            ) or (pv.last_live or pv.entry_fill)
-            res = pv.finalize_at_mark(bid, now.isoformat(), "EXIT_EIA_FLATTEN")
+            )
+            if fresh_bid > 0:
+                bid, mark_src = fresh_bid, None
+            else:
+                bid, mark_src = (pv.last_live or pv.entry_fill), "STALE_LAST_KNOWN"
+            res = pv.finalize_at_mark(
+                bid, now.isoformat(), "EXIT_EIA_FLATTEN", exit_mark_source=mark_src
+            )
             self._pop_pending(key)
             updates_by_trade.setdefault(pv.trade_id, {})[pv.variant_id] = res
             closed += 1
@@ -903,6 +884,7 @@ class ShadowEvaluator:
                 continue
             q = md.latest_quote(pv.contract_key) if md is not None else None
             fresh = bool(q and q.is_fresh(now, effective_quote_max_age(q)))
+            mark_src: Optional[str] = None
             if fresh and q is not None and (q.bid > 0 or q.ltp > 0):
                 bid = q.bid if q.bid > 0 else q.ltp
             elif force_mark:
@@ -914,10 +896,13 @@ class ShadowEvaluator:
                     force_mark,
                 )
                 bid = pv.last_live or pv.entry_fill
+                mark_src = "STALE_LAST_KNOWN"
             else:
                 continue
 
-            res = pv.finalize_at_mark(bid, now.isoformat(), reason)
+            res = pv.finalize_at_mark(
+                bid, now.isoformat(), reason, exit_mark_source=mark_src
+            )
             self._pop_pending(key)
             updates_by_trade.setdefault(pv.trade_id, {})[pv.variant_id] = res
             closed += 1

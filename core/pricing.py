@@ -148,12 +148,15 @@ def book_price(
     return None
 
 
-def effective_quote_max_age(quote: m.Quote) -> float:
+def effective_quote_max_age(quote: m.Quote, *, is_exit: bool = True) -> float:
     """Single source of truth for quote staleness tolerance.
 
-    Options with an active two-way order book (valid bid <= ask with populated depth)
-    are allowed up to 30s between ticks; thin/one-sided quotes use strict MAX_FEED_AGE_SEC.
+    Exits/monitoring on options with an active two-way order book (valid bid <= ask
+    with populated depth) are allowed up to 30s between ticks; new entries
+    (`is_exit=False`) and thin/one-sided quotes enforce strict MAX_FEED_AGE_SEC.
     """
+    if not is_exit:
+        return float(cfg.MAX_FEED_AGE_SEC)
     has_two_way_book = bool(
         0 < quote.bid <= quote.ask and quote.bid_depth and quote.ask_depth
     )
@@ -167,7 +170,7 @@ def effective_quote_max_age(quote: m.Quote) -> float:
 def shadow_entry_price(
     profile: cfg.AssetProfile, contract: m.Contract, quote: m.Quote, now: datetime
 ) -> Optional[float]:
-    max_age = effective_quote_max_age(quote)
+    max_age = effective_quote_max_age(quote, is_exit=False)
     if (
         not quote.is_fresh(now, max_age)
         or quote.ask < profile.min_premium

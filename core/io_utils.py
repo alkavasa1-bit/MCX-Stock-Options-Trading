@@ -164,6 +164,24 @@ def build_state_snapshot_tail(
     """
     return {
         "open_positions": open_positions,
+        "total_unrealized_inr": round(
+            sum(float(p.get("unrealized_inr", 0.0) or 0.0) for p in open_positions), 2
+        ),
+        "total_net_unrealized_inr": round(
+            sum(
+                float(
+                    p.get("net_unrealized_inr", p.get("unrealized_inr", 0.0)) or 0.0
+                )
+                for p in open_positions
+            ),
+            2,
+        ),
+        "total_shadow_unrealized_inr": round(
+            sum(float(s.get("unrealized_inr", 0.0) or 0.0) for s in open_shadows), 2
+        ),
+        "total_open_risk_inr": round(
+            sum(float(p.get("open_risk_inr", 0.0) or 0.0) for p in open_positions), 2
+        ),
         "open_shadows_count": len(open_shadows),
         "open_shadows": open_shadows,
         "lane_pnl": {k: v["day_pnl_inr"] for k, v in lane_status.items()},

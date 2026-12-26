@@ -21,8 +21,6 @@ STRATEGY_VERSION = "v4.7"
 STRATEGY_CHECKPOINT = "cp_20261225_v47_per_symbol_setups"
 # Live paper observation window after v4.7 retail INR-aware R-ladder (R0.3 on, R0.5 off, Gear 1 trail min 0.35R/Rs1000, R3 3.5R), restored proven filters/cooldowns & dead-code cleanup
 CODE_FREEZE_UNTIL = "2027-01-12"
-# Hard-locked PAPER mode for data gathering (blocks LIVE orders)
-PAPER_ONLY_LOCK = True
 DASHBOARD_HOST = "127.0.0.1"
 # Strictly separate from Index Desk (8500)
 DASHBOARD_PORT = 8501
@@ -291,23 +289,14 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "exit_slip_ticks": 0,
         "rung03_arm_r": 0.30,
         "rung03_floor_r": -0.30,
-        "rung05_arm_r": 0.0,
-        "rung05_floor_r": -0.10,
         "rung1_arm_r": 0.85,
         "rung1_floor_r": 0.35,
-        "rung15_arm_r": 1.15,
-        "rung15_floor_r": 0.65,
         "rung2_arm_r": 1.50,
         "rung2_floor_r": 1.00,
-        "rung25_arm_r": 2.00,
-        "rung25_floor_r": 1.55,
-        "rung275_arm_r": 2.50,
-        "rung275_floor_r": 2.10,
         "post_rung2_trail_r": 0.35,
         "post_rung2_trail_max_inr": 1000.0,
         "rung3_target_r": 3.50,
         "stagnation_tighten_bars": 0,
-        "paper_only": True,
         "capital_rs": 150_000.0,
         "max_daily_loss_rs": 6_000.0,
         "max_lots_cap": 2,
@@ -352,23 +341,14 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "exit_slip_ticks": 0,
         "rung03_arm_r": 0.30,
         "rung03_floor_r": -0.30,
-        "rung05_arm_r": 0.0,
-        "rung05_floor_r": -0.10,
         "rung1_arm_r": 0.85,
         "rung1_floor_r": 0.35,
-        "rung15_arm_r": 1.15,
-        "rung15_floor_r": 0.65,
         "rung2_arm_r": 1.50,
         "rung2_floor_r": 1.00,
-        "rung25_arm_r": 2.00,
-        "rung25_floor_r": 1.55,
-        "rung275_arm_r": 2.50,
-        "rung275_floor_r": 2.10,
         "post_rung2_trail_r": 0.35,
         "post_rung2_trail_max_inr": 1000.0,
         "rung3_target_r": 3.50,
         "stagnation_tighten_bars": 0,
-        "paper_only": True,
         "capital_rs": 150_000.0,
         "max_daily_loss_rs": 4_500.0,
         "max_lots_cap": 3,
@@ -420,23 +400,14 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "exit_slip_ticks": 0,
         "rung03_arm_r": 0.30,
         "rung03_floor_r": -0.30,
-        "rung05_arm_r": 0.0,
-        "rung05_floor_r": -0.10,
-        "rung1_arm_r": 0.85,
-        "rung1_floor_r": 0.35,
-        "rung15_arm_r": 1.15,
-        "rung15_floor_r": 0.65,
+        "rung1_arm_r": 0.80,
+        "rung1_floor_r": 0.30,
         "rung2_arm_r": 1.50,
         "rung2_floor_r": 1.00,
-        "rung25_arm_r": 2.00,
-        "rung25_floor_r": 1.55,
-        "rung275_arm_r": 2.50,
-        "rung275_floor_r": 2.10,
         "post_rung2_trail_r": 0.35,
         "post_rung2_trail_max_inr": 1000.0,
-        "rung3_target_r": 3.50,
+        "rung3_target_r": 3.00,
         "stagnation_tighten_bars": 0,
-        "paper_only": True,
         "capital_rs": 150_000.0,
         "max_daily_loss_rs": 10_000.0,
         "max_lots_cap": 3,
@@ -454,10 +425,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
 # =============================================================================
 SHADOW_GHOST_LAB_ENABLED = True
 
-# Microstructure Exit Thresholds
-OFI_EXIT_EXHAUST_Z = -1.80
-OFI_EXIT_MIN_MFE_R = 2.50
-OFI_EXIT_TIGHT_KEEP = 0.70
 # Disabled (0.0) in v4.6 — R-rung ladder handles risk reduction cleanly
 IV_CRUSH_EXIT_DROP_PCT = 0.0
 
@@ -472,7 +439,8 @@ SHADOW_VARIANTS: Dict[str, Dict[str, object]] = {
     "V1_CLASSIC_3RUNG": {
         "mode": "CLASSIC_3RUNG",
         "rung03_arm_r": 0.0,
-        "rung05_arm_r": 0.0,
+        "post_rung2_trail_r": 0.0,
+        "post_rung2_trail_max_inr": 0.0,
     },
     "V2_INR_GEAR1_TRAIL": {
         "mode": "CLASSIC_3RUNG",

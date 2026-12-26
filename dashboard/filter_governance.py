@@ -519,10 +519,13 @@ def _scope_filter_rows(
     df: str,
     cur_ver: str,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    clean_ghosts = [
+        g for g in ghosts_raw if g.get("exit_mark_source") != "STALE_LAST_KNOWN"
+    ]
     if cp:
         return (
             [t for t in trades if str(t.get("checkpoint") or "").strip() == cp],
-            [g for g in ghosts_raw if str(g.get("checkpoint") or "").strip() == cp],
+            [g for g in clean_ghosts if str(g.get("checkpoint") or "").strip() == cp],
         )
     if df:
         return (
@@ -533,7 +536,7 @@ def _scope_filter_rows(
             ],
             [
                 g
-                for g in ghosts_raw
+                for g in clean_ghosts
                 if str(g.get("exit_ts") or g.get("entry_ts") or "")[:10] >= df
             ],
         )
@@ -541,7 +544,7 @@ def _scope_filter_rows(
         [t for t in trades if str(t.get("strategy_version") or "").strip() == cur_ver],
         [
             g
-            for g in ghosts_raw
+            for g in clean_ghosts
             if str(g.get("strategy_version") or "").strip() == cur_ver
         ],
     )

@@ -143,7 +143,6 @@ class AssetProfile:
     rung2_floor_r: float
     rung3_target_r: float
     stagnation_tighten_bars: int
-    paper_only: bool
     capital_rs: float
     max_daily_loss_rs: float
     max_lots_cap: int
@@ -159,14 +158,6 @@ class AssetProfile:
     max_opt_ltt_age_sec: float = 60.0
     rung03_arm_r: float = 0.30
     rung03_floor_r: float = -0.30
-    rung05_arm_r: float = 0.0
-    rung05_floor_r: float = -0.10
-    rung15_arm_r: float = 1.15
-    rung15_floor_r: float = 0.65
-    rung25_arm_r: float = 2.00
-    rung25_floor_r: float = 1.55
-    rung275_arm_r: float = 2.50
-    rung275_floor_r: float = 2.10
     post_rung2_trail_r: float = 0.35
     post_rung2_trail_max_inr: float = 1000.0
 
@@ -179,7 +170,6 @@ def _build_profiles(params_mod: Any = tp) -> Dict[str, AssetProfile]:
 
 PARAMS_LOCK = threading.RLock()
 PROFILES: Dict[str, AssetProfile] = _build_profiles(tp)
-EXECUTION_MODE = "PAPER"
 
 
 def __getattr__(name: str) -> Any:
@@ -194,7 +184,7 @@ def __getattr__(name: str) -> Any:
 
 def reload_params() -> None:
     """Reload trading_params.py and validate rebuilt PROFILES under PARAMS_LOCK."""
-    global PROFILES, EXECUTION_MODE
+    global PROFILES
     with PARAMS_LOCK:
         prev_profiles = PROFILES
         prev_tp_dict = dict(tp.__dict__)
@@ -203,7 +193,6 @@ def reload_params() -> None:
             new_profiles = _build_profiles(tp)
             validate_config(
                 profiles=new_profiles,
-                execution_mode="PAPER",
                 check_env_exists=False,
                 params_mod=tp,
             )
@@ -213,7 +202,6 @@ def reload_params() -> None:
             PROFILES = prev_profiles
             raise
         PROFILES = new_profiles
-        EXECUTION_MODE = "PAPER"
 
 
 def filter_action(name: str, profile_key: str = "") -> str:
@@ -272,13 +260,10 @@ def _validate_filter_actions(pm: Any) -> None:
 
 def _validate_global_params(
     pm: Any,
-    mode: str,
     port: int,
     variants: Dict[str, Dict[str, object]],
     check_env_exists: bool,
 ) -> None:
-    if mode != "PAPER":
-        raise ConfigValidationError(f"Invalid EXECUTION_MODE: {mode} (paper-only desk)")
     if port == 8500 or not (8501 <= port <= 8999):
         raise ConfigValidationError(
             f"DASHBOARD_PORT must be 8501..8999 (never 8500), got {port}"
@@ -371,53 +356,18 @@ def _validate_profile_exits(name: str, p: AssetProfile) -> None:
     if p.rung03_arm_r < 0.0:
         raise ConfigValidationError(f"{name}: rung03_arm_r must be >= 0")
     if p.rung03_arm_r > 0.0:
-        next_arm = p.rung05_arm_r if p.rung05_arm_r > 0.0 else p.rung1_arm_r
-        if not (p.rung03_arm_r < next_arm):
-            raise ConfigValidationError(f"{name}: rung03_arm_r must be < next rung arm")
-        if not (-1.0 < p.rung03_floor_r < p.rung03_arm_r):
-            raise ConfigValidationError(f"{name}: invalid rung03_floor_r={p.rung03_floor_r}")
-        if p.rung05_arm_r > 0.0 and not (p.rung03_floor_r < p.rung05_floor_r):
-            raise ConfigValidationError(f"{name}: rung03_floor_r must be < rung05_floor_r")
-    if p.rung05_arm_r < 0.0:
-        raise ConfigValidationError(f"{name}: rung05_arm_r must be >= 0")
-    if p.rung05_arm_r > 0.0:
-        if not (p.rung05_arm_r < p.rung1_arm_r):
-            raise ConfigValidationError(f"{name}: rung05_arm_r must be < rung1_arm_r")
-        if not (-1.0 < p.rung05_floor_r < p.rung05_arm_r):
-            raise ConfigValidationError(f"{name}: invalid rung05_floor_r={p.rung05_floor_r}")
+        if not (p.rung03_arm_r < p.rung1_arm_r):
+            raise ConfigValidationError(f"{name}: rung03_arm_r must be < rung1_arm_r")
+        if not (-1.0 < p.rung03_floor_r < 0.0):
+            raise ConfigValidationError(
+                f"{name}: rung03_floor_r must be in (-1, 0), got {p.rung03_floor_r}"
+            )
     if not (0.0 < p.rung1_arm_r < p.rung2_arm_r):
         raise ConfigValidationError(f"{name}: invalid R1/R2 arm ordering")
-    if p.rung15_arm_r < 0.0 or p.rung15_floor_r < 0.0:
-        raise ConfigValidationError(f"{name}: rung15 params must be >= 0")
-    if p.rung15_arm_r > 0.0:
-        if not (p.rung1_arm_r < p.rung15_arm_r < p.rung2_arm_r):
-            raise ConfigValidationError(f"{name}: rung15_arm_r must be between R1 and R2")
-        if not (p.rung1_floor_r < p.rung15_floor_r < p.rung2_floor_r):
-            raise ConfigValidationError(f"{name}: rung15_floor_r must be between R1 and R2 floors")
-        if not (p.rung15_floor_r < p.rung15_arm_r):
-            raise ConfigValidationError(f"{name}: rung15_floor_r must stay below rung15_arm_r")
-    if p.rung25_arm_r < 0.0 or p.rung25_floor_r < 0.0:
-        raise ConfigValidationError(f"{name}: rung25 params must be >= 0")
-    if p.rung25_arm_r > 0.0:
-        if not (p.rung2_arm_r < p.rung25_arm_r):
-            raise ConfigValidationError(f"{name}: rung25_arm_r must be > rung2_arm_r")
-        if not (p.rung2_floor_r < p.rung25_floor_r < p.rung25_arm_r):
-            raise ConfigValidationError(f"{name}: invalid rung25_floor_r")
-    if p.rung275_arm_r < 0.0 or p.rung275_floor_r < 0.0:
-        raise ConfigValidationError(f"{name}: rung275 params must be >= 0")
-    if p.rung275_arm_r > 0.0:
-        prev_arm = p.rung25_arm_r if p.rung25_arm_r > 0.0 else p.rung2_arm_r
-        prev_fl = p.rung25_floor_r if p.rung25_arm_r > 0.0 else p.rung2_floor_r
-        if not (prev_arm < p.rung275_arm_r):
-            raise ConfigValidationError(f"{name}: rung275_arm_r must be > prior rung arm")
-        if not (prev_fl < p.rung275_floor_r < p.rung275_arm_r):
-            raise ConfigValidationError(f"{name}: invalid rung275_floor_r")
     if p.rung3_target_r < 0.0:
         raise ConfigValidationError(f"{name}: rung3_target_r must be >= 0")
-    if p.rung3_target_r > 0.0:
-        highest_arm = max(p.rung2_arm_r, p.rung25_arm_r, p.rung275_arm_r)
-        if not (highest_arm < p.rung3_target_r):
-            raise ConfigValidationError(f"{name}: rung3_target_r must be > highest rung arm")
+    if p.rung3_target_r > 0.0 and not (p.rung2_arm_r < p.rung3_target_r):
+        raise ConfigValidationError(f"{name}: rung3_target_r must be > rung2_arm_r")
     if not (0.0 <= p.rung1_floor_r < p.rung2_floor_r < p.rung2_arm_r):
         raise ConfigValidationError(f"{name}: invalid rung floor ordering")
     if not (p.rung1_floor_r < p.rung1_arm_r):
@@ -462,7 +412,6 @@ def _validate_profile_bounds(name: str, p: AssetProfile) -> None:
 
 def validate_config(
     profiles: Optional[Dict[str, AssetProfile]] = None,
-    execution_mode: Optional[str] = None,
     dashboard_port: Optional[int] = None,
     shadow_variants: Optional[Dict[str, Dict[str, object]]] = None,
     check_env_exists: bool = False,
@@ -470,8 +419,6 @@ def validate_config(
 ) -> None:
     """Fail-fast startup and workbench validation for all configuration invariants."""
     pm = tp if params_mod is None else params_mod
-    live_raw_mode = os.getenv("EXPANSION_EXECUTION_MODE", "PAPER").strip().upper()
-    mode = live_raw_mode if execution_mode is None else execution_mode
     port = pm.DASHBOARD_PORT if dashboard_port is None else dashboard_port
     profs = (
         (_build_profiles(pm) if params_mod is not None else PROFILES)
@@ -480,7 +427,7 @@ def validate_config(
     )
     variants = pm.SHADOW_VARIANTS if shadow_variants is None else shadow_variants
 
-    _validate_global_params(pm, mode, port, variants, check_env_exists)
+    _validate_global_params(pm, port, variants, check_env_exists)
     for name, p in profs.items():
         _validate_profile_core(name, p)
         _validate_profile_exits(name, p)

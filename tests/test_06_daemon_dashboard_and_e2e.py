@@ -30,8 +30,6 @@ class TestDashboardAPIAndSecurity(unittest.TestCase):
         def _state_provider() -> dict:
             return {
                 "strategy_version": cfg.STRATEGY_VERSION,
-                "paper_only_lock": True,
-                "execution_mode": "PAPER",
                 "ws_connected": True,
                 "feed_paused": False,
                 "ingress_telemetry": {"dedup_skipped": 12},
@@ -140,18 +138,20 @@ class TestDashboardAPIAndSecurity(unittest.TestCase):
 
 
 class TestExpansionDaemonWiring(unittest.TestCase):
-    def test_daemon_upstox_wiring_mcx_margin_qty_brokerage_cache_and_eod_flatten(self) -> None:
-        """Verifies live Upstox broker wiring, MCX post_margin quantity=lots, brokerage 403 circuit, and MCX EOD force_mark=True."""
+    def test_daemon_upstox_wiring_brokerage_cache_and_eod_flatten(self) -> None:
+        """Verifies read-only Upstox broker wiring, brokerage 403 circuit, and MCX EOD force_mark=True."""
         with tempfile.TemporaryDirectory() as td:
             rdir = Path(td)
             with patch.object(cfg, "REPORTS_DIR", rdir), patch.object(cfg, "CACHE_DIR", rdir / "cache"), patch.object(cfg, "CHECKPOINTS_DIR", rdir / "checkpoints"):
                 d = daemon.ExpansionDaemon(check_env_exists=False)
                 self.assertIs(d.strategy.broker_api, d.broker_api)
                 self.assertIsNotNone(d.execution._brokerage_fn)
+                self.assertFalse(hasattr(d, "check_pre_trade_margin_and_greeks"))
+                self.assertFalse(hasattr(d.broker_api, "post_margin"))
+                self.assertFalse(hasattr(d.broker_api, "get_funds_and_margin"))
 
                 st = d._build_dashboard_state_unlocked()
                 self.assertEqual(st["strategy_version"], "v4.7")
-                self.assertTrue(st["paper_only_lock"])
                 self.assertIn("ingress_telemetry", st)
 
                 now = datetime(2026, 12, 22, 23, 41, 0, tzinfo=clock.IST)
@@ -159,19 +159,6 @@ class TestExpansionDaemonWiring(unittest.TestCase):
 
                 c = mk_contract("CRUDEOIL", "MCX_FO|CRUDE_6000CE", 6000.0, lot_size=100, exchange="MCX_FO")
                 sig = mk_signal("CRUDEOIL", m.Lane.MCX_CRUDE, "CRUDEOIL", 150.5, 10.0, 6000.0, 5980.0, now, contract=c)
-
-                # 1. check_pre_trade_margin_and_greeks sends quantity=2 (lots), NOT 200 (units)
-                seen_margin: list = []
-                with patch.dict("os.environ", {"EXPANSION_LIVE_BROKER_CHECKS": "1"}), patch.object(
-                    d.broker_api, "get_funds_and_margin", return_value={"ok": True, "data": {"available_to_trade": {"total": 200000.0}}}
-                ), patch.object(
-                    d.broker_api, "post_margin", side_effect=lambda inst: (seen_margin.extend(inst) or {"status": "success", "data": {"required_margin": 30000.0}})
-                ), patch.object(
-                    d.broker_api, "get_option_greek", return_value={"status": "success", "data": {}}
-                ):
-                    ok, _tel = d.check_pre_trade_margin_and_greeks(sig, lots=2, now=now)
-                    self.assertTrue(ok)
-                    self.assertEqual(seen_margin[0]["quantity"], 2)
 
                 # 2. _get_brokerage_charges caches and circuit-breaks on 403
                 with patch.object(d.broker_api, "get_brokerage", return_value={"status": "success", "data": {"charges": {"total": 41.25}}}) as mock_brk:
@@ -189,6 +176,103 @@ class TestExpansionDaemonWiring(unittest.TestCase):
                 with patch.object(d, "_execute_exit", side_effect=lambda tid, rsn, dt, force_mark=False: exited.append((tid, rsn, force_mark))):
                     d._run_watchdog_clock_exits(now, now.date().isoformat(), 2341)
                 self.assertIn((pos.trade_id, "EXIT_EOD", True), exited)
+
+    def test_phase3_backend_authority_state_and_trade_metrics(self) -> None:
+        from core.io_utils import build_state_snapshot_tail
+        from dashboard.analytics import compute_trade_giveback
+        from dashboard.paper_dashboard import create_app
+
+        gb_hi = compute_trade_giveback(2.0, 1.0, 2000.0, 2000.0)
+        self.assertEqual(gb_hi["capture_pct"], 50.0)
+        gb_lo = compute_trade_giveback(0.02, 0.01, 20.0, 2000.0)
+        self.assertIsNone(gb_lo["capture_pct"])
+
+        snap = build_state_snapshot_tail(
+            [
+                {
+                    "trade_id": "T1",
+                    "unrealized_inr": 1500.0,
+                    "net_unrealized_inr": 1450.0,
+                    "open_risk_inr": 2050.0,
+                    "entry_charges_inr": 50.0,
+                }
+            ],
+            [{"shadow_id": "S1", "unrealized_inr": -300.0}],
+            {},
+            cfg,
+        )
+        self.assertEqual(snap["total_unrealized_inr"], 1500.0)
+        self.assertEqual(snap["total_net_unrealized_inr"], 1450.0)
+        self.assertEqual(snap["total_shadow_unrealized_inr"], -300.0)
+        self.assertEqual(snap["total_open_risk_inr"], 2050.0)
+
+        t_row = {
+            "trade_id": "T_P3_1",
+            "lane": "MCX_CRUDE",
+            "symbol": "CRUDEOIL",
+            "trading_symbol": "CRUDEOIL26DEC6000CE",
+            "side": "CE",
+            "setup_reason": "ORB_PULLBACK",
+            "lots": 1,
+            "lot_size": 100,
+            "initial_opt_risk_pts": 20.0,
+            "entry_ts": "2026-12-22T15:00:00+05:30",
+            "exit_ts": "2026-12-22T15:25:00+05:30",
+            "entry_fill": 100.0,
+            "exit_fill": 120.5,
+            "charges_inr": 50.0,
+            "gross_pnl_inr": 2050.0,
+            "net_pnl_inr": 2000.0,
+            "net_r": 1.0,
+            "mfe_r": 2.0,
+            "mae_r": -0.25,
+            "bars_held": 5,
+            "exit_reason": "EXIT_RUNG2_FLOOR",
+            "exit_stage": "RUNG2_LOCKED",
+            "strategy_version": "v4.7",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            rdir = Path(tmp)
+            (rdir / "trades.jsonl").write_text(json.dumps(t_row) + "\n", encoding="utf-8")
+
+            app = create_app(
+                state_provider=lambda: {
+                    "open_positions": [
+                        {
+                            "trade_id": "T_OPEN_1",
+                            "lane": "MCX_CRUDE",
+                            "symbol": "CRUDEOIL",
+                            "trading_symbol": "CRUDEOIL26DEC6100CE",
+                            "side": "CE",
+                            "lots": 1,
+                            "lot_size": 100,
+                            "entry_fill": 100.0,
+                            "current_opt_sl": 80.0,
+                            "position_1r_inr": 2000.0,
+                            "unrealized_inr": 600.0,
+                            "entry_charges_inr": 50.0,
+                        }
+                    ],
+                    "open_shadows": [],
+                },
+                reports_dir=rdir,
+            )
+            client = app.test_client()
+            st = client.get("/api/state").get_json()
+            self.assertEqual(st["total_unrealized_inr"], 600.0)
+            self.assertEqual(st["total_net_unrealized_inr"], 550.0)
+            self.assertEqual(st["total_open_risk_inr"], 2050.0)
+
+            trades_resp = client.get("/api/trades").get_json()
+            tr = trades_resp[0]
+            self.assertEqual(tr["position_1r_inr"], 2000.0)
+            self.assertEqual(tr["capture_pct"], 50.0)
+            self.assertEqual(tr["mfe_inr"], 4000.0)
+            self.assertEqual(tr["mae_inr"], -500.0)
+
+            detail_resp = client.get("/api/trade/T_P3_1").get_json()
+            self.assertEqual(detail_resp["trade"]["capture_pct"], 50.0)
+            self.assertEqual(detail_resp["trade"]["position_1r_inr"], 2000.0)
 
 
 if __name__ == "__main__":

@@ -43,7 +43,6 @@ if os.path.exists(lock_path):
         sys.exit(0)
 
 env = os.environ.copy()
-env["EXPANSION_EXECUTION_MODE"] = "PAPER"
 env["TITANIUM_ENV_FILE"] = os.environ.get("TITANIUM_ENV_FILE", os.path.join(core_dir, ".env"))
 env["TITANIUM_DATA_DIR"] = data_dir
 env["PYTHONDONTWRITEBYTECODE"] = "1"

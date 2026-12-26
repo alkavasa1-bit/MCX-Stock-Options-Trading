@@ -158,6 +158,8 @@ class RiskManager:
         profile: cfg.AssetProfile,
         now: Optional[datetime] = None,
         open_count: int = 0,
+        *,
+        is_holiday: bool = False,
     ) -> Dict[str, Any]:
         """Structured risk telemetry per lane for the dashboard & audit logs."""
         lk = lane.value
@@ -224,9 +226,11 @@ class RiskManager:
         if now is not None:
             e_start, e_end = clock.effective_entry_window(profile, now)
             hm_now = clock.hhmm(now)
-            is_weekend = now.weekday() >= 5
-            in_entry_window = (not is_weekend) and (e_start <= hm_now <= e_end)
-            market_closed = is_weekend or not (855 <= hm_now <= 2355)
+            is_open = clock.is_exchange_market_open(
+                profile.exchange, now, is_holiday=is_holiday
+            )
+            in_entry_window = is_open and (e_start <= hm_now <= e_end)
+            market_closed = not is_open
         else:
             e_start, e_end = profile.entry_start_hhmm, profile.entry_end_hhmm
             in_entry_window = False
@@ -434,7 +438,11 @@ class RiskManager:
         if blocked is not None:
             return blocked
 
-        lot_size = signal.contract.lot_size
+        lot_size = int(getattr(signal.contract, "lot_size", 0) or 0)
+        if lot_size <= 0 or signal.opt_risk_pts <= 0 or signal.signal_ask <= 0:
+            return m.RiskVerdict(False, 0, "INVALID_CONTRACT_SPEC")
+        if signal.contract.expiry < clock.to_ist(now).date():
+            return m.RiskVerdict(False, 0, "EXPIRED_CONTRACT")
         slip_pts = (
             profile.entry_slip_ticks + profile.exit_slip_ticks
         ) * signal.contract.tick_size

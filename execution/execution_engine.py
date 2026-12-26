@@ -25,14 +25,12 @@ class ExecutionEngine:
     def __init__(
         self,
         reports_dir: Optional[Path] = None,
-        execution_mode: Optional[str] = None,
         brokerage_fn: Optional[
             Callable[[m.Contract, str, int, float], Optional[float]]
         ] = None,
     ) -> None:
         self.reports_dir = reports_dir or cfg.REPORTS_DIR
         self.reports_dir.mkdir(parents=True, exist_ok=True)
-        self.execution_mode = (execution_mode or cfg.EXECUTION_MODE).upper()
         self._brokerage_fn = brokerage_fn
         self.orders: Dict[str, m.Order] = {}
 
@@ -50,7 +48,15 @@ class ExecutionEngine:
             self.orders.pop(oid, None)
         return len(stale_ids)
 
-    def _log_order(self, order: m.Order) -> None:
+    def _log_order(
+        self,
+        order: m.Order,
+        *,
+        top_of_book_px: float = 0.0,
+        book_vwap_px: float = 0.0,
+        slippage_pts: float = 0.0,
+        slippage_inr: float = 0.0,
+    ) -> None:
         ts = order.filled_ts or order.created_ts or clock.now_ist()
         fp = self.reports_dir / f"orders_{ts.date().isoformat()}.jsonl"
         rec = {
@@ -62,7 +68,11 @@ class ExecutionEngine:
             "side": order.order_side.value,
             "lots": order.lots,
             "filled_lots": order.filled_lots,
+            "top_of_book_px": round(top_of_book_px, 4),
+            "book_vwap_px": round(book_vwap_px, 4),
             "avg_fill_price": order.avg_fill_price,
+            "slippage_pts": round(slippage_pts, 4),
+            "slippage_inr": round(slippage_inr, 2),
             "charges_inr": order.charges_inr,
             "state": order.state.value,
             "ts": ts.isoformat(),
@@ -83,16 +93,11 @@ class ExecutionEngine:
         exit_reason: str = "",
     ) -> m.FillEvent:
         """Executes a realistic 5-depth paper fill against live Ask/Bid + configured
-        slippage ticks.
+        slippage ticks. Entries enforce strict MAX_FEED_AGE_SEC quote freshness.
         """
-        if self.execution_mode != "PAPER":
-            raise RuntimeError(
-                "Live order routing is disabled — paper-only desk."
-            )
-
         oid = f"PAPER_{uuid.uuid4().hex[:10].upper()}"
         tag = f"EXP_{symbol[:8]}_{now.strftime('%H%M%S')}"[:40]
-        max_quote_age = effective_quote_max_age(quote)
+        max_quote_age = effective_quote_max_age(quote, is_exit=is_exit)
         raw_px = (
             book_price(quote, contract, order_side, lots, is_exit=is_exit)
             if quote.is_fresh(now, max_quote_age)
@@ -109,7 +114,21 @@ class ExecutionEngine:
             if raw_px is not None
             else 0.0
         )
+        top_px = (
+            float(quote.ask)
+            if order_side == m.OrderSide.BUY
+            else float(quote.bid)
+        )
         total_units = lots * contract.lot_size
+        slip_pts = 0.0
+        slip_inr = 0.0
+        if filled_lots and top_px > 0:
+            slip_pts = (
+                (fill_px - top_px)
+                if order_side == m.OrderSide.BUY
+                else (top_px - fill_px)
+            )
+            slip_inr = slip_pts * total_units
         chg = 0.0
         if filled_lots:
             api_chg: Optional[float] = None
@@ -150,7 +169,13 @@ class ExecutionEngine:
             charges_inr=chg,
         )
         self.orders[oid] = order
-        self._log_order(order)
+        self._log_order(
+            order,
+            top_of_book_px=top_px,
+            book_vwap_px=float(raw_px or 0.0),
+            slippage_pts=slip_pts,
+            slippage_inr=slip_inr,
+        )
 
         return m.FillEvent(
             order_id=oid,

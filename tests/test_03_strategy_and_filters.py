@@ -273,6 +273,34 @@ class TestStrategyAndFilters(unittest.TestCase):
         self.assertEqual(eng_ng._detect_sweep_vwap_trap(cfg.PROFILES["NATGASMINI"], "MCX_FO|NG_SWEEP", trap, sn_ng), m.Side.CE)
         self.assertIsNone(eng_ng._detect_sweep_vwap_trap(cfg.PROFILES["NATGASMINI"], "MCX_FO|NG_SWEEP", m.Bar("MCX_FO|NG_SWEEP", 5, t_ng + timedelta(minutes=65), 296.5, 301.0, 296.0, 300.5, 1800.0), sn_ng))
 
+    def test_sweep_vwap_trap_passes_full_evaluate_bar_close(self) -> None:
+        """Hammer SWEEP_VWAP_TRAP (body_ratio < 0.25, close <= prev_close) must pass full evaluate_bar_close."""
+        md = MarketDataStore()
+        u_key, opt_key = "MCX_FO|NG_FUT", "MCX_FO|NG_300CE"
+        ser = md.ensure_series(u_key, 5, 9, 21)
+        t0 = datetime(2026, 12, 22, 16, 0, tzinfo=clock.IST)
+        for i in range(26):
+            base = 306.0 - 0.25 * i
+            ser.ingest_closed_bar(
+                m.Bar(u_key, 5, t0 + timedelta(minutes=5 * i), base, base + 1.5, base - 1.0, base - 0.2, 1000.0)
+            )
+        # 1h swing low is ~298.75; hammer sweeps to 293.0 and snaps back to 299.5 (body_ratio=0.125 < 0.25, close <= prev_close)
+        trap_bar = m.Bar(u_key, 5, t0 + timedelta(minutes=5 * 26), 298.5, 300.0, 293.0, 299.5, 2200.0)
+        ser.ingest_closed_bar(trap_bar)
+        now = trap_bar.ts + timedelta(minutes=5, seconds=2)
+        md.on_tick(mk_quote(u_key, 299.5, 299.4, 299.6, now, session_high=308.0, session_low=293.0))
+        c = mk_contract("NATGASMINI", opt_key, strike=300.0, lot_size=250)
+        md.on_tick(mk_quote(opt_key, 14.5, 14.4, 14.6, now - timedelta(minutes=5), bid_qty=500, ask_qty=500, delta=0.50))
+        md.on_tick(mk_quote(opt_key, 15.0, 14.9, 15.1, now, bid_qty=500, ask_qty=500, delta=0.52, iv=42.0))
+
+        rm = RiskManager()
+        rm.reset_for_day(now.date())
+        eng = StrategyEngine(md, FakeResolver([c]), rm, reports_dir=self.reports_dir)
+        dec, sig, verd = eng.evaluate_bar_close("NATGASMINI", "NATGASMINI", u_key, trap_bar, now, True, now, {}, defer_commit=True)
+        self.assertIsNotNone(sig, f"Expected SWEEP_VWAP_TRAP signal, got {dec}")
+        self.assertEqual(sig.setup_reason, "SWEEP_VWAP_TRAP")
+        self.assertTrue(verd.approved)
+
 
 if __name__ == "__main__":
     unittest.main()

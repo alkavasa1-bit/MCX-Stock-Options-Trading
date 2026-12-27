@@ -871,6 +871,7 @@ class StrategyEngine:
         snap: IndicatorSnapshot,
         now: datetime,
         shadow_tags: Optional[List[str]] = None,
+        emit_on_reject: bool = True,
     ) -> Optional[m.DecisionEvent]:
         nif = self.md.snapshot(cfg.NIFTY_SPOT_KEY, 15)
         if nif.bars_count < 21 or nif.ema_fast <= 0 or nif.ema_slow <= 0:
@@ -893,25 +894,26 @@ class StrategyEngine:
             return None
         if not self._apply_filter("COUNTER_NIFTY_WEAK_RS", profile_key, True, tags):
             return None
-        self._maybe_spawn_ghost(
-            "COUNTER_NIFTY_WEAK_RS", profile_key, symbol, side, bar, snap, now
-        )
         detail = (
             f"side=CE rs={rs_val:+.2f}%<{cfg.NSE_RS_MIN_DIFF_PCT:.2f}%"
             if weak_ce
             else f"side=PE rs={rs_val:+.2f}%>-{cfg.NSE_RS_MIN_DIFF_PCT:.2f}%"
         )
-        return self._emit(
-            m.DecisionEvent(
-                now,
-                lane,
-                symbol,
-                bar.ts,
-                m.DecisionStatus.NO_SIGNAL,
-                "COUNTER_NIFTY_WEAK_RS",
-                detail=detail,
-            )
+        ev = m.DecisionEvent(
+            now,
+            lane,
+            symbol,
+            bar.ts,
+            m.DecisionStatus.NO_SIGNAL,
+            "COUNTER_NIFTY_WEAK_RS",
+            detail=detail,
         )
+        if emit_on_reject:
+            self._maybe_spawn_ghost(
+                "COUNTER_NIFTY_WEAK_RS", profile_key, symbol, side, bar, snap, now
+            )
+            return self._emit(ev)
+        return ev
 
     def _check_post_setup_gates(
         self,
@@ -926,6 +928,7 @@ class StrategyEngine:
         snap: IndicatorSnapshot,
         now: datetime,
         shadow_tags: Optional[List[str]] = None,
+        emit_on_reject: bool = True,
     ) -> Optional[m.DecisionEvent]:
         if profile.exchange == "NSE_FO" and setup_reason not in (
             "VWAP_RECLAIM_REV",
@@ -942,36 +945,37 @@ class StrategyEngine:
                 snap,
                 now,
                 shadow_tags=shadow_tags,
+                emit_on_reject=emit_on_reject,
             )
             if rs_ev is not None:
                 return rs_ev
-        if bar.body_ratio < profile.min_body_ratio:
-            return self._emit(
-                m.DecisionEvent(
-                    now,
-                    lane,
-                    symbol,
-                    bar.ts,
-                    m.DecisionStatus.NO_SIGNAL,
-                    "WEAK_BODY",
-                    detail=f"body={bar.body_ratio:.2f}<{profile.min_body_ratio:.2f}",
-                )
+        if setup_reason != "SWEEP_VWAP_TRAP" and bar.body_ratio < profile.min_body_ratio:
+            ev = m.DecisionEvent(
+                now,
+                lane,
+                symbol,
+                bar.ts,
+                m.DecisionStatus.NO_SIGNAL,
+                "WEAK_BODY",
+                detail=f"body={bar.body_ratio:.2f}<{profile.min_body_ratio:.2f}",
             )
+            return self._emit(ev) if emit_on_reject else ev
         if snap.vol_ratio < profile.min_vol_ratio:
-            self._maybe_spawn_ghost(
-                "LOW_VOL", profile_key, symbol, side, bar, snap, now
+            ev = m.DecisionEvent(
+                now,
+                lane,
+                symbol,
+                bar.ts,
+                m.DecisionStatus.NO_SIGNAL,
+                "LOW_VOL",
+                detail=f"vol={snap.vol_ratio:.2f}<{profile.min_vol_ratio:.2f}",
             )
-            return self._emit(
-                m.DecisionEvent(
-                    now,
-                    lane,
-                    symbol,
-                    bar.ts,
-                    m.DecisionStatus.NO_SIGNAL,
-                    "LOW_VOL",
-                    detail=f"vol={snap.vol_ratio:.2f}<{profile.min_vol_ratio:.2f}",
+            if emit_on_reject:
+                self._maybe_spawn_ghost(
+                    "LOW_VOL", profile_key, symbol, side, bar, snap, now
                 )
-            )
+                return self._emit(ev)
+            return ev
         return None
 
     def evaluate_bar_close(
@@ -1097,6 +1101,7 @@ class StrategyEngine:
         setup_reason = ""
         u_drift_5m_atr = 0.0
         first_reject_ev: Optional[m.DecisionEvent] = None
+        first_reject_side: Optional[m.Side] = None
         for cand_side, cand_setup in matches:
             cand_tags: List[str] = []
             post_ev = self._check_post_setup_gates(
@@ -1111,10 +1116,12 @@ class StrategyEngine:
                 snap,
                 now,
                 shadow_tags=cand_tags,
+                emit_on_reject=False,
             )
             if post_ev is not None:
                 if first_reject_ev is None:
                     first_reject_ev = post_ev
+                    first_reject_side = cand_side
                 continue
 
             drift_ev, cand_drift = self._check_pre_entry_drift(
@@ -1127,10 +1134,13 @@ class StrategyEngine:
                 snap,
                 cand_tags,
                 now,
+                setup_reason=cand_setup,
+                emit_on_reject=False,
             )
             if drift_ev is not None:
                 if first_reject_ev is None:
                     first_reject_ev = drift_ev
+                    first_reject_side = cand_side
                 continue
 
             side = cand_side
@@ -1140,6 +1150,22 @@ class StrategyEngine:
             break
 
         if side is None:
+            if first_reject_ev is not None:
+                if (
+                    first_reject_side is not None
+                    and first_reject_ev.reason_code
+                    in ("COUNTER_NIFTY_WEAK_RS", "LOW_VOL", "LOW_PRE_ENTRY_DRIFT")
+                ):
+                    self._maybe_spawn_ghost(
+                        first_reject_ev.reason_code,
+                        profile_key,
+                        symbol,
+                        first_reject_side,
+                        bar,
+                        snap,
+                        now,
+                    )
+                self._emit(first_reject_ev)
             return first_reject_ev, None, None
 
         tf_bucket = max(1, profile.signal_timeframe_min)
@@ -1529,12 +1555,21 @@ class StrategyEngine:
         snap: IndicatorSnapshot,
         shadow_tags: List[str],
         now: datetime,
+        setup_reason: str = "",
+        emit_on_reject: bool = True,
     ) -> Tuple[Optional[m.DecisionEvent], float]:
-        signed_drift_pts = (
-            (bar.close - ref_prev.close)
-            if side == m.Side.CE
-            else (ref_prev.close - bar.close)
-        )
+        if setup_reason == "SWEEP_VWAP_TRAP":
+            signed_drift_pts = (
+                (bar.close - bar.low)
+                if side == m.Side.CE
+                else (bar.high - bar.close)
+            )
+        else:
+            signed_drift_pts = (
+                (bar.close - ref_prev.close)
+                if side == m.Side.CE
+                else (ref_prev.close - bar.close)
+            )
         u_drift_5m_atr = (
             round(signed_drift_pts / snap.atr14, 4) if snap.atr14 > 0 else 0.0
         )
@@ -1545,24 +1580,22 @@ class StrategyEngine:
             u_drift_5m_atr < min_drift_atr,
             shadow_tags,
         ):
-            self._maybe_spawn_ghost(
-                "LOW_PRE_ENTRY_DRIFT", profile_key, symbol, side, bar, snap, now
+            ev = m.DecisionEvent(
+                now,
+                lane,
+                symbol,
+                bar.ts,
+                m.DecisionStatus.REJECTED_ELIGIBILITY,
+                "LOW_PRE_ENTRY_DRIFT",
+                detail=f"u_drift_5m_atr={u_drift_5m_atr:.2f}<{min_drift_atr:.2f}",
+                shadow_tags=tuple(shadow_tags),
             )
-            return (
-                self._emit(
-                    m.DecisionEvent(
-                        now,
-                        lane,
-                        symbol,
-                        bar.ts,
-                        m.DecisionStatus.REJECTED_ELIGIBILITY,
-                        "LOW_PRE_ENTRY_DRIFT",
-                        detail=f"u_drift_5m_atr={u_drift_5m_atr:.2f}<{min_drift_atr:.2f}",
-                        shadow_tags=tuple(shadow_tags),
-                    )
-                ),
-                u_drift_5m_atr,
-            )
+            if emit_on_reject:
+                self._maybe_spawn_ghost(
+                    "LOW_PRE_ENTRY_DRIFT", profile_key, symbol, side, bar, snap, now
+                )
+                return self._emit(ev), u_drift_5m_atr
+            return ev, u_drift_5m_atr
         return None, u_drift_5m_atr
 
     def _check_candidate_flow_and_demand(

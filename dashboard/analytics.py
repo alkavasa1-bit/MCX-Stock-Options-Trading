@@ -382,58 +382,6 @@ def compute_breakdown_matrices(
     }
 
 
-def compute_gate_funnel(decisions: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Builds horizontal gate rejection funnel and symbol-by-symbol block matrix."""
-    reason_counts: Dict[str, int] = defaultdict(int)
-    blocked_reason_counts: Dict[str, int] = defaultdict(int)
-    status_counts: Dict[str, int] = defaultdict(int)
-    sym_blocks: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
-
-    for d in decisions:
-        st = str(d.get("status") or "UNKNOWN")
-        rsn = str(d.get("reason_code") or "UNKNOWN")
-        sym = str(d.get("symbol") or "UNKNOWN")
-        status_counts[st] += 1
-        if st == "SIGNAL_QUEUED":
-            continue
-        reason_counts[rsn] += 1
-        if st != "NO_SIGNAL":
-            blocked_reason_counts[rsn] += 1
-            sym_blocks[sym][rsn] += 1
-
-    funnel = [
-        {"reason": k, "count": v}
-        for k, v in sorted(reason_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:16]
-    ]
-    blocked_funnel = [
-        {"reason": k, "count": v}
-        for k, v in sorted(
-            blocked_reason_counts.items(), key=lambda kv: (-kv[1], kv[0])
-        )[:16]
-    ]
-    symbol_matrix: List[Dict[str, Any]] = []
-    for sym, rmap in sorted(sym_blocks.items()):
-        total_b = sum(rmap.values())
-        top_rsn, top_cnt = max(rmap.items(), key=lambda kv: kv[1])
-        symbol_matrix.append(
-            {
-                "symbol": sym,
-                "total_blocks": total_b,
-                "top_reason": top_rsn,
-                "top_count": top_cnt,
-                "reasons": dict(sorted(rmap.items(), key=lambda kv: -kv[1])[:4]),
-            }
-        )
-    symbol_matrix.sort(key=lambda r: -int(r["total_blocks"]))
-    return {
-        "total_events": len(decisions),
-        "status_counts": dict(status_counts),
-        "funnel": funnel,
-        "blocked_funnel": blocked_funnel,
-        "symbol_matrix": symbol_matrix,
-    }
-
-
 def _confidence_tier(n: int) -> str:
     if n >= 40:
         return "High Confidence"

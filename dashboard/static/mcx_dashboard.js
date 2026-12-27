@@ -566,10 +566,8 @@
       }
     }
 
-    // Live auto-refresh only the active tab when trades/shadows/orders change (prevents HTTP/1.1 6-connection starvation)
+    // Live auto-refresh only the active tab when trades/shadows change (prevents HTTP/1.1 6-connection starvation)
     const syncKey = st.advisor_sync_key || "";
-    const ordersSyncKey = st.orders_sync_key || "";
-    let ordersReloadQueued = false;
     if (syncKey && syncKey !== lastAdvisorSyncKey) {
       const hadPrev = lastAdvisorSyncKey !== null;
       lastAdvisorSyncKey = syncKey;
@@ -706,9 +704,7 @@
     }
 
     const openPos = st.open_positions || [];
-    const openSh = st.open_shadows || [];
     const unr = Number(st.total_unrealized_inr ?? 0);
-    const shUnr = Number(st.total_shadow_unrealized_inr ?? 0);
     const openPnlEl = $("kpiOpenPnl");
     if (openPnlEl) {
       openPnlEl.textContent = openPos.length ? fmtInr(unr, true) : "₹0";
@@ -818,45 +814,13 @@
         let avgWinInr = l.avg_win_inr;
         let avgLossInr = l.avg_loss_inr;
         let payoffRatio = l.payoff_ratio;
-        if (wins == null || losses == null || winTotalInr == null || lossTotalInr == null || maxDdInr == null || chargesInr == null) {
-          const laneClosed = (lastOrdersCache || [])
-            .filter((o) => o.lane === lk && o.kind !== "OPEN" && !o.is_open && o.kind !== "REJECTED" && o.net_pnl_inr != null)
-            .sort((a, b) => String(a.exit_ts || a.ts || "").localeCompare(String(b.exit_ts || b.ts || "")));
-          let wCnt = 0;
-          let lCnt = 0;
-          let wSum = 0;
-          let wGrossSum = 0;
-          let lSum = 0;
-          let chSum = 0;
-          let run = 0;
-          let pk = 0;
-          let mdd = 0;
-          for (const o of laneClosed) {
-            const v = Number(o.net_pnl_inr || 0);
-            const ch = Number(o.charges_inr || 0);
-            chSum += ch;
-            if (v > 0) {
-              wCnt += 1;
-              wSum += v;
-              wGrossSum += o.gross_pnl_inr != null ? Number(o.gross_pnl_inr) : v + ch;
-            } else {
-              lCnt += 1;
-              lSum += Math.abs(v);
-            }
-            run += v;
-            if (run > pk) pk = run;
-            const dd = pk - run;
-            if (dd > mdd) mdd = dd;
-          }
-          if (wins == null) wins = wCnt;
-          if (losses == null) losses = lCnt;
-          if (winTotalInr == null) winTotalInr = wSum;
-          if (lossTotalInr == null) lossTotalInr = lSum;
-          if (maxDdInr == null) maxDdInr = mdd;
-          if (recoveryFactor == null) recoveryFactor = mdd > 0 ? pnl / mdd : null;
-          if (chargesInr == null) chargesInr = chSum;
-          if (feeDragPct == null) feeDragPct = wGrossSum > 0 ? (chSum / wGrossSum) * 100 : 0;
-        }
+        if (wins == null) wins = 0;
+        if (losses == null) losses = 0;
+        if (winTotalInr == null) winTotalInr = 0;
+        if (lossTotalInr == null) lossTotalInr = 0;
+        if (maxDdInr == null) maxDdInr = 0;
+        if (chargesInr == null) chargesInr = 0;
+        if (feeDragPct == null) feeDragPct = 0;
         const closedCnt = Number(wins || 0) + Number(losses || 0);
         const wTot = Number(winTotalInr || 0);
         const lTot = Number(lossTotalInr || 0);

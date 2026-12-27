@@ -8,6 +8,7 @@ Read [NODE_MAP.md](NODE_MAP.md) first before editing any module, constant, schem
 3. **Runtime data outside repo:** Runtime files live under `TITANIUM_DATA_DIR` (default `~/titanium_data/mcx`), and logs live under `~/Library/Logs/mcx-desk/`. Do not scan `data/`, `cache/`, `logs/`, `reports/`, `.jsonl`, `.json`, or `.csv` unless asked by exact filename.
 4. **Single LaunchAgent & surgical edits:** Keep `ops/com.titanium.mcx.paper.plist` as the sole daemon authority. Do not rewrite `daemon.py` mid-session or mid-calibration.
 5. **Token hygiene:** Broad search skips static UI and generated files listed in `.rgignore` / `.geminiignore` (`mcx_dashboard.js`, `mcx_dashboard.css`, `mcx_dashboard.html`, `feed/MarketDataFeed_pb2.py`, fonts, lockfiles). Open them explicitly only when the task requires it.
+6. **Obsidian sync:** After any architecture, dashboard, strategy, API, or ops change, always update the corresponding MCX desk notes in `/Users/raj/Desktop/Obsidian /MCX and stock options trading` (`09_Architecture/Architecture_Overview.md`, `08_Runbooks/Desk_Runbook.md`, `00_Home/Command_Center.md`, `Dashboard.md`) so Obsidian stays 100% in sync with the code.
 
 ## Verification Gate
 Run all 4 checks (mirrored in `NODE_MAP.md` §1.5) after any code, config, or architecture change:

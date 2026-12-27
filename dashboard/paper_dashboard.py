@@ -47,7 +47,6 @@ from dashboard.analytics import (
     compute_decision_advisor,
     compute_equity_and_drawdown,
     compute_fee_drag_pct,
-    compute_gate_funnel,
     compute_max_dd_pcts,
     compute_trade_giveback,
     FILTER_DISPLAY,
@@ -241,189 +240,6 @@ def _trade_one_r_and_giveback(t: Dict[str, Any]) -> Tuple[float, Dict[str, Any]]
         else (abs(net_pnl / net_r) if abs(net_r) > 0.01 else 0.0)
     )
     return one_r, compute_trade_giveback(mfe_r, net_r, net_pnl, one_r)
-
-
-def _read_latest_orders(
-    rdir: Path,
-    limit: int = 100,
-    open_positions: Optional[List[Dict[str, Any]]] = None,
-) -> List[Dict[str, Any]]:
-    """Returns 1 consolidated row per trade for today's IST session (Open + Closed + any
-    Rejected orders). Uses live in-memory ``open_positions`` when provided so open
-    rows stay synchronized with live ticks instead of stale disk snapshots.
-    """
-    now = clock.now_ist()
-    today_iso = now.date().isoformat()
-    session_date = today_iso
-    cand = rdir / f"orders_{today_iso}.jsonl"
-    order_file: Optional[Path] = cand if cand.is_file() else None
-
-    rows: List[Dict[str, Any]] = []
-    closed_trade_ids = set()
-
-    # 1. Closed trades from the latest session (1 consolidated row per trade)
-    for t in _read_jsonl_all(rdir / "trades.jsonl"):
-        e_ts = str(t.get("entry_ts") or "")
-        x_ts = str(t.get("exit_ts") or "")
-        if not (x_ts.startswith(session_date) or e_ts.startswith(session_date)):
-            continue
-        tid = t.get("trade_id")
-        if tid:
-            closed_trade_ids.add(str(tid))
-        lots = int(t.get("lots", 0) or 0)
-        lot_size = int(t.get("lot_size", 0) or 0)
-        r_pts = float(t.get("initial_opt_risk_pts", 0.0) or 0.0)
-        net_pnl = float(t.get("net_pnl_inr", 0.0) or 0.0)
-        net_r = float(t.get("net_r", 0.0) or 0.0)
-        mfe_r = float(t.get("mfe_r", 0.0) or 0.0)
-        mae_r = float(t.get("mae_r", 0.0) or 0.0)
-        one_r, gb = _trade_one_r_and_giveback(t)
-        rows.append(
-            {
-                "kind": "CLOSED",
-                "trade_id": tid,
-                "lane": t.get("lane"),
-                "symbol": t.get("symbol"),
-                "trading_symbol": t.get("trading_symbol") or t.get("symbol"),
-                "side": t.get("side"),
-                "setup_reason": t.get("setup_reason"),
-                "lots": lots,
-                "lot_size": lot_size,
-                "ts": x_ts or e_ts,
-                "entry_ts": e_ts,
-                "exit_ts": x_ts,
-                "entry_fill": float(t.get("entry_fill", 0.0) or 0.0),
-                "exit_fill": float(t.get("exit_fill", 0.0) or 0.0),
-                "charges_inr": float(t.get("charges_inr", 0.0) or 0.0),
-                "gross_pnl_inr": float(t.get("gross_pnl_inr", 0.0) or 0.0),
-                "net_pnl_inr": net_pnl,
-                "position_1r_inr": round(one_r if one_r > 0 else r_pts * lots * lot_size, 2),
-                "net_r": net_r,
-                "mfe_r": mfe_r,
-                "mae_r": mae_r,
-                "mfe_inr": round(mfe_r * one_r, 2) if one_r > 0 else None,
-                "mae_inr": round(mae_r * one_r, 2) if one_r > 0 else None,
-                "giveback_net_r": gb["giveback_net_r"],
-                "giveback_net_inr": gb["giveback_net_inr"],
-                "capture_pct": gb["capture_pct"],
-                "giveback_basis": "NET_CONSISTENT",
-                "bars_held": t.get("bars_held"),
-                "exit_reason": t.get("exit_reason"),
-                "exit_stage": t.get("exit_stage"),
-                "state": "CLOSED",
-                "is_open": False,
-            }
-        )
-
-    # 2. Currently open positions (1 live row each; prefer live state over disk snapshot)
-    live_open = (
-        open_positions
-        if open_positions is not None
-        else _load_open_positions_from_file(rdir)
-    )
-    for op in live_open:
-        tid = op.get("trade_id")
-        if tid and str(tid) in closed_trade_ids:
-            continue
-        unr = op.get("unrealized_inr")
-        entry_chg = round(float(op.get("entry_charges_inr", 0.0) or 0.0), 2)
-        net_unr = (
-            round(float(op["net_unrealized_inr"]), 2)
-            if op.get("net_unrealized_inr") is not None
-            else (round(float(unr) - entry_chg, 2) if unr is not None else None)
-        )
-        pos_1r = float(op.get("position_1r_inr", 0.0) or 0.0)
-        live_net_r = (
-            round(float(op["unrealized_r"]), 2)
-            if op.get("unrealized_r") is not None
-            else (
-                round(float(net_unr) / pos_1r, 2)
-                if (net_unr is not None and pos_1r > 0)
-                else None
-            )
-        )
-        op_mfe_r = op.get("mfe_r")
-        op_mae_r = op.get("mae_r")
-        rows.append(
-            {
-                "kind": "OPEN",
-                "trade_id": tid,
-                "lane": op.get("lane"),
-                "symbol": op.get("symbol"),
-                "trading_symbol": op.get("trading_symbol") or op.get("symbol"),
-                "side": op.get("side"),
-                "setup_reason": op.get("setup_reason"),
-                "lots": op.get("lots", 0),
-                "lot_size": op.get("lot_size", 0),
-                "ts": op.get("entry_ts") or "",
-                "entry_ts": op.get("entry_ts") or "",
-                "exit_ts": None,
-                "entry_fill": op.get("entry_fill", 0.0),
-                "exit_fill": op.get("live_bid", 0.0),
-                "charges_inr": entry_chg,
-                "net_pnl_inr": net_unr,
-                "gross_pnl_inr": unr,
-                "position_1r_inr": pos_1r,
-                "net_r": live_net_r,
-                "current_opt_sl": op.get("current_opt_sl"),
-                "exit_stage": op.get("exit_stage"),
-                "mfe_r": op_mfe_r,
-                "mae_r": op_mae_r,
-                "mfe_inr": round(float(op_mfe_r) * pos_1r, 2) if (op_mfe_r is not None and pos_1r > 0) else None,
-                "mae_inr": round(float(op_mae_r) * pos_1r, 2) if (op_mae_r is not None and pos_1r > 0) else None,
-                "bars_held": op.get("bars_held"),
-                "exit_reason": None,
-                "state": "OPEN",
-                "is_open": True,
-            }
-        )
-
-    # 3. Any rejected / unfilled orders from the active session's order tape
-    if order_file and order_file.is_file():
-        for o in _read_jsonl_all(order_file):
-            st = str(o.get("state") or "").upper()
-            if st == "FILLED":
-                continue
-            rows.append(
-                {
-                    "kind": "REJECTED",
-                    "trade_id": None,
-                    "lane": o.get("lane"),
-                    "symbol": o.get("symbol"),
-                    "trading_symbol": o.get("trading_symbol") or o.get("symbol"),
-                    "side": o.get("side"),
-                    "setup_reason": o.get("reject_reason") or None,
-                    "lots": int(o.get("lots", 0) or 0),
-                    "lot_size": 0,
-                    "ts": str(o.get("ts") or ""),
-                    "entry_ts": str(o.get("ts") or ""),
-                    "exit_ts": None,
-                    "entry_fill": float(o.get("avg_fill_price", 0.0) or 0.0),
-                    "exit_fill": 0.0,
-                    "charges_inr": float(o.get("charges_inr", 0.0) or 0.0),
-                    "net_pnl_inr": None,
-                    "position_1r_inr": 0.0,
-                    "net_r": None,
-                    "mfe_r": None,
-                    "mae_r": None,
-                    "bars_held": None,
-                    "exit_reason": None,
-                    "state": st or "REJECTED",
-                    "is_open": False,
-                }
-            )
-
-    open_rows = sorted(
-        [r for r in rows if r.get("kind") == "OPEN"],
-        key=lambda r: str(r.get("ts") or ""),
-        reverse=True,
-    )
-    other_rows = sorted(
-        [r for r in rows if r.get("kind") != "OPEN"],
-        key=lambda r: str(r.get("ts") or ""),
-        reverse=True,
-    )
-    return (open_rows + other_rows)[:limit]
 
 
 def _available_dates(rdir: Path) -> List[str]:
@@ -3228,14 +3044,6 @@ def _route_api_positions_flatten_all(
     return jsonify(res)
 
 
-def _route_api_orders(ctx: _DashboardCtx):
-    live_open = _build_full_state_for_ctx(ctx).get("open_positions", [])
-    return jsonify(
-        _sanitize_json(
-            _read_latest_orders(ctx.rdir, 80, open_positions=live_open)
-        )
-    )
-
 
 def _enrich_trade_row(t: Dict[str, Any]) -> Dict[str, Any]:
     row = dict(t)
@@ -3473,30 +3281,6 @@ def _route_api_advisor(ctx: _DashboardCtx):
         )
     )
 
-
-def _route_api_gates(ctx: _DashboardCtx):
-    day_iso = (request.args.get("date") or "").strip()
-    if day_iso:
-        dec_file = ctx.rdir / f"decisions_{day_iso}.jsonl"
-    else:
-        files = sorted(ctx.rdir.glob("decisions_*.jsonl"))
-        dec_file = (
-            files[-1]
-            if files
-            else (ctx.rdir / f"decisions_{clock.today_ist().isoformat()}.jsonl")
-        )
-    all_decisions = _read_jsonl_all(dec_file) if dec_file.is_file() else []
-    funnel = compute_gate_funnel(all_decisions)
-    return jsonify(
-        _sanitize_json(
-            {
-                "funnel": funnel,
-                "decisions": list(reversed(all_decisions))[:200],
-                "total_decisions": len(all_decisions),
-                "available_dates": _available_dates(ctx.rdir),
-            }
-        )
-    )
 
 
 def _route_api_params_get(ctx: _DashboardCtx):
@@ -3794,14 +3578,12 @@ def _register_all_routes(app: Flask, ctx: _DashboardCtx) -> None:
         ("/health", "health", _route_health),
         ("/api/state", "api_state", _route_api_state),
         ("/api/stream", "api_stream", _route_api_stream),
-        ("/api/orders", "api_orders", _route_api_orders),
         ("/api/logs", "api_logs", _route_api_logs),
         ("/api/quant-brief", "api_quant_brief", _route_api_quant_brief),
         ("/api/trades", "api_trades", _route_api_trades),
         ("/api/trades.csv", "api_trades_csv", _route_api_trades_csv),
         ("/api/portfolio", "api_portfolio", _route_api_portfolio),
         ("/api/advisor", "api_advisor", _route_api_advisor),
-        ("/api/gates", "api_gates", _route_api_gates),
         ("/api/checkpoints", "api_checkpoints", _route_api_checkpoints),
         ("/api/params", "api_params_get", _route_api_params_get),
     )

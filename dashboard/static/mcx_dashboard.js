@@ -156,21 +156,9 @@
     sortDir: "desc",
   };
 
-  // Order tape cache & filter state
-  let lastOrdersCache = [];
-  let activeOrderFilter = "ALL";
-  let activeOrderLane = "ALL";
   let ledgerPeriodKeysCache = [];
 
-  // Skipped setups filter state
-  let activeGateDate = "";
-  let activeGateStatus = "ALL";
-  let activeGateReason = "";
-  let activeGateSymbol = "";
-  let cachedGatePayload = null;
-
   let lastAdvisorSyncKey = null;
-  let lastOrdersSyncKey = null;
   let lastTradesSyncKey = null;
   let lastPreviewHash = "";
   let lastPreviewPayloadKey = "";
@@ -290,7 +278,6 @@
       p.classList.toggle("active", p.id === `sub-${subName}`);
     });
     if (subName === "params") return loadWorkbenchParams();
-    if (subName === "skipped") loadGates();
     if (subName === "ops") {
       loadCheckpoints();
       loadOpsLogs();
@@ -306,13 +293,9 @@
     document.querySelectorAll(".tab-panel").forEach((p) => {
       p.classList.toggle("active", p.id === `tab-${tabName}`);
     });
-    if (tabName === "live") loadOrders();
     if (tabName === "trades") loadJournal();
     if (tabName === "analytics") loadPerformance();
-    if (tabName === "shadow") {
-      if (state) renderOpenShadows(state);
-      loadShadowLab();
-    }
+    if (tabName === "shadow") loadShadowLab();
     if (tabName === "actions") loadActionPlan();
     if (tabName === "settings") {
       if (state) renderTelemetry(state);
@@ -362,11 +345,10 @@
       { group: "Navigate", label: "Nightly Quant Brief", sub: "Executive scorecard, slippage stress test & P&L waterfall", kbd: "B", run: () => openQuantBriefModal() },
       { group: "Navigate", label: "Live Desk", sub: "Capital, open positions, radar", kbd: "1", run: () => switchTab("live") },
       { group: "Navigate", label: "Trades Ledger", sub: "Daily/Weekly/Monthly ledger & 10 instrument cards", kbd: "2", run: () => switchTab("trades") },
-      { group: "Navigate", label: "Analytics", sub: "Go/No-Go checklist & breakdowns", kbd: "3", run: () => switchTab("analytics") },
+      { group: "Navigate", label: "Analytics", sub: "Edge Explorer breakdowns", kbd: "3", run: () => switchTab("analytics") },
       { group: "Navigate", label: "Shadow Lab", sub: "Paired exit replay, filter impact, parallel tests", kbd: "4", run: () => switchTab("shadow") },
       { group: "Navigate", label: "Action Plan", sub: "Priority recommendations & anomalies", kbd: "5", run: () => switchTab("actions") },
       { group: "Navigate", label: "Settings — Parameters (trading_params.py)", sub: "Edit capital, limits, exits, filters", kbd: "6", run: () => { switchTab("settings"); switchSettingsSub("params"); } },
-      { group: "Navigate", label: "Settings — Skipped Setups Log", sub: "Gate funnel & decision audit", run: () => { switchTab("settings"); switchSettingsSub("skipped"); } },
       { group: "Navigate", label: "Settings — Checkpoints & System Logs", sub: "Rollback snapshots & daemon logs", run: () => { switchTab("settings"); switchSettingsSub("ops"); } },
 
       // Actions
@@ -594,19 +576,8 @@
       if (activeTab === "actions") loadActionPlan(true);
       if (activeTab === "shadow") loadShadowLab(true);
       if (hadPrev) {
-        if (activeTab === "live") {
-          ordersReloadQueued = true;
-          loadOrders();
-        }
         if (activeTab === "trades") loadJournal(true);
         if (activeTab === "analytics") loadPerformance();
-      }
-    }
-    if (ordersSyncKey && ordersSyncKey !== lastOrdersSyncKey) {
-      const hadPrevOrders = lastOrdersSyncKey !== null;
-      lastOrdersSyncKey = ordersSyncKey;
-      if (hadPrevOrders && !ordersReloadQueued && activeTab === "live") {
-        loadOrders();
       }
     }
 
@@ -658,16 +629,9 @@
       }
     }
 
-    // Loss Cap Pill (Pure Typography)
     const hasMaxLoss = cap.account_max_daily_loss_rs != null && Number(cap.account_max_daily_loss_rs) > 0;
     const maxLoss = hasMaxLoss ? Number(cap.account_max_daily_loss_rs) : 0;
     const usedPct = Number(cap.account_loss_used_pct || 0);
-    const lossUsed = hasMaxLoss ? Math.max(0, maxLoss - Number(cap.account_loss_remaining_rs ?? maxLoss)) : 0;
-    const lcPill = $("lossCapPill");
-    lcPill.textContent = hasMaxLoss
-      ? `Loss Cap: ${fmtInr(lossUsed)} / ${fmtInr(maxLoss)} (${Math.round(usedPct)}%)`
-      : "Loss Cap: —";
-    lcPill.className = usedPct >= 75 ? "pill pill-red" : usedPct >= 40 ? "pill pill-amber" : "pill pill-muted";
 
     // Code changed banner
     const banner = $("codeChangedBanner");
@@ -677,7 +641,6 @@
     } else {
       banner.classList.add("hidden");
     }
-    renderFilterAlertBanner(st.filter_alerts || []);
     renderQuantBriefBanner(st.quant_brief || null);
 
     // Tickers
@@ -751,34 +714,25 @@
       openPnlEl.textContent = openPos.length ? fmtInr(unr, true) : "₹0";
       openPnlEl.className = `rail-pnl-big ${openPos.length ? pnlCls(unr) : "muted"}`;
     }
+    const lossRem = Number(cap.account_loss_remaining_rs ?? maxLoss);
+    const openRiskRs = Number(st.total_open_risk_inr ?? 0);
     const openCntEl = $("kpiOpenCount");
     openCntEl.textContent = `${openPos.length} Open`;
     openCntEl.className = `rail-count-pill ${openPos.length > 0 ? "active" : ""}`;
-    $("kpiOpenSub").textContent = openSh.length
-      ? `Live Unrealized · Shadow: ${openSh.length} (${fmtInr(shUnr, true)})`
-      : `Live Unrealized · Shadow: 0`;
+    $("kpiOpenSub").textContent = openPos.length > 0
+      ? `Live Unrealized · Open Risk: ${fmtInr(openRiskRs)}`
+      : `Open Risk: ₹0`;
     $("openPosBadge").textContent = `${openPos.length} open`;
 
-    const lossRem = Number(cap.account_loss_remaining_rs ?? maxLoss);
-    const openRiskRs = Number(st.total_open_risk_inr ?? 0);
     $("kpiLossBuf").textContent = fmtInr(lossRem);
     $("kpiLossBuf").className = `rail-val ${usedPct >= 75 || (openPos.length > 0 && openRiskRs > lossRem) ? "neg" : usedPct >= 40 ? "warn" : "pos"}`;
     $("kpiLossBufSub").innerHTML = openPos.length > 0
       ? `${Math.round(usedPct)}% used of ${fmtInr(maxLoss)} cap · <span class="${openRiskRs > lossRem ? "neg" : "warn"}">${fmtInr(openRiskRs)} at stop</span>`
       : `${Math.round(usedPct)}% used of ${fmtInr(maxLoss)} cap`;
 
-    const sc = cap.session_capital_by_lane || {};
-    const fmtK = (v) => (v > 0 ? `₹${Math.round(Number(v) / 1000)}k` : "₹0");
-    $("kpiPoolSplit").textContent = cap.session_pool_display || `${fmtK(sc.MCX_CRUDE)} · ${fmtK(sc.MCX_NATGAS)} · ${fmtK(sc.NSE_STOCKS)}`;
-    $("kpiPoolSplitSub").textContent = cap.session_pool_sub || "Shared capital pool";
-
     const liveBadge = $("badgeLive");
     liveBadge.textContent = String(openPos.length);
     liveBadge.classList.toggle("hidden", openPos.length === 0);
-
-    const shBadge = $("badgeShadow");
-    shBadge.textContent = String(openSh.length);
-    shBadge.classList.toggle("hidden", openSh.length === 0);
 
     // 3 Symmetrical Executive Lane Cards (12h AM/PM, Win/Loss, Dynamic Loss Cap, Auto Gray-Out Outside Window)
     const lanes = st.lane_status || {};
@@ -1065,62 +1019,129 @@
         });
       }
     }
-    syncOpenOrdersFromState(openPos);
-
-    // Market Radar (12 Columns — Full Microstructure Telemetry + Outside-Window Dimming)
+    // Real-Time Market Radar (10 Zero-Lag Tick & L2 Orderbook Columns — Backend-Sorted by Actionability)
     const radar = st.radar || [];
-    $("radarCountPill").textContent = `${radar.length} symbols`;
+    const OI_LABELS = {
+      LONG_BUILDUP: "Long Build",
+      SHORT_BUILDUP: "Short Build",
+      SHORT_COVERING: "Short Cover",
+      LONG_UNWINDING: "Long Unwind",
+    };
+    const fmtSignedQty = (v) => {
+      if (v == null || !Number.isFinite(Number(v))) return "—";
+      const n = Number(v);
+      if (n === 0) return "0";
+      const abs = Math.abs(n);
+      const sign = n > 0 ? "+" : "-";
+      if (abs >= 100000) return `${sign}${(abs / 100000).toFixed(1)}L`;
+      if (abs >= 1000) return `${sign}${(abs / 1000).toFixed(1)}k`;
+      return `${sign}${Math.round(abs)}`;
+    };
+    const fmtSignedPct = (v) => (v == null ? "—" : `${Number(v) > 0 ? "+" : ""}${fmtNum(v, 2)}%`);
+    const inTradeCount = radar.filter((r) => Boolean(r.has_open_pos)).length;
+    const readyCount = radar.filter((r) => String(r.gate_proximity || "").startsWith("Ready")).length;
+    const radarPillParts = [`${radar.length} symbols`];
+    if (inTradeCount > 0) radarPillParts.push(`${inTradeCount} in trade`);
+    if (readyCount > 0) radarPillParts.push(`${readyCount} ready`);
+    $("radarCountPill").textContent = radarPillParts.join(" · ");
     const radarHtml = radar
       .map((r) => {
         const rowInWindow = isLaneInWindow(lanes[r.lane], st.server_ts, st.market_closed);
-        const biasPill = r.ema_bias === "BULL" ? "pill-green" : r.ema_bias === "BEAR" ? "pill-red" : "pill-muted";
-        const biasLabel = r.ema_bias === "BULL" ? "Bullish" : r.ema_bias === "BEAR" ? "Bearish" : "Flat";
-        const vRaw = String(r.vwap_bias || "").toUpperCase();
-        const vwapPill = vRaw === "ABOVE" || vRaw === "BULL" ? "pill-green" : vRaw === "BELOW" || vRaw === "BEAR" ? "pill-red" : "pill-muted";
-        const vwapLabel = vRaw === "ABOVE" || vRaw === "BULL" ? "Above" : vRaw === "BELOW" || vRaw === "BEAR" ? "Below" : "Flat";
+        const hasPos = Boolean(r.has_open_pos);
+        const rtBias = String(r.rt_bias || "QUIET").toUpperCase();
+        const rtScore = Number(r.rt_score || 0);
+        let flowPill = "pill-muted";
+        let flowLabel = "Quiet";
+        if (rtBias === "BUY_FLOW") {
+          flowPill = "pill-green";
+          flowLabel = "Buy Flow";
+        } else if (rtBias === "SELL_FLOW") {
+          flowPill = "pill-red";
+          flowLabel = "Sell Flow";
+        } else if (rtBias === "MIXED") {
+          flowPill = "pill-amber";
+          flowLabel = "Mixed";
+        }
+        const ageTxt = r.tick_age_s != null ? `${fmtNum(r.tick_age_s, 0)}s ago` : "—";
+        const flowSub = rtBias === "QUIET" ? ageTxt : `${rtScore > 0 ? "+" : ""}${rtScore}/4 · ${ageTxt}`;
+
+        const m1 = r.mom_1m_pct != null ? Number(r.mom_1m_pct) : null;
+        const m5 = r.mom_5m_pct != null ? Number(r.mom_5m_pct) : null;
+
+        const t15 = r.tape_delta_15s != null ? Number(r.tape_delta_15s) : null;
+        const t60 = r.tape_delta_60s != null ? Number(r.tape_delta_60s) : null;
+        const t15Txt = rtBias === "QUIET" && (!t15 || t15 === 0) ? "—" : fmtSignedQty(t15);
+        const t60Txt = rtBias === "QUIET" && (!t60 || t60 === 0) ? "60s —" : `60s ${fmtSignedQty(t60)}`;
+
+        const ofiReady = Boolean(r.ofi_ready) && r.ofi_z != null;
+        const ofiTxt = ofiReady ? fmtNum(r.ofi_z, 2) : "—";
+        const ofiCls = ofiReady ? pnlCls(r.ofi_z) : "muted";
+        const l3 = r.book_l3_ratio != null ? Number(r.book_l3_ratio) : null;
+        const l3Cls = l3 == null ? "muted" : l3 >= 1.25 ? "pos" : l3 <= 0.8 ? "neg" : "muted";
+        const l3Txt = l3 != null && rtBias !== "QUIET" ? `L3 ${fmtNum(l3, 2)}x` : "L3 —";
+
+        const oiRaw = String(r.oi_regime || "").toUpperCase();
+        const oiTxt = OI_LABELS[oiRaw] || "—";
+        const oiCls = oiRaw === "LONG_BUILDUP" || oiRaw === "SHORT_COVERING" ? "pos" : oiRaw === "SHORT_BUILDUP" || oiRaw === "LONG_UNWINDING" ? "neg" : "muted";
+        const oi5Txt = r.oi_delta_5m != null ? `5m ${fmtSignedQty(r.oi_delta_5m)}` : "5m —";
+
+        const volR = r.vol_ratio != null ? Number(r.vol_ratio) : null;
+        const volCls = volR == null ? "muted" : volR >= 1.2 ? "pos" : volR < 0.6 ? "neg" : "";
+        const volTxt = volR != null ? `${fmtNum(volR, 2)}x` : "—";
+        const spBps = r.spread_bps != null ? Number(r.spread_bps) : null;
+        const spCls = spBps != null && spBps >= 15 ? "neg" : "muted";
+        const spTxt = spBps != null ? `${fmtNum(spBps, 1)} bps` : "— bps";
+
+        const dayPos = r.day_range_pos != null ? Number(r.day_range_pos) : null;
+        const dayPosCls = dayPos == null ? "muted" : dayPos >= 85 || dayPos <= 15 ? "neg" : "";
+        const dayPosTxt = dayPos != null ? `${fmtNum(dayPos, 0)}%` : "—";
+        const rsTxt = r.rs_vs_nifty_pct == null ? "RS —" : `RS ${fmtSignedPct(r.rs_vs_nifty_pct)}`;
+
         const ready = String(r.gate_proximity || "—");
         const readyLower = ready.toLowerCase();
-        const isBlocked =
-          readyLower.includes("blackout") ||
-          readyLower.includes("ban") ||
-          readyLower.includes("cooldown") ||
-          readyLower.includes("cap") ||
-          readyLower.includes("closed") ||
-          readyLower.includes("paused") ||
-          readyLower.includes("outside");
-        const aligned =
-          (r.ema_bias === "BULL" && (vRaw === "ABOVE" || vRaw === "BULL")) ||
-          (r.ema_bias === "BEAR" && (vRaw === "BELOW" || vRaw === "BEAR"));
-        const isArmed = Boolean(r.is_armed) && rowInWindow && !isBlocked && !ready.startsWith("Ready");
         let readyCls = "pill-muted";
         let readyTxt = ready;
-        if (!rowInWindow) {
+        if (!rowInWindow && !hasPos) {
           readyCls = "pill-muted";
-          readyTxt = "Outside window";
-        } else if (ready.startsWith("Ready")) {
-          readyCls = "pill-green";
-        } else if (readyLower.includes("blackout") || readyLower.includes("ban") || readyLower.includes("cap")) {
-          readyCls = "pill-red";
-        } else if (readyLower.includes("cooldown")) {
-          readyCls = "pill-amber";
-        } else if (isArmed) {
+          readyTxt = st.market_closed ? "Market closed" : "Outside window";
+        } else if (readyLower.startsWith("in trade")) {
           readyCls = "pill-blue";
-          readyTxt = "Armed";
+        } else if (readyLower.startsWith("ready")) {
+          readyCls = "pill-green";
+        } else if (
+          readyLower.includes("blackout") ||
+          readyLower.includes("ban") ||
+          readyLower.includes("cap") ||
+          readyLower.includes("locked") ||
+          readyLower.includes("paused")
+        ) {
+          readyCls = "pill-red";
+        } else if (
+          readyLower.includes("cooldown") ||
+          readyLower.includes("extended") ||
+          readyLower.includes("low vol") ||
+          readyLower.includes("low trend")
+        ) {
+          readyCls = "pill-amber";
         }
+
         const symUp = String(r.symbol || "").toUpperCase();
+        const laneShort = LANE_SHORT[r.lane] || r.lane || "—";
+        const maxT = Number(r.max_trades_day || 0);
+        const usedT = Number(r.trades_today || 0);
+        const symSub = maxT > 0 ? `${laneShort} · ${usedT}/${maxT}t` : laneShort;
+        const chgTxt = fmtSignedPct(r.chg_pct);
         return `
-          <tr class="clickable ${rowInWindow ? "" : "radar-row-inactive"}" data-radar-sym="${esc(symUp)}" title="Click to view ${esc(r.symbol)} trades">
-            <td><strong>${esc(r.symbol)}</strong></td>
-            <td class="muted">${esc(LANE_SHORT[r.lane] || r.lane || "—")}</td>
-            <td class="num">${r.ltp > 0 ? fmtNum(r.ltp, 2) : "—"}</td>
-            <td class="num ${pnlCls(r.chg_pct)}">${r.chg_pct == null ? "—" : `${r.chg_pct > 0 ? "+" : ""}${fmtNum(r.chg_pct, 2)}%`}</td>
-            <td><span class="pill ${biasPill}">${esc(biasLabel)}</span></td>
-            <td><span class="pill ${vwapPill}">${esc(vwapLabel)}</span></td>
-            <td class="num ${pnlCls(r.ofi_z)}">${r.ofi_z != null ? fmtNum(r.ofi_z, 2) : "—"}</td>
-            <td class="num muted">${r.er_13 != null ? fmtNum(r.er_13, 2) : "—"}</td>
-            <td class="num ${pnlCls(r.rs_vs_nifty_pct)}">${r.rs_vs_nifty_pct == null ? "—" : `${r.rs_vs_nifty_pct > 0 ? "+" : ""}${fmtNum(r.rs_vs_nifty_pct, 2)}%`}</td>
-            <td class="num">${r.adx14 > 0 ? fmtNum(r.adx14, 1) : "—"}</td>
-            <td class="num muted">${r.atr14 > 0 ? fmtNum(r.atr14, 2) : "—"}</td>
+          <tr class="clickable ${rowInWindow || hasPos ? "" : "radar-row-inactive"}" data-radar-sym="${esc(symUp)}" title="Click to view ${esc(r.symbol)} trades">
+            <td><strong>${esc(r.symbol)}</strong><div class="muted" style="font-size:11px">${esc(symSub)}</div></td>
+            <td class="num"><strong>${r.ltp > 0 ? fmtNum(r.ltp, 2) : "—"}</strong><div class="${pnlCls(r.chg_pct)}" style="font-size:11px">${esc(chgTxt)}</div></td>
+            <td><span class="pill ${flowPill}">${esc(flowLabel)}</span><div class="muted" style="font-size:11px;margin-top:2px">${esc(flowSub)}</div></td>
+            <td class="num"><span class="${m1 != null ? pnlCls(m1) : "muted"}">${esc(fmtSignedPct(m1))}</span><div class="${m5 != null ? pnlCls(m5) : "muted"}" style="font-size:11px">5m ${esc(fmtSignedPct(m5))}</div></td>
+            <td class="num"><span class="${t15 ? pnlCls(t15) : "muted"}">${esc(t15Txt)}</span><div class="muted" style="font-size:11px">${esc(t60Txt)}</div></td>
+            <td class="num"><span class="${ofiCls}">${esc(ofiTxt)}</span><div class="${l3Cls}" style="font-size:11px">${esc(l3Txt)}</div></td>
+            <td class="num"><span class="${oiCls}">${esc(oiTxt)}</span><div class="muted" style="font-size:11px">${esc(oi5Txt)}</div></td>
+            <td class="num"><span class="${volCls}">${esc(volTxt)}</span><div class="${spCls}" style="font-size:11px">${esc(spTxt)}</div></td>
+            <td class="num"><span class="${dayPosCls}">${esc(dayPosTxt)}</span><div class="${pnlCls(r.rs_vs_nifty_pct)}" style="font-size:11px">${esc(rsTxt)}</div></td>
             <td><span class="pill ${readyCls}" title="${esc(ready)}">${esc(readyTxt)}</span></td>
           </tr>`;
       })
@@ -1136,40 +1157,7 @@
     }
 
     // Off-screen tabs: only update DOM when that tab is visible (re-rendered on switchTab)
-    $("openShadowsPill").textContent = `${openSh.length} open`;
-    if (activeTab === "shadow") renderOpenShadows(st);
     if (activeTab === "settings") renderTelemetry(st);
-  }
-
-  function renderOpenShadows(st) {
-    const openSh = (st && st.open_shadows) || [];
-    $("openShadowsPill").textContent = `${openSh.length} open`;
-    const openShHtml = openSh.length
-      ? openSh
-          .map((s) => {
-            const label = String(s.tag || "").startsWith("GHOST:")
-              ? `Filter: ${humanGate(String(s.tag).replace("GHOST:", ""))}`
-              : String(s.tag || "").replaceAll("_", " ");
-            const liveBid = Number(s.live_bid ?? s.peak_bid ?? s.entry_fill ?? 0);
-            const unrInr = Number(s.unrealized_inr ?? 0);
-            const unrR = Number(s.unrealized_r ?? 0);
-            const barsTxt = s.bars_held != null ? `${s.bars_held}b` : "";
-            const metaSub = [s.session_bucket || "", barsTxt].filter(Boolean).join(" · ");
-            return `
-          <tr>
-            <td><strong>${esc(label)}</strong>${s.detail ? `<div class="muted" style="font-size:11px">${esc(s.detail)}</div>` : ""}</td>
-            <td><strong>${esc(s.trading_symbol || s.symbol)}</strong>${metaSub ? `<div class="muted" style="font-size:11px">${esc(metaSub)}</div>` : ""}</td>
-            <td class="num">₹${fmtNum(s.entry_fill, 2)}</td>
-            <td class="num">${liveBid > 0 ? `₹${fmtNum(liveBid, 2)}` : "—"}</td>
-            <td class="num">₹${fmtNum(s.current_opt_sl, 2)}</td>
-            <td class="num ${pnlCls(unrInr)}"><strong>${fmtInr(unrInr, true)}</strong><div class="muted" style="font-size:11px">${fmtNum(unrR, 2)}R</div></td>
-            <td class="num"><span class="${pnlCls(s.mfe_r)}">${fmtNum(s.mfe_r, 2)}R</span> <span class="muted">/ ${fmtNum(s.mae_r ?? 0, 2)}R</span></td>
-            <td><span class="pill pill-blue">${esc(String(s.exit_stage || "INITIAL").replaceAll("_", " "))}</span></td>
-          </tr>`;
-          })
-          .join("")
-      : `<tr><td colspan="8" class="empty-cell">No active test positions right now.</td></tr>`;
-    setHtmlIfChanged($("openShadowsBody"), openShHtml);
   }
 
   function renderTelemetry(st) {
@@ -1187,194 +1175,6 @@
       .join("");
     setHtmlIfChanged($("telemetryGrid"), telHtml);
   }
-
-  // =========================================================================
-  // TAB 1: TODAY'S TRADES (1 CONSOLIDATED ROW PER TRADE — 12 COLUMNS)
-  // =========================================================================
-  function buildOpenOrderRowFromPosition(p) {
-    const unr = p.unrealized_inr != null ? Number(p.unrealized_inr) : null;
-    const entryChg = Number(p.entry_charges_inr || 0);
-    const netUnr = p.net_unrealized_inr != null ? Number(p.net_unrealized_inr) : null;
-    const pos1r = Number(p.position_1r_inr || 0);
-    const liveNetR = p.unrealized_r != null ? Number(p.unrealized_r) : null;
-    return {
-      kind: "OPEN",
-      trade_id: p.trade_id,
-      lane: p.lane,
-      symbol: p.symbol,
-      trading_symbol: p.trading_symbol || p.symbol,
-      side: p.side,
-      setup_reason: p.setup_reason,
-      lots: Number(p.lots || 0),
-      lot_size: Number(p.lot_size || 0),
-      ts: p.entry_ts || "",
-      entry_ts: p.entry_ts || "",
-      exit_ts: null,
-      entry_fill: Number(p.entry_fill || 0),
-      exit_fill: Number(p.live_bid ?? p.entry_fill ?? 0),
-      charges_inr: entryChg,
-      net_pnl_inr: netUnr,
-      gross_pnl_inr: unr,
-      position_1r_inr: pos1r,
-      net_r: liveNetR,
-      current_opt_sl: p.current_opt_sl,
-      exit_stage: p.exit_stage,
-      mfe_r: p.mfe_r,
-      mae_r: p.mae_r,
-      bars_held: p.bars_held,
-      exit_reason: null,
-      state: "OPEN",
-      is_open: true,
-    };
-  }
-
-  function syncOpenOrdersFromState(openPos) {
-    const nonOpen = (lastOrdersCache || []).filter((o) => o && o.kind !== "OPEN" && !o.is_open);
-    const closedIds = new Set(
-      nonOpen
-        .filter((o) => o.kind === "CLOSED" && o.trade_id)
-        .map((o) => String(o.trade_id))
-    );
-    const liveOpenRows = (openPos || [])
-      .filter((p) => p && (!p.trade_id || !closedIds.has(String(p.trade_id))))
-      .map(buildOpenOrderRowFromPosition)
-      .sort((a, b) => String(b.ts || "").localeCompare(String(a.ts || "")));
-    lastOrdersCache = liveOpenRows.concat(nonOpen);
-    renderOrders();
-  }
-
-  function renderOrders() {
-    const rows = lastOrdersCache.filter((o) => {
-      if (activeOrderLane !== "ALL" && o.lane !== activeOrderLane) return false;
-      if (activeOrderFilter === "WINS") return o.net_pnl_inr != null && Number(o.net_pnl_inr) > 0;
-      if (activeOrderFilter === "LOSSES") return o.net_pnl_inr != null && Number(o.net_pnl_inr) <= 0;
-      return true;
-    });
-    const ordersHtml = rows.length
-      ? rows
-          .map((o) => {
-            const isOpen = o.kind === "OPEN" || o.is_open;
-            const isRejected = o.kind === "REJECTED";
-            const inTime = fmtTime(o.entry_ts || o.ts);
-            const outTime = isOpen ? "Live" : o.exit_ts ? fmtTime(o.exit_ts) : "—";
-            const timeCell = isRejected
-              ? `<span>${esc(inTime)}</span>`
-              : `<span>${esc(outTime)}</span><div class="sub-cell muted">In ${esc(inTime)}</div>`;
-
-            const metaParts = [];
-            if (o.lane) metaParts.push(LANE_SHORT[o.lane] || o.lane);
-            if (o.setup_reason) metaParts.push(humanSetup(o.setup_reason));
-            const setupSub = metaParts.length ? `<div class="sub-cell">${esc(metaParts.join(" · "))}</div>` : "";
-
-            const fillCell = isRejected
-              ? `<span class="muted">—</span>`
-              : `<span>₹${fmtNum(o.entry_fill, 2)} → ₹${fmtNum(o.exit_fill, 2)}</span>`;
-
-            const grossVal = o.gross_pnl_inr != null ? Number(o.gross_pnl_inr) : null;
-            const grossCell = grossVal != null
-              ? `<span class="${pnlCls(grossVal)}">${fmtInr(grossVal, true)}</span>`
-              : `<span class="muted">—</span>`;
-
-            const pnlCell =
-              o.net_pnl_inr != null
-                ? `<strong class="${pnlCls(o.net_pnl_inr)}">${fmtInr(o.net_pnl_inr, true)}</strong>`
-                : `<span class="muted">—</span>`;
-
-            const oneR = Number(o.position_1r_inr || 0);
-            const r1Sub = oneR > 0 ? `<div class="sub-cell muted">1R ${fmtInr(oneR)}</div>` : "";
-            const rCell =
-              o.net_r != null
-                ? `<span class="${pnlCls(o.net_r)}">${fmtNum(o.net_r, 2)}R</span>${r1Sub}`
-                : r1Sub || `<span class="muted">—</span>`;
-
-            const mfeR = o.mfe_r != null ? Number(o.mfe_r) : null;
-            const maeR = o.mae_r != null ? Number(o.mae_r) : null;
-            const mfeInr = o.mfe_inr != null ? Math.round(Number(o.mfe_inr)) : null;
-            const maeInr = o.mae_inr != null ? Math.round(Number(o.mae_inr)) : null;
-            const peakCell =
-              mfeR != null
-                ? `<span class="${pnlCls(mfeR)}">+${fmtNum(mfeR, 2)}R${mfeInr != null ? ` (${fmtInr(mfeInr, true)})` : ""}</span><div class="sub-cell muted">Low ${fmtNum(maeR, 2)}R${maeInr != null ? ` (${fmtInr(maeInr, true)})` : ""}</div>`
-                : `<span class="muted">—</span>`;
-
-            let givebackCell = `<span class="muted">—</span>`;
-            let captureCell = `<span class="muted">—</span>`;
-            if (!isOpen && !isRejected && mfeR != null && mfeR > 0.05 && o.giveback_net_r != null) {
-              const gbR = Number(o.giveback_net_r);
-              const gbInr = o.giveback_net_inr != null ? Math.round(Number(o.giveback_net_inr)) : null;
-              if (gbR > 0.01) {
-                givebackCell = `<span class="warn">-${fmtNum(gbR, 2)}R</span>${gbInr != null ? `<div class="sub-cell muted">${fmtInr(gbInr)}</div>` : ""}`;
-              } else {
-                givebackCell = `<span class="pos">0.00R</span><div class="sub-cell muted">At peak</div>`;
-              }
-              if (o.capture_pct != null) {
-                const capPct = Math.round(Number(o.capture_pct));
-                const capCls = capPct >= 60 ? "pos" : capPct >= 30 ? "warn" : "neg";
-                captureCell = `<span class="${capCls}">${capPct}%</span>`;
-              }
-            }
-
-            const exitCell = isOpen
-              ? `<span class="pill pill-blue">Open</span>${o.bars_held != null ? `<div class="sub-cell">${o.bars_held} bars</div>` : ""}`
-              : o.exit_reason
-              ? `<span class="pill ${Number(o.net_pnl_inr) >= 0 ? "pill-green" : "pill-red"}" title="${esc(o.exit_reason)}">${esc(humanExit(o.exit_reason))}</span>${o.bars_held != null ? `<div class="sub-cell">${o.bars_held} bars</div>` : ""}`
-              : `<span class="pill pill-red">${esc(o.state || "REJECTED")}</span>`;
-
-            const rowAttr = o.trade_id && !isOpen ? ` class="clickable" data-order-tid="${esc(o.trade_id)}"` : "";
-            return `
-            <tr${rowAttr}>
-              <td>${timeCell}</td>
-              <td><strong>${esc(o.trading_symbol || o.symbol)}</strong>${setupSub}</td>
-              <td class="num">${o.lots || 0}L</td>
-              <td class="num">${fillCell}</td>
-              <td class="num">${grossCell}</td>
-              <td class="num muted">${o.charges_inr > 0 ? fmtInr(o.charges_inr) : "—"}</td>
-              <td class="num">${pnlCell}</td>
-              <td class="num">${rCell}</td>
-              <td class="num">${peakCell}</td>
-              <td class="num">${givebackCell}</td>
-              <td class="num">${captureCell}</td>
-              <td>${exitCell}</td>
-            </tr>`;
-          })
-          .join("")
-      : `<tr><td colspan="12" class="empty-cell">No matching trades logged today.</td></tr>`;
-
-    if (setHtmlIfChanged($("ordersBody"), ordersHtml)) {
-      document.querySelectorAll("[data-order-tid]").forEach((tr) => {
-        tr.addEventListener("click", () => openTradeDrawer(tr.dataset.orderTid));
-      });
-    }
-  }
-
-  async function loadOrders() {
-    try {
-      const rows = await apiJson("/api/orders");
-      lastOrdersCache = rows || [];
-      if (state && Array.isArray(state.open_positions)) {
-        syncOpenOrdersFromState(state.open_positions);
-      } else {
-        renderOrders();
-      }
-    } catch (err) { console.warn('Dashboard non-fatal error:', err); }
-  }
-
-  document.querySelectorAll("#orderLaneFilter .seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("#orderLaneFilter .seg-btn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      activeOrderLane = btn.dataset.olane;
-      renderOrders();
-    });
-  });
-
-  document.querySelectorAll("#orderTapeFilter .seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("#orderTapeFilter .seg-btn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      activeOrderFilter = btn.dataset.ofilt;
-      renderOrders();
-    });
-  });
 
   // =========================================================================
   // TAB 2: TRADES (ZERO-FRICTION COMMAND FILTER BAR, INSTANT SLICING, SORTING)
@@ -2257,12 +2057,11 @@
   $("drawerBackdrop").addEventListener("click", closeDrawer);
 
   // =========================================================================
-  // TAB 3: ANALYTICS (COLLAPSIBLE GO/NO-GO & INTERACTIVE EDGE EXPLORER)
+  // TAB 3: ANALYTICS (INTERACTIVE EDGE EXPLORER)
   // =========================================================================
   let edgeLane = "ALL";
   let edgeScope = "ALL";
   let edgeExpandedKey = "";
-  let gonogoVersionScope = "CURRENT";
 
   function getEdgeScopedTrades() {
     const d7 = isoDateOffset(6);
@@ -2517,50 +2316,8 @@
 
   async function loadPerformance() {
     try {
-      const curVer = (state && state.strategy_version) || ($("versionBadge")?.dataset?.strategyVersion || "");
-      const portQs = gonogoVersionScope === "CURRENT" ? `?version=${encodeURIComponent(curVer)}` : "";
-      const [data, trades] = await Promise.all([apiJson(`/api/portfolio${portQs}`), apiJson("/api/trades?limit=0")]);
+      const trades = await apiJson("/api/trades?limit=0");
       if (Array.isArray(trades)) allTradesCache = trades;
-      const curVerBtn = document.querySelector('#gonogoVersionFilter .seg-btn[data-gver="CURRENT"]');
-      if (curVerBtn && data.current_version) curVerBtn.textContent = `${data.current_version} Only`;
-      $("gonogoBody").innerHTML = (data.go_no_go || [])
-        .map((g) => {
-          const minT = Number(g.min_trades || 50);
-          const trd = Number(g.trades || 0);
-          const verdictHtml =
-            trd < minT
-              ? `<span class="muted">—</span>`
-              : `<span class="pill ${g.verdict === "GO" ? "pill-green" : "pill-red"}">${esc(g.verdict.replaceAll("_", " "))}</span>`;
-          return `
-          <tr class="clickable" data-gonogo-lane="${esc(g.lane)}" title="Click to filter Edge Explorer to ${esc(LANE_LABELS[g.lane] || g.lane)}">
-            <td><strong>${esc(LANE_LABELS[g.lane] || g.lane)}</strong></td>
-            <td>${verdictHtml}</td>
-            <td class="num">${trd} / ${minT}</td>
-            <td class="num">${fmtNum(g.win_rate_pct, 1)}%</td>
-            <td class="num">${fmtNum(g.profit_factor, 2)}</td>
-            <td class="num ${pnlCls(g.expectancy_r)}">${fmtNum(g.expectancy_r, 2)}R</td>
-            <td class="num">${fmtNum(g.fee_drag_pct, 1)}%</td>
-            <td class="num neg">${fmtInr(g.max_dd_inr)}</td>
-            <td class="num ${pnlCls(g.net_pnl_inr)}"><strong>${fmtInr(g.net_pnl_inr, true)}</strong></td>
-            <td class="muted">${esc(g.readiness_gap || "—")}</td>
-          </tr>`;
-        })
-        .join("");
-
-      document.querySelectorAll("[data-gonogo-lane]").forEach((tr) => {
-        tr.addEventListener("click", () => {
-          const lk = tr.dataset.gonogoLane || "ALL";
-          edgeLane = lk;
-          edgeExpandedKey = "";
-          document.querySelectorAll("#edgeLaneFilter .seg-btn").forEach((b) => {
-            b.classList.toggle("active", b.dataset.elane === lk);
-          });
-          renderEdgeExplorer();
-          const target = $("edgeLaneFilter");
-          if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
-        });
-      });
-
       renderEdgeExplorer();
     } catch (err) {
       showToast(err.message);
@@ -2597,15 +2354,6 @@
     });
   });
 
-  document.querySelectorAll("#gonogoVersionFilter .seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("#gonogoVersionFilter .seg-btn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      gonogoVersionScope = btn.dataset.gver;
-      loadPerformance();
-    });
-  });
-
   // =========================================================================
   // TAB 4: SHADOW LAB (DEDICATED PAIRED EXIT REPLAY, FILTER AUDIT, PARALLEL LAB)
   // =========================================================================
@@ -2619,7 +2367,7 @@
     const pBAll = Object.entries(data.pillar_b || {});
     const gov = data.filter_governance || {};
     const auditRows = Array.isArray(gov.filter_audit) ? gov.filter_audit : [];
-    if (Array.isArray(gov.alerts)) renderFilterAlertBanner(gov.alerts);
+
 
     const ghostMode = (fn) => fMap[fn] || (fn.startsWith("RISK_") ? "RISK" : "RETIRED");
 
@@ -2668,15 +2416,6 @@
     });
     const hasPairedReplays = pC.some(([vid, v]) => vid !== "V0_BASELINE" && Number(v.count || 0) > 0);
 
-    const evalScope = String(data.evaluation_scope || "CURRENT").toUpperCase();
-    const evalN = Number(data.evaluated_trades_count || 0);
-    const totalN = Number(data.total_trades_count || evalN);
-    const scopeLabel = evalScope === "CURRENT" ? "Current Build" : evalScope === "FROM_DATE" ? `From ${data.effective_from_date || "—"}` : "All History";
-    const scopeSub = evalScope === "CURRENT" ? `${data.active_checkpoint || "Active build"} · ${evalN}/${totalN} trades` : `${evalN} of ${totalN} closed trades`;
-
-    const openShCount = (state && state.open_shadows ? state.open_shadows.length : 0);
-    const liveExitTrackers = pC.reduce((a, [vid, v]) => a + (vid === "V0_BASELINE" ? 0 : Number(v.tracking || 0)), 0);
-
     $("shadowKpiGrid").innerHTML = [
       [
         "Live Filter Savings",
@@ -2691,20 +2430,6 @@
         bestExit ? `${bestExit.label} (${bestExit.n} paired trades)` : hasPairedReplays ? "Classic 3-Rung matches baseline" : "Collecting paired replays",
         bestExit ? "pos" : hasPairedReplays ? "pos" : "muted",
         bestExit || hasPairedReplays ? "accent-green" : "accent-blue",
-      ],
-      [
-        "Evaluation Scope",
-        scopeLabel,
-        scopeSub,
-        "accent-blue",
-        "accent-blue",
-      ],
-      [
-        "Active Shadow Trackers",
-        String(openShCount + liveExitTrackers),
-        `${openShCount} shadow entries · ${liveExitTrackers} post-exit replays`,
-        "",
-        "accent-blue",
       ],
     ]
       .map(
@@ -3061,84 +2786,9 @@
   // =========================================================================
   // TAB 5: ACTION PLAN (FOCUSED LINEAR/RAMP DECISION WORK QUEUE)
   // =========================================================================
-  function renderShadowRaceCard(race) {
-    const winPill = $("shadowRaceWindowPill");
-    const leadPill = $("shadowRaceLeaderPill");
-    const body = $("shadowRaceBody");
-    if (!winPill || !leadPill || !body) return;
-    if (!race || !Array.isArray(race.variants)) {
-      body.innerHTML = '<tr><td colspan="9" class="empty-cell">No paired shadow trades in the 2-week window yet.</td></tr>';
-      return;
-    }
-    const dayNum = Number(race.day_num || 0);
-    const dur = Number(race.duration_days || 14);
-    const laneSuffix = race.lane && race.lane !== "ALL" ? ` · ${race.lane}` : "";
-    winPill.textContent = `Day ${dayNum} / ${dur} · ${race.start_date || ""} → ${race.end_date || ""}${laneSuffix}`;
-
-    if (race.leader_id) {
-      const isLiveLeader = race.leader_id === "V0_BASELINE";
-      const delta = Number(race.leader_delta_inr || 0);
-      leadPill.textContent = isLiveLeader
-        ? `Leader: ${race.leader_label}`
-        : `Leader: ${race.leader_label} (${fmtInr(delta, true)} vs Live)`;
-      leadPill.className = `pill ${!isLiveLeader && delta > 0 ? "pill-green" : isLiveLeader ? "pill-blue" : "pill-muted"}`;
-    } else {
-      leadPill.textContent = race.leader_label || "Awaiting paired trades";
-      leadPill.className = "pill pill-muted";
-    }
-
-    body.innerHTML = race.variants
-      .map((v) => {
-        const isLive = !!v.is_live;
-        const isLeader = !!race.leader_id && race.leader_id === v.id && Number(v.trades || 0) > 0;
-        const badges = [];
-        if (isLive) badges.push('<span class="pill pill-blue">Active</span>');
-        if (isLeader) badges.push('<span class="pill pill-green">Leader</span>');
-        const tCnt = Number(v.today_trades || 0);
-        const tNet = Number(v.today_net_pnl_inr || 0);
-        const tDelta = Number(v.today_delta_vs_live_inr || 0);
-        const cCnt = Number(v.trades || 0);
-        const cNet = Number(v.net_pnl_inr || 0);
-        const cAvg = Number(v.avg_pnl_inr || 0);
-        const cDelta = Number(v.delta_vs_live_inr || 0);
-        const openTrack = Number(v.tracking_open || 0);
-        const trackTag = openTrack > 0 ? ` <span class="pill pill-blue">${openTrack} live</span>` : "";
-        const tDeltaHtml = isLive
-          ? '<span class="muted">Baseline</span>'
-          : tCnt > 0
-            ? `<span class="${pnlCls(tDelta)}">${fmtInr(tDelta, true)}</span>`
-            : '<span class="muted">—</span>';
-        const cDeltaHtml = isLive
-          ? '<span class="muted">Baseline</span>'
-          : cCnt > 0
-            ? `<span class="${pnlCls(cDelta)}">${fmtInr(cDelta, true)}</span>`
-            : '<span class="muted">—</span>';
-        return `
-          <tr>
-            <td>
-              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                <strong>${esc(v.label || v.id)}</strong>${badges.join("")}
-              </div>
-              <div class="sub-cell">${esc(v.rule_short || "")}</div>
-            </td>
-            <td class="num">${tCnt}</td>
-            <td class="num ${tCnt > 0 ? pnlCls(tNet) : "muted"}">${tCnt > 0 ? fmtInr(tNet, true) : "—"}</td>
-            <td class="num">${tDeltaHtml}</td>
-            <td class="num">${cCnt}${trackTag}</td>
-            <td class="num">${cCnt > 0 ? `${Number(v.win_rate_pct || 0).toFixed(1)}%` : "—"}</td>
-            <td class="num ${cCnt > 0 ? pnlCls(cNet) : "muted"}">${cCnt > 0 ? fmtInr(cNet, true) : "—"}</td>
-            <td class="num ${cCnt > 0 ? pnlCls(cAvg) : "muted"}">${cCnt > 0 ? fmtInr(cAvg, true) : "—"}</td>
-            <td class="num">${cDeltaHtml}</td>
-          </tr>
-        `;
-      })
-      .join("");
-  }
-
   function renderActionPlan(data) {
     if (!data) return;
-    renderShadowRaceCard(data.shadow_race);
-    if (Array.isArray(data.filter_alerts)) renderFilterAlertBanner(data.filter_alerts);
+
     const allCards = data.cards || [];
 
     const urgentCount = allCards.filter((c) => c.action === "ANOMALY" || c.action === "CHANGE").length;
@@ -3311,89 +2961,7 @@
     });
   }
 
-  // --- 1-Liner Filter Alert Banner (Click -> Vanish + Jump to Action Plan Card) ---
-  const DISMISSED_ALERT_KEY = "mcx_dismissed_filter_alerts";
-  let activeFilterAlert = null;
 
-  function getDismissedAlertIds() {
-    try {
-      const raw = localStorage.getItem(DISMISSED_ALERT_KEY);
-      const arr = raw ? JSON.parse(raw) : [];
-      return new Set(Array.isArray(arr) ? arr : []);
-    } catch (_) {
-      return new Set();
-    }
-  }
-
-  function dismissFilterAlert(alertId) {
-    if (!alertId) return;
-    try {
-      const set = getDismissedAlertIds();
-      set.add(String(alertId));
-      const arr = Array.from(set).slice(-80);
-      localStorage.setItem(DISMISSED_ALERT_KEY, JSON.stringify(arr));
-    } catch (err) { console.warn('Dashboard non-fatal error:', err); }
-  }
-
-  function renderFilterAlertBanner(alerts) {
-    const bar = $("filterAlertBanner");
-    if (!bar) return;
-    const list = Array.isArray(alerts) ? alerts : [];
-    const dismissed = getDismissedAlertIds();
-    const visible = list.find((a) => a && a.alert_id && !dismissed.has(String(a.alert_id))) || null;
-    activeFilterAlert = visible;
-    if (!visible) {
-      bar.classList.add("hidden");
-      bar.classList.remove("sev-red", "sev-green");
-      return;
-    }
-    bar.classList.remove("hidden", "sev-red", "sev-green");
-    if (visible.severity === "red") bar.classList.add("sev-red");
-    else if (visible.severity === "green") bar.classList.add("sev-green");
-    const kindMap = { REVERT: "Revert Alert", GRADUATE: "Ready to Graduate", PROMOTE: "Filter Ready", DEMOTE: "Demote Alert" };
-    if ($("filterAlertPill")) $("filterAlertPill").textContent = kindMap[visible.kind] || "Filter Alert";
-    if ($("filterAlertText")) $("filterAlertText").textContent = visible.one_liner || "Filter governance alert";
-  }
-
-  async function jumpToFilterCard(alertObj) {
-    if (!alertObj || !alertObj.alert_id) return;
-    activeActionUrgency = "ALL";
-    activeActionLane = "";
-    document.querySelectorAll("#actionUrgencyPills .seg-btn").forEach((b) => {
-      b.classList.toggle("active", b.dataset.urg === "ALL");
-    });
-    document.querySelectorAll("#actionLaneFilter .seg-btn").forEach((b) => {
-      b.classList.toggle("active", (b.dataset.lane || "") === "");
-    });
-    await switchTab("actions", false);
-    await loadActionPlan(true);
-    const target = document.querySelector(`.advisor-card[data-alert-id="${CSS.escape(String(alertObj.alert_id))}"]`);
-    if (target) {
-      target.scrollIntoView({ behavior: "smooth", block: "center" });
-      target.classList.remove("card-jump-highlight");
-      void target.offsetWidth;
-      target.classList.add("card-jump-highlight");
-      setTimeout(() => target.classList.remove("card-jump-highlight"), 3800);
-    }
-  }
-
-  if ($("filterAlertBanner")) {
-    const handleBannerActivate = async () => {
-      const current = activeFilterAlert;
-      if (!current) return;
-      dismissFilterAlert(current.alert_id);
-      activeFilterAlert = null;
-      $("filterAlertBanner").classList.add("hidden");
-      await jumpToFilterCard(current);
-    };
-    $("filterAlertBanner").addEventListener("click", handleBannerActivate);
-    $("filterAlertBanner").addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        handleBannerActivate();
-      }
-    });
-  }
 
   // --- Quant Brief Executive Reader, Scorecard & Auto-Disappearing Banner ---
   const DISMISSED_BRIEF_KEY = "mcx_dismissed_quant_briefs";
@@ -4182,208 +3750,7 @@
     });
   });
 
-  // =========================================================================
-  // TAB 6B: SKIPPED SETUPS LOG (INSTANT SESSION & OUTCOME PILLS)
-  // =========================================================================
-  let activeGateFunnelScope = "BLOCKED";
 
-  function renderGateDecisions() {
-    if (!cachedGatePayload) return;
-    const q = ($("gateSearch").value || "").trim().toUpperCase();
-    const pill = $("gateReasonFilterPill");
-    if (pill) {
-      if (activeGateReason) {
-        pill.textContent = `Rule: ${humanGate(activeGateReason)} ×`;
-        pill.classList.remove("hidden");
-      } else {
-        pill.classList.add("hidden");
-      }
-    }
-    const symPill = $("gateSymbolFilterPill");
-    if (symPill) {
-      if (activeGateSymbol) {
-        symPill.textContent = `Symbol: ${activeGateSymbol} ×`;
-        symPill.classList.remove("hidden");
-      } else {
-        symPill.classList.add("hidden");
-      }
-    }
-    const decs = (cachedGatePayload.decisions || []).filter((x) => {
-      if (activeGateStatus === "BLOCKED") {
-        if (x.status !== "REJECTED_RISK" && x.status !== "REJECTED_ELIGIBILITY") return false;
-      } else if (activeGateStatus !== "ALL" && x.status !== activeGateStatus) {
-        return false;
-      }
-      if (activeGateReason && String(x.reason_code || "") !== activeGateReason) return false;
-      if (activeGateSymbol && String(x.symbol || "").toUpperCase() !== activeGateSymbol) return false;
-      if (!q) return true;
-      return (
-        String(x.symbol || "").toUpperCase().includes(q) ||
-        String(x.reason_code || "").toUpperCase().includes(q) ||
-        humanGate(x.reason_code).toUpperCase().includes(q)
-      );
-    });
-    $("gateLogBody").innerHTML = decs.length
-      ? decs
-          .map((x) => {
-            const sCls = x.status === "SIGNAL_QUEUED" ? "pill-green" : x.status === "REJECTED_RISK" ? "pill-red" : "pill-muted";
-            return `
-          <tr>
-            <td>${esc(fmtTime(x.ts))}</td>
-            <td class="muted">${esc(LANE_SHORT[x.lane] || x.lane)}</td>
-            <td><strong>${esc(x.symbol)}</strong></td>
-            <td><span class="pill ${sCls}">${esc(String(x.status || "").replaceAll("_", " "))}</span></td>
-            <td title="${esc(x.reason_code)}">${esc(humanGate(x.reason_code))}</td>
-            <td class="muted">${esc(x.detail || "—")}</td>
-          </tr>`;
-          })
-          .join("")
-      : `<tr><td colspan="6" class="empty-cell">No matching decisions.</td></tr>`;
-  }
-
-  function renderGateFunnelRows() {
-    const funnel = (cachedGatePayload && cachedGatePayload.funnel) || {};
-    const items =
-      activeGateFunnelScope === "BLOCKED"
-        ? (funnel.blocked_funnel || funnel.funnel || [])
-        : (funnel.funnel || []);
-    const totalBlocks = items.reduce((a, x) => a + Number(x.count || 0), 0) || 1;
-    $("gateFunnelBody").innerHTML = items.length
-      ? items
-          .map(
-            (x, idx) => `
-          <tr class="clickable ${activeGateReason === x.reason ? "gate-row-active" : ""}" data-gate-reason="${esc(x.reason)}" title="Click to filter Decision Audit Trail by ${esc(x.reason)}">
-            <td class="muted">${idx + 1}</td>
-            <td><strong title="${esc(x.reason)}">${esc(humanGate(x.reason))}</strong></td>
-            <td class="num">${x.count}</td>
-            <td class="num muted">${fmtNum((Number(x.count || 0) / totalBlocks) * 100, 1)}%</td>
-          </tr>`
-          )
-          .join("")
-      : `<tr><td colspan="4" class="empty-cell">No skipped setups recorded for this date.</td></tr>`;
-    document.querySelectorAll("[data-gate-reason]").forEach((tr) => {
-      tr.addEventListener("click", () => {
-        const rsn = tr.dataset.gateReason;
-        activeGateReason = activeGateReason === rsn ? "" : rsn;
-        renderGateFunnelRows();
-        renderGateDecisions();
-      });
-    });
-  }
-
-  function renderSymbolBlockRows() {
-    const funnel = (cachedGatePayload && cachedGatePayload.funnel) || {};
-    const sm = funnel.symbol_matrix || [];
-    $("symbolBlockBody").innerHTML = sm.length
-      ? sm
-          .map((r) => {
-            const symUp = String(r.symbol || "").toUpperCase();
-            return `
-          <tr class="clickable ${activeGateSymbol === symUp ? "gate-row-active" : ""}" data-gate-symbol="${esc(symUp)}" title="Click to filter Decision Audit Trail by ${esc(r.symbol)}">
-            <td><strong>${esc(r.symbol)}</strong></td>
-            <td class="num">${r.total_blocks}</td>
-            <td><span class="pill pill-muted" title="${esc(r.top_reason)}">${esc(humanGate(r.top_reason))}</span></td>
-            <td class="num">${r.top_count}</td>
-          </tr>`;
-          })
-          .join("")
-      : `<tr><td colspan="4" class="empty-cell">No blocked symbols yet.</td></tr>`;
-    document.querySelectorAll("[data-gate-symbol]").forEach((tr) => {
-      tr.addEventListener("click", () => {
-        const sym = tr.dataset.gateSymbol;
-        activeGateSymbol = activeGateSymbol === sym ? "" : sym;
-        renderSymbolBlockRows();
-        renderGateDecisions();
-      });
-    });
-  }
-
-  async function loadGates() {
-    try {
-      const data = await apiJson(`/api/gates${activeGateDate ? `?date=${encodeURIComponent(activeGateDate)}` : ""}`);
-      cachedGatePayload = data;
-      activeGateReason = "";
-      activeGateSymbol = "";
-
-      const dates = (data.available_dates || []).slice(0, 5);
-      $("gateDatePills").innerHTML =
-        `<button class="seg-btn ${activeGateDate === "" ? "active" : ""}" data-gdate="">Latest</button>` +
-        dates
-          .map(
-            (dt) =>
-              `<button class="seg-btn ${activeGateDate === dt ? "active" : ""}" data-gdate="${esc(dt)}">${esc(dt.slice(5))}</button>`
-          )
-          .join("");
-      document.querySelectorAll("#gateDatePills .seg-btn").forEach((b) => {
-        b.addEventListener("click", () => {
-          activeGateDate = b.dataset.gdate;
-          loadGates();
-        });
-      });
-
-      const funnel = data.funnel || {};
-      const shownEv = (data.decisions || []).length;
-      const totalEv = Number(data.total_decisions ?? funnel.total_events ?? shownEv);
-      $("gateTotalPill").textContent = totalEv > shownEv ? `${totalEv} events (showing latest ${shownEv})` : `${totalEv} events`;
-      renderGateFunnelRows();
-      renderSymbolBlockRows();
-      renderGateDecisions();
-    } catch (err) {
-      showToast(err.message);
-    }
-  }
-
-  document.querySelectorAll("#gateStatusPills .seg-btn").forEach((b) => {
-    b.addEventListener("click", () => {
-      document.querySelectorAll("#gateStatusPills .seg-btn").forEach((x) => x.classList.remove("active"));
-      b.classList.add("active");
-      activeGateStatus = b.dataset.gstatus;
-      renderGateDecisions();
-    });
-  });
-  document.querySelectorAll("#gateFunnelScope .seg-btn").forEach((b) => {
-    b.addEventListener("click", () => {
-      document.querySelectorAll("#gateFunnelScope .seg-btn").forEach((x) => x.classList.remove("active"));
-      b.classList.add("active");
-      activeGateFunnelScope = b.dataset.fscope;
-      renderGateFunnelRows();
-    });
-  });
-  $("gateSearch").addEventListener("input", renderGateDecisions);
-  if ($("gateReasonFilterPill")) {
-    $("gateReasonFilterPill").addEventListener("click", () => {
-      activeGateReason = "";
-      renderGateFunnelRows();
-      renderGateDecisions();
-    });
-  }
-  if ($("gateSymbolFilterPill")) {
-    $("gateSymbolFilterPill").addEventListener("click", () => {
-      activeGateSymbol = "";
-      renderSymbolBlockRows();
-      renderGateDecisions();
-    });
-  }
-  if ($("shadowGuideToggle")) {
-    $("shadowGuideToggle").addEventListener("click", () => {
-      const body = $("shadowGuideBody");
-      const chev = $("shadowGuideChevron");
-      if (!body) return;
-      const isHidden = body.classList.toggle("hidden");
-      $("shadowGuideToggle").setAttribute("aria-expanded", String(!isHidden));
-      if (chev) chev.textContent = isHidden ? "▾" : "▴";
-    });
-  }
-  if ($("gonogoToggle")) {
-    $("gonogoToggle").addEventListener("click", () => {
-      const body = $("gonogoBodyWrap");
-      const chev = $("gonogoChevron");
-      if (!body) return;
-      const isHidden = body.classList.toggle("hidden");
-      $("gonogoToggle").setAttribute("aria-expanded", String(!isHidden));
-      if (chev) chev.textContent = isHidden ? "▾" : "▴";
-    });
-  }
   if ($("feedHealthAlertPill")) {
     $("feedHealthAlertPill").addEventListener("click", () => {
       activeSettingsSub = "ops";
@@ -5270,7 +4637,7 @@
     }
   });
 
-  $("btnRefreshOrders").addEventListener("click", loadOrders);
+
   $("btnRefreshOps").addEventListener("click", () => {
     loadOpsLogs();
     refreshOnce();
@@ -5459,9 +4826,8 @@
     refreshOnce();
   });
 
-  // Initial bootstrap: establish /api/state + SSE + orders first; defer trades cache to avoid HTTP/1.1 pool contention
+  // Initial bootstrap: establish /api/state + SSE first; defer trades cache to avoid HTTP/1.1 pool contention
   refreshOnce();
-  loadOrders();
   setTimeout(() => {
     if (!document.hidden) loadJournal(true);
   }, 600);

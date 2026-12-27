@@ -214,11 +214,24 @@ def default_radar_row(
         "atp": 0.0,
         "vwap_bias": "FLAT",
         "ema_bias": "FLAT",
+        "vwap_dist_atr": None,
+        "day_range_pos": None,
+        "vol_ratio": None,
         "rs_vs_nifty_pct": None,
         "ofi_z": 0.0,
+        "ofi_ready": False,
         "micro_skew": 0.0,
+        "tape_delta_15s": 0.0,
         "tape_delta_60s": 0.0,
-        "oi_delta_5m": 0.0,
+        "book_l3_ratio": 1.0,
+        "tbq_tsq_ratio": 1.0,
+        "spread_bps": None,
+        "tick_age_s": None,
+        "mom_1m_pct": None,
+        "mom_5m_pct": None,
+        "rt_bias": "QUIET",
+        "rt_score": 0,
+        "oi_delta_5m": None,
     }
     if include_fut_oi:
         row["fut_oi_delta_15m"] = None
@@ -227,9 +240,17 @@ def default_radar_row(
         {
             "er_13": 0.0,
             "adx14": 0.0,
+            "adx_min": 0.0,
             "atr14": 0.0,
+            "atr_pct": None,
             "bars_count": 0,
+            "has_open_pos": False,
+            "open_pos_side": None,
+            "trades_today": 0,
+            "max_trades_day": 0,
             "gate_proximity": gate_proximity,
+            "status_priority": 4,
+            "is_armed": False,
         }
     )
     return row

@@ -31,7 +31,6 @@
           <kbd class="kbd">⌘K</kbd>
         </button>
         <div class="status-pills">
-          <span class="pill pill-muted" id="lossCapPill" title="Daily Account Loss Cap Usage">Loss Cap: —</span>
           <span class="pill pill-muted" id="feedPill">Feed: Standby</span>
           <span class="pill pill-red hidden" id="feedHealthAlertPill" style="cursor:pointer" title="Click to inspect System Health &amp; Daemon Logs"></span>
         </div>
@@ -48,7 +47,7 @@
         <button class="tab-btn active" data-tab="live" role="tab">Live Desk <span class="tab-badge hidden" id="badgeLive">0</span></button>
         <button class="tab-btn" data-tab="trades" role="tab">Trades</button>
         <button class="tab-btn" data-tab="analytics" role="tab">Analytics</button>
-        <button class="tab-btn" data-tab="shadow" role="tab">Shadow Lab <span class="tab-badge hidden" id="badgeShadow">0</span></button>
+        <button class="tab-btn" data-tab="shadow" role="tab">Shadow Lab</button>
         <button class="tab-btn" data-tab="actions" role="tab">Action Plan <span class="tab-badge tab-badge-alert hidden" id="badgeActions">0</span></button>
         <button class="tab-btn" data-tab="settings" role="tab">Settings &amp; Logs</button>
         <div class="tabbar-spacer"></div>
@@ -66,12 +65,6 @@
     <button class="btn btn-amber" id="btnBannerRestart">Restart Now</button>
   </div>
 
-  <div class="filter-alert-bar hidden" id="filterAlertBanner" role="button" tabindex="0" title="Click to jump directly to this filter card">
-    <span class="filter-alert-dot"></span>
-    <span class="filter-alert-pill" id="filterAlertPill">FILTER</span>
-    <span class="filter-alert-text" id="filterAlertText"></span>
-    <span class="filter-alert-cta">Jump to Card &rarr;</span>
-  </div>
 
   <div class="quant-brief-bar hidden" id="quantBriefBanner" role="button" tabindex="0" title="Click to read the nightly Quant Brief">
     <span class="quant-brief-dot"></span>
@@ -138,17 +131,12 @@
               <span class="rail-pnl-big muted" id="kpiOpenPnl">₹0</span>
               <span class="rail-count-pill" id="kpiOpenCount">0 Open</span>
             </div>
-            <div class="rail-sub" id="kpiOpenSub">Shadow: 0</div>
+            <div class="rail-sub" id="kpiOpenSub">Open Risk: ₹0</div>
           </div>
           <div class="rail-tile">
             <div class="kpi-label">Daily Loss Buffer</div>
             <div class="rail-val pos" id="kpiLossBuf">—</div>
             <div class="rail-sub" id="kpiLossBufSub">Loading cap…</div>
-          </div>
-          <div class="rail-tile">
-            <div class="kpi-label">Session Pool Split</div>
-            <div class="rail-val" id="kpiPoolSplit">—</div>
-            <div class="rail-sub" id="kpiPoolSplitSub">Crude · NatGas · NSE</div>
           </div>
         </div>
       </div>
@@ -190,59 +178,12 @@
         </div>
       </div>
 
-      <!-- Today's Trades (1 Consolidated Row Per Trade — Entry to Exit, Gross/Fees/Net, Net R, Peak/Low, Giveback, Capture & Exit) -->
-      <div class="card section-card">
-        <div class="card-head">
-          <div>
-            <h2>Today's Trades</h2>
-            <p class="card-desc">Entry-to-exit fills, Gross/Fees/Net P&amp;L, Net R, Peak/Low (R &amp; ₹), Giveback (R &amp; ₹), Capture %, and exit reason. Click any row for full breakdown.</p>
-          </div>
-          <div class="filter-actions">
-            <div class="seg-group" id="orderLaneFilter">
-              <button class="seg-btn active" data-olane="ALL">All Lanes</button>
-              <button class="seg-btn" data-olane="MCX_CRUDE">Crude</button>
-              <button class="seg-btn" data-olane="MCX_NATGAS">NatGas</button>
-              <button class="seg-btn" data-olane="NSE_STOCKS">NSE</button>
-            </div>
-            <div class="seg-group" id="orderTapeFilter">
-              <button class="seg-btn active" data-ofilt="ALL">All</button>
-              <button class="seg-btn" data-ofilt="WINS">Winners</button>
-              <button class="seg-btn" data-ofilt="LOSSES">Losers</button>
-            </div>
-            <button class="btn btn-ghost btn-sm" id="btnRefreshOrders">Refresh</button>
-          </div>
-        </div>
-        <div class="table-wrap scroll-y">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Time (In → Out)</th>
-                <th>Contract</th>
-                <th class="num">Lots</th>
-                <th class="num">Entry → Exit</th>
-                <th class="num">Gross</th>
-                <th class="num">Fees</th>
-                <th class="num">Net P&amp;L</th>
-                <th class="num">Net R</th>
-                <th class="num">Peak / Low</th>
-                <th class="num">Giveback</th>
-                <th class="num">Capture</th>
-                <th>Exit / Status</th>
-              </tr>
-            </thead>
-            <tbody id="ordersBody">
-              <tr><td colspan="12" class="empty-cell">No trades logged today.</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <!-- Market Radar (Full Microstructure Telemetry with Layman Tooltips) -->
+      <!-- Real-Time Market Radar (Zero-Lag Upstox V3 Tick & L2 Orderbook Telemetry) -->
       <div class="card section-card">
         <div class="card-head">
           <div>
             <h2>Market Radar</h2>
-            <p class="card-desc">Hover any column header for a plain-English explanation. Symbols outside their active market window dim automatically. Click any row to view its trades.</p>
+            <p class="card-desc">Real-time tick &amp; L2 orderbook feed sorted by actionability (In Trade &rarr; Ready &rarr; Watching &rarr; Blocked). Zero-lag flow, tape delta, and 1m/5m impulse. Click any row to view its trades.</p>
           </div>
           <span class="pill pill-muted" id="radarCountPill">10 symbols</span>
         </div>
@@ -251,17 +192,15 @@
             <thead>
               <tr>
                 <th>Symbol</th>
-                <th>Lane</th>
-                <th class="num">Price</th>
-                <th class="num">Chg %</th>
-                <th><span class="th-tip" tabindex="0">EMA<span class="th-tip-box"><strong>Trend Direction</strong>Short-term price direction. Bullish means price is trending up; Bearish means trending down.</span></span></th>
-                <th><span class="th-tip" tabindex="0">VWAP<span class="th-tip-box"><strong>Fair Average Price</strong>Today's volume-weighted average price. Above = buyers in control; Below = sellers in control.</span></span></th>
-                <th class="num"><span class="th-tip th-tip-right" tabindex="0">OFI Z<span class="th-tip-box"><strong>Live Buying vs. Selling Push</strong>Measures real-time order-book pressure. Above +1.5 = strong buyer push; below -1.5 = strong seller push.</span></span></th>
-                <th class="num"><span class="th-tip th-tip-right" tabindex="0">ER<span class="th-tip-box"><strong>Move Cleanliness (0 to 1)</strong>Shows if price is moving smoothly or chopping sideways. Above 0.28 = clean trend; near 0 = noisy chop.</span></span></th>
-                <th class="num"><span class="th-tip th-tip-right" tabindex="0">RS %<span class="th-tip-box"><strong>Strength vs. Nifty 50</strong>How much stronger (+) or weaker (-) a stock is compared to Nifty today. Positive = market leader.</span></span></th>
-                <th class="num"><span class="th-tip th-tip-right" tabindex="0">ADX<span class="th-tip-box"><strong>Trend Strength</strong>How strong the current move is (not direction). Below 15 = flat; above 20 = strong move; above 38 = stretched.</span></span></th>
-                <th class="num"><span class="th-tip th-tip-right" tabindex="0">ATR<span class="th-tip-box"><strong>5-Min Price Swing</strong>Average price movement per 5-minute candle in rupees. Higher = faster moving instrument.</span></span></th>
-                <th><span class="th-tip th-tip-right" tabindex="0">Status<span class="th-tip-box"><strong>Entry Readiness</strong>Whether the symbol is lined up for an entry, waiting on a filter, or outside its trading window.</span></span></th>
+                <th class="num">Price / Chg</th>
+                <th><span class="th-tip" tabindex="0">Live Flow<span class="th-tip-box"><strong>Zero-Lag Microstructure Consensus</strong>Combines live OFI Z, 15s aggressor tape delta, L3 bid/ask book ratio, and 1m price impulse (&minus;4 to +4). No lagging EMA or VWAP.</span></span></th>
+                <th class="num"><span class="th-tip th-tip-right" tabindex="0">1m / 5m &Delta;<span class="th-tip-box"><strong>Real-Time Price Impulse</strong>Exact price velocity over the last 60 seconds (top) and 5 minutes (bottom) from live tick history.</span></span></th>
+                <th class="num"><span class="th-tip th-tip-right" tabindex="0">Tape &Delta;<span class="th-tip-box"><strong>Aggressor Volume (15s / 60s)</strong>Net buyer-initiated minus seller-initiated volume hitting the ask vs. bid right now.</span></span></th>
+                <th class="num"><span class="th-tip th-tip-right" tabindex="0">OFI / L3 Book<span class="th-tip-box"><strong>Orderbook Imbalance &amp; Depth</strong>Cont-Kukanov-Stoikov OFI Z-score (top) and Top-3 Bid/Ask qty ratio (bottom; &gt;1.25x = bid stacked, &lt;0.80x = ask stacked).</span></span></th>
+                <th class="num"><span class="th-tip th-tip-right" tabindex="0">Futures OI<span class="th-tip-box"><strong>Live Positioning Regime</strong>4-quadrant futures OI buildup/unwinding plus 5-minute live OI delta.</span></span></th>
+                <th class="num"><span class="th-tip th-tip-right" tabindex="0">Vol / Spread<span class="th-tip-box"><strong>Participation &amp; Liquidity</strong>Relative volume ratio (top; &ge;1.2x strong, &lt;0.6x dead) and live L1 bid&ndash;ask spread in bps (bottom).</span></span></th>
+                <th class="num"><span class="th-tip th-tip-right" tabindex="0">Range / RS<span class="th-tip-box"><strong>Session Position &amp; Relative Strength</strong>Where live LTP sits in today's low&ndash;high range (0&ndash;100%) plus NSE stock strength vs. Nifty 50.</span></span></th>
+                <th><span class="th-tip th-tip-right" tabindex="0">Gate Status<span class="th-tip-box"><strong>Live Desk Gate Status</strong>Active trade, ready direction, extension/volume/trend block, cooldown, daily cap, lane lock, or session window.</span></span></th>
               </tr>
             </thead>
             <tbody id="radarBody"></tbody>
@@ -449,43 +388,9 @@
     </section>
 
     <!-- =================================================================== -->
-    <!-- TAB 3: ANALYTICS (LIVE READINESS & BREAKDOWNS)                      -->
+    <!-- TAB 3: ANALYTICS (EDGE EXPLORER BREAKDOWNS)                         -->
     <!-- =================================================================== -->
     <section class="tab-panel" id="tab-analytics">
-      <div class="card section-card shadow-guide-card">
-        <button type="button" class="shadow-guide-toggle" id="gonogoToggle" aria-expanded="false">
-          <span class="shadow-guide-toggle-title">Live-Readiness Checklist (Go / No-Go) — Min 50 trades per lane</span>
-          <span class="shadow-guide-chevron" id="gonogoChevron">▾</span>
-        </button>
-        <div class="shadow-guide-body hidden" id="gonogoBodyWrap">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 12px">
-            <p class="card-desc" style="margin:0">Every lane is graded against 5 promotion gates once it reaches 50 trades: 50+ trades, Profit Factor &ge; 1.35, Win% &ge; 42%, Expectancy &ge; +0.15R, Fee Drag &le; 15%. Verdicts appear only after 50 trades. Click any lane row to filter Edge Explorer below.</p>
-            <div class="seg-group" id="gonogoVersionFilter">
-              <button class="seg-btn active" data-gver="CURRENT">{{ strategy_version }} Only</button>
-              <button class="seg-btn" data-gver="ALL">All Versions</button>
-            </div>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Lane</th>
-                  <th>Verdict</th>
-                  <th class="num">Trades</th>
-                  <th class="num">Win %</th>
-                  <th class="num">Profit Factor</th>
-                  <th class="num">Expectancy R</th>
-                  <th class="num">Fee Drag</th>
-                  <th class="num">Max DD</th>
-                  <th class="num">Net P&amp;L</th>
-                  <th>What's Missing</th>
-                </tr>
-              </thead>
-              <tbody id="gonogoBody"></tbody>
-            </table>
-          </div>
-        </div>
-      </div>
 
       <div class="card section-card">
         <div class="card-head">
@@ -587,37 +492,9 @@
         </div>
       </div>
 
-      <!-- Collapsible Mode Guide & How-To Reference (Collapsed by Default) -->
-      <div class="card section-card shadow-guide-card">
-        <button type="button" class="shadow-guide-toggle" id="shadowGuideToggle" aria-expanded="false">
-          <span class="shadow-guide-toggle-title">Reading Guide — LIVE · SHADOW · RISK &amp; Paired Replay</span>
-          <span class="shadow-guide-chevron" id="shadowGuideChevron">▾</span>
-        </button>
-        <div class="shadow-guide-body hidden" id="shadowGuideBody">
-          <div class="shadow-guide-grid">
-            <div class="mode-def-card">
-              <div class="mode-def-head"><span class="pill pill-blue">LIVE</span><strong>Actively Blocking Entries</strong></div>
-              <p>Prevents weak setups from entering your paper desk. Every blocked setup is still tracked in the background so you can verify whether it saved money or blocked a winner.</p>
-            </div>
-            <div class="mode-def-card">
-              <div class="mode-def-head"><span class="pill pill-amber">SHADOW</span><strong>Observing Only (Not Blocking)</strong></div>
-              <p>Lets trades enter normally while tagging them for measurement. Use this to collect evidence on a new rule before turning it LIVE.</p>
-            </div>
-            <div class="mode-def-card">
-              <div class="mode-def-head"><span class="pill pill-red">RISK</span><strong>Hard Safety Guardrail</strong></div>
-              <p>Account and lane risk caps (daily loss cap, max concurrent positions, cooldowns, spread limits). Always enforced to protect capital and never downgraded to shadow.</p>
-            </div>
-          </div>
-          <div class="shadow-guide-foot">
-            <span><strong>Paired Exit Replay:</strong> Compares exit rules on the exact same completed trades (zero sample bias).</span>
-            <span><strong>Blocked P&amp;L &lt; 0:</strong> Filter saved capital (keep LIVE).</span>
-            <span><strong>Blocked P&amp;L &gt; 0:</strong> Filter blocked winners (consider switching to SHADOW).</span>
-          </div>
-        </div>
-      </div>
 
-      <!-- 4-KPI Shadow Verdict Strip -->
-      <div class="kpi-grid-4" id="shadowKpiGrid"></div>
+      <!-- 2-KPI Shadow Verdict Strip -->
+      <div class="kpi-grid-2" id="shadowKpiGrid"></div>
 
       <!-- Pillar 1: Alternative Exit Rules (True Paired Comparison) -->
       <div class="card section-card">
@@ -672,33 +549,7 @@
         </div>
       </div>
 
-      <!-- Pillar 3: Parallel Test Strategies & Active Test Positions (Full-Width Stacked) -->
-      <div class="card section-card">
-        <div class="card-head">
-          <div>
-            <h2>Active Ghost Trackers</h2>
-            <p class="card-desc">Blocked-filter ghost positions currently tracking live option bids.</p>
-          </div>
-          <span class="pill pill-muted" id="openShadowsPill">0 open</span>
-        </div>
-        <div class="table-wrap scroll-y">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Test / Filter</th>
-                <th>Contract</th>
-                <th class="num">Entry</th>
-                <th class="num">Live Bid</th>
-                <th class="num">Floor</th>
-                <th class="num">Live P&amp;L</th>
-                <th class="num">Peak / Low</th>
-                <th>Stage</th>
-              </tr>
-            </thead>
-            <tbody id="openShadowsBody"></tbody>
-          </table>
-        </div>
-      </div>
+
     </section>
 
     <!-- =================================================================== -->
@@ -738,39 +589,6 @@
         </div>
       </div>
 
-      <!-- 2-Week Shadow Comparison Card (Live vs. Gear 1 vs. Gear 2) -->
-      <div class="card section-card" id="shadowRaceCard">
-        <div class="card-head">
-          <div>
-            <h2>2-Week Shadow Comparison — Live {{ strategy_version }} vs. Gear 1 vs. Gear 2</h2>
-            <p class="card-desc">Daily EOD &amp; 2-week paired exit replay on identical trades. Live {{ strategy_version }} stays untouched while Gear 1 and Gear 2 run in shadow.</p>
-          </div>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <span class="pill pill-blue" id="shadowRaceWindowPill">Day 1 / 14 · 2026-12-22 → 2027-01-05</span>
-            <span class="pill pill-muted" id="shadowRaceLeaderPill">Awaiting paired trades</span>
-          </div>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Variant</th>
-                <th class="num">Today Trades</th>
-                <th class="num">Today Net</th>
-                <th class="num">Today vs Live</th>
-                <th class="num">2W Trades</th>
-                <th class="num">2W Win %</th>
-                <th class="num">2W Net P&amp;L</th>
-                <th class="num">2W Avg</th>
-                <th class="num">2W vs Live</th>
-              </tr>
-            </thead>
-            <tbody id="shadowRaceBody">
-              <tr><td colspan="9" class="empty-cell">No paired shadow trades in the 2-week window yet.</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
 
       <!-- Priority Decision Cards -->
       <div class="card section-card">
@@ -789,13 +607,12 @@
     </section>
 
     <!-- =================================================================== -->
-    <!-- TAB 6: SETTINGS & LOGS (PARAMETERS, SKIPPED SETUPS, HEALTH)         -->
+    <!-- TAB 6: SETTINGS & LOGS (PARAMETERS, CHECKPOINTS & HEALTH)           -->
     <!-- =================================================================== -->
     <section class="tab-panel" id="tab-settings">
       <div class="settings-bar">
         <div class="seg-group" id="settingsSubTabs">
           <button class="seg-btn active" data-sub="params">Parameters (trading_params.py)</button>
-          <button class="seg-btn" data-sub="skipped">Skipped Setups Log</button>
           <button class="seg-btn" data-sub="ops">Checkpoints &amp; System Logs</button>
         </div>
       </div>
@@ -865,114 +682,6 @@
         </div>
       </div>
 
-      <!-- Sub-panel 6B: Skipped Setups Log (Upgraded with Instant Presets) -->
-      <div class="settings-subpanel" id="sub-skipped">
-        <div class="card cmd-filter-shell">
-          <div class="cmd-filter-row">
-            <div class="filter-cluster">
-              <span class="cluster-lbl">Session</span>
-              <div class="seg-group" id="gateDatePills">
-                <button class="seg-btn active" data-gdate="">Latest</button>
-              </div>
-            </div>
-            <div class="filter-cluster">
-              <span class="cluster-lbl">Outcome</span>
-              <div class="seg-group" id="gateStatusPills">
-                <button class="seg-btn active" data-gstatus="ALL">All</button>
-                <button class="seg-btn" data-gstatus="BLOCKED">Blocked Only</button>
-                <button class="seg-btn" data-gstatus="REJECTED_RISK">Risk Blocked</button>
-                <button class="seg-btn" data-gstatus="REJECTED_ELIGIBILITY">Filter Skipped</button>
-                <button class="seg-btn" data-gstatus="NO_SIGNAL">No Signal</button>
-                <button class="seg-btn" data-gstatus="SIGNAL_QUEUED">Queued</button>
-              </div>
-            </div>
-            <div class="search-box-wrap">
-              <input type="text" id="gateSearch" class="input input-search" placeholder="Search symbol or rule…" />
-            </div>
-          </div>
-        </div>
-
-        <div class="split-grid-2">
-          <div class="card section-card">
-            <div class="card-head">
-              <div>
-                <h2>Top Skip &amp; Block Reasons</h2>
-                <p class="card-desc">Ranked count and share of rules blocking setups (excludes passed signals).</p>
-              </div>
-              <div class="filter-actions">
-                <div class="seg-group" id="gateFunnelScope">
-                  <button class="seg-btn active" data-fscope="BLOCKED">Blocked Only</button>
-                  <button class="seg-btn" data-fscope="ALL">All Skips</button>
-                </div>
-                <span class="pill pill-muted" id="gateTotalPill">0 events</span>
-              </div>
-            </div>
-            <div class="table-wrap scroll-y">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Rank</th>
-                    <th>Rule / Reason</th>
-                    <th class="num">Count</th>
-                    <th class="num">Share</th>
-                  </tr>
-                </thead>
-                <tbody id="gateFunnelBody"></tbody>
-              </table>
-            </div>
-          </div>
-
-          <div class="card section-card">
-            <div class="card-head">
-              <div>
-                <h2>Most Blocked Symbols</h2>
-                <p class="card-desc">Instruments hitting blocks most often and their top blocking rule. Click any row to filter the audit trail below.</p>
-              </div>
-            </div>
-            <div class="table-wrap scroll-y">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Symbol</th>
-                    <th class="num">Blocks</th>
-                    <th>Top Rule</th>
-                    <th class="num">Count</th>
-                  </tr>
-                </thead>
-                <tbody id="symbolBlockBody"></tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-
-        <div class="card section-card">
-          <div class="card-head">
-            <div>
-              <h2>Decision Audit Trail</h2>
-              <p class="card-desc">Chronological log of evaluated 5m bars and why setups were queued or skipped. Click any rule or symbol above to filter.</p>
-            </div>
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-              <span class="pill pill-blue hidden" id="gateReasonFilterPill" style="cursor:pointer" title="Click to clear rule filter"></span>
-              <span class="pill pill-blue hidden" id="gateSymbolFilterPill" style="cursor:pointer" title="Click to clear symbol filter"></span>
-            </div>
-          </div>
-          <div class="table-wrap scroll-y-lg">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Time</th>
-                  <th>Lane</th>
-                  <th>Symbol</th>
-                  <th>Outcome</th>
-                  <th>Rule / Reason</th>
-                  <th>Detail</th>
-                </tr>
-              </thead>
-              <tbody id="gateLogBody"></tbody>
-            </table>
-          </div>
-        </div>
-      </div>
 
       <!-- Sub-panel 6C: Checkpoints & System Health -->
       <div class="settings-subpanel" id="sub-ops">

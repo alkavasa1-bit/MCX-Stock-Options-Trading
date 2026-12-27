@@ -650,26 +650,51 @@ class ExpansionDaemon:
         ltp: float,
         now_ist: datetime,
         market_closed: bool,
-    ) -> str:
+        *,
+        open_pos_side: Optional[str] = None,
+        lane_info: Optional[Dict[str, Any]] = None,
+        sym_trades_today: int = 0,
+        vwap_dist_atr: Optional[float] = None,
+    ) -> Tuple[str, int]:
         if market_closed:
-            return "Market closed"
+            return "Market closed", 4
+        if open_pos_side:
+            return f"In trade ({open_pos_side})", 0
         hm = clock.hhmm(now_ist)
         e_start, e_end = clock.effective_entry_window(prof, now_ist)
         if hm < e_start or hm > e_end:
-            return "Outside window"
+            return "Outside window", 4
+        if lane_info:
+            if lane_info.get("manual_paused"):
+                return "Lane paused", 3
+            lock_rsn = lane_info.get("lock_reason")
+            if lock_rsn:
+                return f"Lane locked ({lock_rsn})", 3
         if prof.exchange == "MCX_FO" and clock.is_eia_blackout(sym, now_ist):
-            return "EIA blackout"
+            return "EIA blackout", 3
         if prof.exchange == "NSE_FO" and self.resolver.is_in_fo_ban(sym):
-            return "F&O ban"
+            return "F&O ban", 3
+        if prof.max_trades_per_symbol_day > 0 and sym_trades_today >= prof.max_trades_per_symbol_day:
+            return f"Daily cap ({sym_trades_today}/{prof.max_trades_per_symbol_day})", 3
+        cd_until = self.risk._symbol_cooldown_until.get(sym)
+        if cd_until is not None and now_ist < cd_until:
+            rem_min = max(1, int(((cd_until - now_ist).total_seconds() + 59) // 60))
+            return f"Cooldown ({rem_min}m)", 3
         if snap.bars_count < 15 or snap.atr14 <= 0:
-            return "Warming up"
+            return "Warming up", 4
+        max_vwap_atr = float(getattr(cfg, "MAX_ENTRY_VWAP_DIST_ATR", 2.25))
+        if vwap_dist_atr is not None and abs(vwap_dist_atr) > max_vwap_atr:
+            return f"Extended ({vwap_dist_atr:+.1f} ATR)", 2
+        min_vol = float(getattr(prof, "min_vol_ratio", 0.60))
+        if snap.vol_ratio < min_vol:
+            return f"Low vol ({snap.vol_ratio:.2f}x)", 2
         if snap.adx14 < prof.adx_min:
-            return f"Low trend ({snap.adx14:.0f}/{prof.adx_min:.0f})"
+            return f"Low trend ({snap.adx14:.0f}/{prof.adx_min:.0f})", 2
         if snap.ema_fast > snap.ema_slow and ltp > snap.vwap:
-            return "Ready (bullish)"
+            return "Ready (bullish)", 1
         if snap.ema_fast < snap.ema_slow and ltp < snap.vwap:
-            return "Ready (bearish)"
-        return "Watching setup"
+            return "Ready (bearish)", 1
+        return "Watching setup", 2
 
     def _build_dashboard_state_unlocked(self) -> Dict[str, Any]:
         now_ist = clock.now_ist()
@@ -820,6 +845,56 @@ class ExpansionDaemon:
                 }
             )
 
+        open_by_lane = {
+            "MCX_CRUDE": sum(
+                1
+                for p in self.positions.open_positions.values()
+                if p.lane == m.Lane.MCX_CRUDE
+            ),
+            "MCX_NATGAS": sum(
+                1
+                for p in self.positions.open_positions.values()
+                if p.lane == m.Lane.MCX_NATGAS
+            ),
+            "NSE_STOCKS": sum(
+                1
+                for p in self.positions.open_positions.values()
+                if p.lane == m.Lane.NSE_STOCKS
+            ),
+        }
+        lane_status = {
+            "MCX_CRUDE": self.risk.lane_status(
+                m.Lane.MCX_CRUDE,
+                cfg.PROFILES["CRUDEOIL"],
+                now=now_ist,
+                open_count=open_by_lane["MCX_CRUDE"],
+                is_holiday=self.resolver.is_exchange_holiday(
+                    now_ist.date(), cfg.PROFILES["CRUDEOIL"].exchange
+                ),
+            ),
+            "MCX_NATGAS": self.risk.lane_status(
+                m.Lane.MCX_NATGAS,
+                cfg.PROFILES["NATGASMINI"],
+                now=now_ist,
+                open_count=open_by_lane["MCX_NATGAS"],
+                is_holiday=self.resolver.is_exchange_holiday(
+                    now_ist.date(), cfg.PROFILES["NATGASMINI"].exchange
+                ),
+            ),
+            "NSE_STOCKS": self.risk.lane_status(
+                m.Lane.NSE_STOCKS,
+                cfg.PROFILES["NSE_STOCK"],
+                now=now_ist,
+                open_count=open_by_lane["NSE_STOCKS"],
+                is_holiday=self.resolver.is_exchange_holiday(
+                    now_ist.date(), cfg.PROFILES["NSE_STOCK"].exchange
+                ),
+            ),
+        }
+        open_by_sym = {
+            p.symbol: p for p in self.positions.open_positions.values()
+        }
+
         market_closed = not (
             is_trading_day(now_ist, self.resolver)
             and is_any_market_open(now_ist)
@@ -918,8 +993,126 @@ class ExpansionDaemon:
                     if fkey_sym
                     else umicro
                 )
-                gate_prox = self._compute_gate_proximity(
-                    prof, sym, snap, ltp, now_ist, market_closed
+                open_pos = open_by_sym.get(sym)
+                open_pos_side = open_pos.contract.side.value if open_pos else None
+                sym_trades_today = int(self.risk._symbol_trades_today.get(sym, 0)) + (
+                    1 if open_pos else 0
+                )
+                vwap_dist_atr = (
+                    round((ltp - snap.vwap) / snap.atr14, 2)
+                    if (not market_closed and ltp > 0 and snap.vwap > 0 and snap.atr14 > 0)
+                    else None
+                )
+                atr_pct = (
+                    round((snap.atr14 / ltp) * 100.0, 2)
+                    if (not market_closed and ltp > 0 and snap.atr14 > 0)
+                    else None
+                )
+                s_hi, s_lo = (
+                    (0.0, 0.0)
+                    if market_closed
+                    else self.md.session_high_low(ukey, prof.signal_timeframe_min)
+                )
+                day_range_pos = (
+                    round(max(0.0, min(100.0, ((ltp - s_lo) / (s_hi - s_lo)) * 100.0)), 1)
+                    if (not market_closed and s_hi > s_lo > 0 and ltp > 0)
+                    else None
+                )
+                vol_ratio = (
+                    round(snap.vol_ratio, 2)
+                    if (not market_closed and snap.bars_count >= 2)
+                    else None
+                )
+                ofi_ready = False if market_closed else bool(umicro.ofi_ready)
+                q_u = self.md.latest_quote(ukey)
+                p_1m = (
+                    None
+                    if market_closed
+                    else self.md.price_ago(ukey, 60.0, now=now_ist)
+                )
+                p_5m = (
+                    None
+                    if market_closed
+                    else self.md.price_ago(ukey, 300.0, now=now_ist)
+                )
+                mom_1m_pct = (
+                    round(((ltp - p_1m) / p_1m) * 100.0, 2)
+                    if (p_1m is not None and p_1m > 0 and ltp > 0)
+                    else None
+                )
+                mom_5m_pct = (
+                    round(((ltp - p_5m) / p_5m) * 100.0, 2)
+                    if (p_5m is not None and p_5m > 0 and ltp > 0)
+                    else None
+                )
+                spread_bps = (
+                    round(((q_u.ask - q_u.bid) / ltp) * 10000.0, 1)
+                    if (
+                        not market_closed
+                        and q_u is not None
+                        and q_u.bid > 0
+                        and q_u.ask > q_u.bid
+                        and ltp > 0
+                    )
+                    else None
+                )
+                tick_age_s = (
+                    round(max(0.0, (now_ist - q_u.ts).total_seconds()), 1)
+                    if (not market_closed and q_u is not None and q_u.ts is not None)
+                    else None
+                )
+                has_depth = bool(
+                    not market_closed
+                    and q_u is not None
+                    and q_u.bid_depth
+                    and q_u.ask_depth
+                )
+                book_l3 = (
+                    round(umicro.top3_flow_ratio, 2) if has_depth else 1.0
+                )
+                tbq_tsq = (
+                    round(umicro.tbq_tsq_ratio, 2)
+                    if (not market_closed and umicro.ticks_seen > 0)
+                    else 1.0
+                )
+                tape_15s = 0.0 if market_closed else round(umicro.tape_delta_15s, 0)
+                rt_score = 0
+                if not market_closed:
+                    if ofi_ready and umicro.ofi_z >= 0.75:
+                        rt_score += 1
+                    elif ofi_ready and umicro.ofi_z <= -0.75:
+                        rt_score -= 1
+                    if umicro.ticks_seen >= 3 and tape_15s > 0:
+                        rt_score += 1
+                    elif umicro.ticks_seen >= 3 and tape_15s < 0:
+                        rt_score -= 1
+                    if has_depth and book_l3 >= 1.25:
+                        rt_score += 1
+                    elif has_depth and book_l3 <= 0.80:
+                        rt_score -= 1
+                    if mom_1m_pct is not None and mom_1m_pct >= 0.05:
+                        rt_score += 1
+                    elif mom_1m_pct is not None and mom_1m_pct <= -0.05:
+                        rt_score -= 1
+                if market_closed or (umicro.ticks_seen < 2 and mom_1m_pct is None):
+                    rt_bias = "QUIET"
+                elif rt_score >= 2:
+                    rt_bias = "BUY_FLOW"
+                elif rt_score <= -2:
+                    rt_bias = "SELL_FLOW"
+                else:
+                    rt_bias = "MIXED"
+                gate_prox, status_priority = self._compute_gate_proximity(
+                    prof,
+                    sym,
+                    snap,
+                    ltp,
+                    now_ist,
+                    market_closed,
+                    open_pos_side=open_pos_side,
+                    lane_info=lane_status.get(lane_val),
+                    sym_trades_today=sym_trades_today,
+                    vwap_dist_atr=vwap_dist_atr,
                 )
                 row = {
                     "symbol": sym,
@@ -933,14 +1126,27 @@ class ExpansionDaemon:
                     "atp": 0.0 if market_closed else round(umicro.atp, 2),
                     "vwap_bias": vwap_bias,
                     "ema_bias": ema_bias,
+                    "vwap_dist_atr": vwap_dist_atr,
+                    "day_range_pos": day_range_pos,
+                    "vol_ratio": vol_ratio,
                     "rs_vs_nifty_pct": round(rs_pct, 2) if rs_pct is not None else None,
                     "ofi_z": 0.0 if market_closed else round(umicro.ofi_z, 2),
+                    "ofi_ready": ofi_ready,
                     "micro_skew": 0.0
                     if market_closed
                     else round(umicro.micro_skew_avg, 2),
+                    "tape_delta_15s": tape_15s,
                     "tape_delta_60s": 0.0
                     if market_closed
                     else round(umicro.tape_delta_60s, 0),
+                    "book_l3_ratio": book_l3,
+                    "tbq_tsq_ratio": tbq_tsq,
+                    "spread_bps": spread_bps,
+                    "tick_age_s": tick_age_s,
+                    "mom_1m_pct": mom_1m_pct,
+                    "mom_5m_pct": mom_5m_pct,
+                    "rt_bias": rt_bias,
+                    "rt_score": rt_score,
                     "oi_delta_5m": None
                     if (market_closed or fmicro.oi_delta_5m is None)
                     else round(fmicro.oi_delta_5m, 0),
@@ -948,9 +1154,16 @@ class ExpansionDaemon:
                     "oi_regime": None if market_closed else fmicro.oi_regime,
                     "er_13": 0.0 if market_closed else round(snap.er_13, 2),
                     "adx14": 0.0 if market_closed else round(snap.adx14, 1),
+                    "adx_min": float(prof.adx_min),
                     "atr14": 0.0 if market_closed else round(snap.atr14, 2),
+                    "atr_pct": atr_pct,
                     "bars_count": 0 if market_closed else snap.bars_count,
+                    "has_open_pos": bool(open_pos is not None),
+                    "open_pos_side": open_pos_side,
+                    "trades_today": sym_trades_today,
+                    "max_trades_day": int(prof.max_trades_per_symbol_day),
                     "gate_proximity": gate_prox,
+                    "status_priority": status_priority,
                     "is_armed": bool(gate_prox.startswith("Ready")),
                 }
                 radar.append(row)
@@ -964,6 +1177,7 @@ class ExpansionDaemon:
                         "vwap": 0.0 if market_closed else round(snap.vwap, 2),
                         "ema_bias": ema_bias,
                     }
+            radar.sort(key=lambda r: int(r.get("status_priority", 4)))
         else:
             for prof_key, sym, lane_val in (
                 ("CRUDEOIL", "CRUDEOIL", m.Lane.MCX_CRUDE.value),
@@ -993,53 +1207,6 @@ class ExpansionDaemon:
             ),
             nifty_ticker,
         ]
-
-        open_by_lane = {
-            "MCX_CRUDE": sum(
-                1
-                for p in self.positions.open_positions.values()
-                if p.lane == m.Lane.MCX_CRUDE
-            ),
-            "MCX_NATGAS": sum(
-                1
-                for p in self.positions.open_positions.values()
-                if p.lane == m.Lane.MCX_NATGAS
-            ),
-            "NSE_STOCKS": sum(
-                1
-                for p in self.positions.open_positions.values()
-                if p.lane == m.Lane.NSE_STOCKS
-            ),
-        }
-        lane_status = {
-            "MCX_CRUDE": self.risk.lane_status(
-                m.Lane.MCX_CRUDE,
-                cfg.PROFILES["CRUDEOIL"],
-                now=now_ist,
-                open_count=open_by_lane["MCX_CRUDE"],
-                is_holiday=self.resolver.is_exchange_holiday(
-                    now_ist.date(), cfg.PROFILES["CRUDEOIL"].exchange
-                ),
-            ),
-            "MCX_NATGAS": self.risk.lane_status(
-                m.Lane.MCX_NATGAS,
-                cfg.PROFILES["NATGASMINI"],
-                now=now_ist,
-                open_count=open_by_lane["MCX_NATGAS"],
-                is_holiday=self.resolver.is_exchange_holiday(
-                    now_ist.date(), cfg.PROFILES["NATGASMINI"].exchange
-                ),
-            ),
-            "NSE_STOCKS": self.risk.lane_status(
-                m.Lane.NSE_STOCKS,
-                cfg.PROFILES["NSE_STOCK"],
-                now=now_ist,
-                open_count=open_by_lane["NSE_STOCKS"],
-                is_holiday=self.resolver.is_exchange_holiday(
-                    now_ist.date(), cfg.PROFILES["NSE_STOCK"].exchange
-                ),
-            ),
-        }
         tick_age = (
             round((now_ist - self.feed.last_tick_ts).total_seconds(), 1)
             if self.feed.last_tick_ts

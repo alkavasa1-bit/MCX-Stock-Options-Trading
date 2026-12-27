@@ -256,10 +256,42 @@ class TestStaticHygieneAndArchitecture(unittest.TestCase):
         nm = (ROOT / "NODE_MAP.md").read_text(encoding="utf-8")
         missing = [
             fp.relative_to(ROOT).as_posix()
-            for fp in (*_iter_prod_py_files(), *sorted((ROOT / "tests").glob("test_*.py")))
+            for fp in (*_iter_prod_py_files(), *sorted((ROOT / "tests").glob("*.py")))
             if f"`{fp.relative_to(ROOT).as_posix()}`" not in nm
         ]
         self.assertEqual(missing, [], f"Files missing from NODE_MAP.md: {missing}")
+
+        # Verify Section 4 documented local deps match actual AST imports for every prod module
+        local_roots = set(ALLOWED_IMPORTS.keys())
+        doc_deps: dict[str, set[str]] = {}
+        for m in re.finditer(r"^- \*\*`([^`]+\.py)`\*\* — deps: ([^\n]+)$", nm, re.M):
+            mod_path = m.group(1)
+            raw_deps = re.sub(r"\s*\([^)]*\)\s*$", "", m.group(2).strip())
+            if raw_deps == "none":
+                doc_deps[mod_path] = set()
+            else:
+                doc_deps[mod_path] = set(re.findall(r"`([^`]+)`", raw_deps))
+
+        dep_mismatches: list[str] = []
+        for fp in _iter_prod_py_files():
+            rel = fp.relative_to(ROOT).as_posix()
+            self.assertIn(rel, doc_deps, f"{rel} missing deps entry in NODE_MAP.md §4")
+            tree = ast.parse(fp.read_text(encoding="utf-8"), filename=rel)
+            actual: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.split(".")[0] in local_roots:
+                            actual.add(alias.name)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    parts = node.module.split(".")
+                    if parts[0] in local_roots:
+                        actual.add(".".join(parts[:2]) if len(parts) >= 2 else parts[0])
+            if actual != doc_deps[rel]:
+                dep_mismatches.append(
+                    f"{rel}: doc={sorted(doc_deps[rel])} actual={sorted(actual)}"
+                )
+        self.assertEqual(dep_mismatches, [], f"NODE_MAP.md §4 dep drift: {dep_mismatches}")
 
     def test_phase3_no_ofi_shield_armed_and_dumb_glass_js(self) -> None:
         offenders = []

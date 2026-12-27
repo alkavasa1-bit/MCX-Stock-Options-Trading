@@ -37,6 +37,7 @@ from core.io_utils import (
     build_state_snapshot_tail,
     default_radar_row,
     default_ticker_row,
+    read_jsonl,
     run_dashboard_server,
     spawn_detached_process,
 )
@@ -44,12 +45,13 @@ from core import models as m
 from dashboard.analytics import (
     empty_trade_stats,
     compute_breakdown_matrices,
+    compute_core_trade_metrics,
     compute_decision_advisor,
     compute_equity_and_drawdown,
-    compute_fee_drag_pct,
     compute_max_dd_pcts,
     compute_trade_giveback,
     FILTER_DISPLAY,
+    fmt_inr,
     compute_version_comparison,
     get_exit_variants_metadata,
     get_performance_summary,
@@ -150,19 +152,7 @@ def _read_jsonl_all(path: Path) -> List[Dict[str, Any]]:
         cached = _JSONL_ALL_CACHE.get(key)
         if cached is not None and cached[0] == sig:
             return [dict(r) for r in cached[1]]
-    out: List[Dict[str, Any]] = []
-    try:
-        raw_lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return []
-    for ln in raw_lines:
-        if not ln.strip():
-            continue
-        try:
-            out.append(json.loads(ln))
-        except Exception as exc:
-            _record_parse_error(path, exc)
-            continue
+    out = read_jsonl(path, on_error=_record_parse_error)
     with _JSONL_CACHE_LOCK:
         if len(_JSONL_ALL_CACHE) >= _JSONL_CACHE_MAX_ENTRIES and key not in _JSONL_ALL_CACHE:
             _JSONL_ALL_CACHE.pop(next(iter(_JSONL_ALL_CACHE)), None)
@@ -171,19 +161,7 @@ def _read_jsonl_all(path: Path) -> List[Dict[str, Any]]:
 
 
 def _read_jsonl_tail(path: Path, limit: int = 50) -> List[Dict[str, Any]]:
-    if not path.is_file():
-        return []
-    lines = path.read_text(encoding="utf-8").splitlines()[-limit:]
-    out: List[Dict[str, Any]] = []
-    for ln in reversed(lines):
-        if not ln.strip():
-            continue
-        try:
-            out.append(json.loads(ln))
-        except Exception as exc:
-            _record_parse_error(path, exc)
-            continue
-    return out
+    return read_jsonl(path, tail=limit, reverse=True, on_error=_record_parse_error)
 
 
 def _read_deduped_alerts_tail(
@@ -607,15 +585,10 @@ def _summarize_shadow(
         "censored": {},
         "tracking": {},
     }
-    for ln in path.read_text(encoding="utf-8").splitlines():
-        try:
-            rec = json.loads(ln)
-            if not _shadow_rec_matches(rec, lf, allowed_trade_ids, df):
-                continue
-            _accumulate_shadow_variants(rec.get("variants", {}), active_vids, buckets)
-        except Exception as exc:
-            _record_parse_error(path, exc)
+    for rec in read_jsonl(path, on_error=_record_parse_error):
+        if not _shadow_rec_matches(rec, lf, allowed_trade_ids, df):
             continue
+        _accumulate_shadow_variants(rec.get("variants", {}), active_vids, buckets)
     totals, paired_base = buckets["totals"], buckets["paired_base_totals"]
     counts, wins = buckets["counts"], buckets["wins"]
     censored, tracking = buckets["censored"], buckets["tracking"]
@@ -723,24 +696,16 @@ def _build_shadow_race_summary(
     cum_buckets = _empty_shadow_buckets()
     today_buckets = _empty_shadow_buckets()
 
-    if path.is_file():
-        for ln in path.read_text(encoding="utf-8").splitlines():
-            if not ln.strip():
-                continue
-            try:
-                rec = json.loads(ln)
-            except Exception as exc:
-                _record_parse_error(path, exc)
-                continue
-            if lf and lf != "ALL" and str(rec.get("lane", "")).upper() != lf:
-                continue
-            rec_dt = str(rec.get("exit_time") or rec.get("entry_time") or "")[:10]
-            if len(rec_dt) != 10 or not (start_date <= rec_dt <= end_date):
-                continue
-            variants = rec.get("variants", {}) or {}
-            _accumulate_shadow_variants(variants, race_vids, cum_buckets)
-            if rec_dt == today_date:
-                _accumulate_shadow_variants(variants, race_vids, today_buckets)
+    for rec in read_jsonl(path, on_error=_record_parse_error):
+        if lf and lf != "ALL" and str(rec.get("lane", "")).upper() != lf:
+            continue
+        rec_dt = str(rec.get("exit_time") or rec.get("entry_time") or "")[:10]
+        if len(rec_dt) != 10 or not (start_date <= rec_dt <= end_date):
+            continue
+        variants = rec.get("variants", {}) or {}
+        _accumulate_shadow_variants(variants, race_vids, cum_buckets)
+        if rec_dt == today_date:
+            _accumulate_shadow_variants(variants, race_vids, today_buckets)
 
     rows: List[Dict[str, Any]] = []
     for vid, label, rule_short, is_live in specs:
@@ -1477,14 +1442,6 @@ def _human_lane_py(code: str) -> str:
     return _LANE_SHORT_PY.get(code, str(code or "Unknown").replace("_", " "))
 
 
-def _fmt_inr_py(val: float, signed: bool = False) -> str:
-    n = round(float(val or 0.0))
-    abs_s = f"{abs(n):,}"
-    if n < 0:
-        return f"-₹{abs_s}"
-    return f"+₹{abs_s}" if (signed and n > 0) else f"₹{abs_s}"
-
-
 def _calc_trade_slice_stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     n = len(rows)
     if n == 0:
@@ -1518,16 +1475,22 @@ def _calc_trade_slice_stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
             avg_mae_r=0.0,
             edge_ratio=0.0,
         )
-    wins = 0
-    gross = 0.0
-    charges = 0.0
-    net = 0.0
-    sum_r = 0.0
+    core = compute_core_trade_metrics(rows)
+    chrono = core["ordered_rows"]
+    wins = core["wins"]
+    gross = core["gross_sum"]
+    charges = core["charges_sum"]
+    net = core["net_sum"]
+    sum_r = core["net_r_sum"]
+    gross_losses = core["gross_loss_inr"]
+    peak_inr = core["peak_inr"]
+    max_dd_inr = core["max_dd_inr"]
+    pf = core["pf"]
+    fee_drag = core["fee_drag_pct"]
+
     sum_1r = 0.0
     sum_mfe = 0.0
     sum_mae = 0.0
-    gross_wins = 0.0
-    gross_losses = 0.0
     slip_005_cost = 0.0
     slip_010_cost = 0.0
     nets: List[float] = []
@@ -1536,39 +1499,19 @@ def _calc_trade_slice_stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     worst_inr = 0.0
     worst_r = 0.0
     worst_sym = ""
-
-    # Sort chronologically for intraday equity curve & drawdown
-    chrono = sorted(
-        rows, key=lambda x: str(x.get("exit_ts") or x.get("entry_ts") or "")
-    )
-    cum_inr = 0.0
     cum_r = 0.0
-    peak_inr = 0.0
     peak_r = 0.0
-    max_dd_inr = 0.0
     max_dd_r = 0.0
-    win_gross_pnl = 0.0
 
     for t in chrono:
-        g = float(t.get("gross_pnl_inr", 0.0) or 0.0)
-        ch = float(t.get("charges_inr", 0.0) or 0.0)
         npnl = float(t.get("net_pnl_inr", 0.0) or 0.0)
         nr = float(t.get("net_r", 0.0) or 0.0)
         mfe = max(0.0, float(t.get("mfe_r", 0.0) or 0.0))
         mae = abs(float(t.get("mae_r", 0.0) or 0.0))
-        gross += g
-        charges += ch
-        net += npnl
-        sum_r += nr
         sum_mfe += mfe
         sum_mae += mae
         nets.append(npnl)
-        if npnl > 0:
-            wins += 1
-            gross_wins += npnl
-            win_gross_pnl += g if g > 0 else (npnl + ch)
-        elif npnl < 0:
-            gross_losses += abs(npnl)
+        if npnl < 0:
             neg_inr_sq.append(npnl * npnl)
             neg_r_sq.append(nr * nr)
             if npnl < worst_inr:
@@ -1576,11 +1519,8 @@ def _calc_trade_slice_stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
                 worst_r = nr
                 worst_sym = str(t.get("trading_symbol") or t.get("symbol") or "")
 
-        cum_inr += npnl
         cum_r += nr
-        peak_inr = max(peak_inr, cum_inr)
         peak_r = max(peak_r, cum_r)
-        max_dd_inr = max(max_dd_inr, peak_inr - cum_inr)
         max_dd_r = max(max_dd_r, peak_r - cum_r)
 
         r_pts = float(t.get("initial_opt_risk_pts", 0.0) or 0.0)
@@ -1597,12 +1537,6 @@ def _calc_trade_slice_stats(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     top4 = sum(nets[:top_k])
     rest = sum(nets[top_k:])
     exp_r = sum_r / n
-    pf = (
-        (gross_wins / gross_losses)
-        if gross_losses > 0
-        else (99.0 if gross_wins > 0 else 0.0)
-    )
-    fee_drag = compute_fee_drag_pct(charges, win_gross_pnl)
     dd_pcts = compute_max_dd_pcts(max_dd_inr)
     max_dd_pct_cap = dd_pcts["max_dd_pct_of_cap"]
     max_dd_pct_eq = dd_pcts["max_dd_pct_of_equity"]
@@ -2028,9 +1962,9 @@ def _build_brief_waterfall(
         {
             "label": "Statutory Charges & STT",
             "detail": (
-                f"{_fmt_inr_py(sess_stats['charges_inr'])} "
+                f"{fmt_inr(sess_stats['charges_inr'])} "
                 f"({sess_stats['fee_drag_pct']:.1f}% of gross) · avg "
-                f"{_fmt_inr_py(sess_stats['fee_per_trade_inr'])}/trade"
+                f"{fmt_inr(sess_stats['fee_per_trade_inr'])}/trade"
             ),
             "delta_inr": round(-sess_stats["charges_inr"], 2),
             "running_inr": sess_stats["net_pnl_inr"],
@@ -2040,7 +1974,7 @@ def _build_brief_waterfall(
             "label": "Reported Session Net",
             "detail": (
                 f"Exp {sess_stats['expectancy_r']:+.2f}R "
-                f"({_fmt_inr_py(sess_stats['breakeven_slip_inr'], True)}/t) · PF "
+                f"({fmt_inr(sess_stats['breakeven_slip_inr'], True)}/t) · PF "
                 f"{sess_stats['profit_factor']:.2f}"
             ),
             "delta_inr": None,
@@ -2128,26 +2062,26 @@ def _build_brief_posture(
             sess_stats["net_pnl_inr"] - top_leak["session_net_inr"], 2
         )
         one_big_thing = (
-            f"Session closed {_fmt_inr_py(sess_stats['net_pnl_inr'], True)} "
+            f"Session closed {fmt_inr(sess_stats['net_pnl_inr'], True)} "
             f"({sess_stats['win_rate_pct']:.1f}% WR, "
             f"PF {sess_stats['profit_factor']:.2f}) after "
-            f"{_fmt_inr_py(sess_stats['charges_inr'])} "
+            f"{fmt_inr(sess_stats['charges_inr'])} "
             f"({sess_stats['fee_drag_pct']:.1f}% of gross) in fees — "
-            f"core setups delivered {_fmt_inr_py(core_excl_leak, True)}, while "
+            f"core setups delivered {fmt_inr(core_excl_leak, True)}, while "
             f"{_human_setup_py(top_leak['setup_reason'])} · "
             f"{_human_lane_py(top_leak['lane'])} "
-            f"bled {_fmt_inr_py(top_leak['session_net_inr'], True)} "
+            f"bled {fmt_inr(top_leak['session_net_inr'], True)} "
             f"({top_leak['rolling_trades']}t cum "
-            f"{_fmt_inr_py(top_leak['rolling_net_inr'], True)})."
+            f"{fmt_inr(top_leak['rolling_net_inr'], True)})."
         )
     else:
         one_big_thing = (
-            f"Session closed {_fmt_inr_py(sess_stats['net_pnl_inr'], True)} "
+            f"Session closed {fmt_inr(sess_stats['net_pnl_inr'], True)} "
             f"({sess_stats['win_rate_pct']:.1f}% WR, "
             f"PF {sess_stats['profit_factor']:.2f}) after "
-            f"{_fmt_inr_py(sess_stats['charges_inr'])} "
+            f"{fmt_inr(sess_stats['charges_inr'])} "
             f"({sess_stats['fee_drag_pct']:.1f}% of gross) in fees, "
-            f"with Max DD {_fmt_inr_py(sess_stats['max_dd_inr'])} "
+            f"with Max DD {fmt_inr(sess_stats['max_dd_inr'])} "
             f"({sess_stats['max_dd_pct_of_cap']:.1f}% cap)."
         )
     posture_items: List[Dict[str, str]] = []
@@ -2172,7 +2106,7 @@ def _build_brief_posture(
                     f"{_human_setup_py(top_leak['setup_reason'])} "
                     f"({_human_lane_py(top_leak['lane'])}) is the #1 calibration "
                     "target: "
-                    f"{_fmt_inr_py(top_leak['rolling_net_inr'], True)} "
+                    f"{fmt_inr(top_leak['rolling_net_inr'], True)} "
                     f"({top_leak['rolling_win_rate_pct']:.0f}% WR over "
                     f"{top_leak['rolling_trades']}t)."
                 ),

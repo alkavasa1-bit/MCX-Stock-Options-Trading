@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import threading
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 import urllib.parse
 import urllib.request
 
@@ -151,6 +151,44 @@ def append_jsonl_locked(path: Path, record: Any, *, fsync: bool = False) -> Path
             if fsync:
                 os.fsync(fh.fileno())
     return target
+
+
+def read_jsonl(
+    path: Path,
+    *,
+    tail: Optional[int] = None,
+    reverse: bool = False,
+    dict_only: bool = False,
+    errors: str = "strict",
+    on_error: Optional[Callable[[Path, Exception], None]] = None,
+) -> List[Any]:
+    """Reads JSONL records from disk, skipping blank and malformed lines."""
+    target = Path(path)
+    if not target.is_file():
+        return []
+    try:
+        raw_lines = target.read_text(encoding="utf-8", errors=errors).splitlines()
+    except OSError:
+        return []
+    if tail is not None:
+        raw_lines = raw_lines[-tail:]
+    if reverse:
+        raw_lines = list(reversed(raw_lines))
+    out: List[Any] = []
+    for raw in raw_lines:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception as exc:
+            if on_error is not None:
+                on_error(target, exc)
+            continue
+        if dict_only and not isinstance(rec, dict):
+            continue
+        out.append(rec)
+    return out
 
 
 def build_state_snapshot_tail(

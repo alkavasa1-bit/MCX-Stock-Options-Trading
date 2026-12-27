@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime
-import json
 import logging
 import math
 from pathlib import Path
@@ -15,7 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core import clock
 from core import config as cfg
-from core.io_utils import atomic_write_text
+from core.io_utils import atomic_write_text, read_jsonl
 
 log = logging.getLogger(__name__)
 
@@ -84,18 +83,12 @@ def compute_max_dd_pcts(
 def load_closed_trades(reports_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
     rdir = reports_dir or cfg.REPORTS_DIR
     fp = rdir / "trades.jsonl"
-    if not fp.is_file():
-        return []
-    out: List[Dict[str, Any]] = []
-    for line in fp.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            out.append(json.loads(line))
-        except Exception as exc:
-            log.warning("Skipping malformed trade record in %s: %s", fp, exc)
-            continue
-    return out
+    return read_jsonl(
+        fp,
+        on_error=lambda p, exc: log.warning(
+            "Skipping malformed trade record in %s: %s", p, exc
+        ),
+    )
 
 
 def empty_trade_stats(**extra: Any) -> Dict[str, Any]:
@@ -119,6 +112,68 @@ def empty_trade_stats(**extra: Any) -> Dict[str, Any]:
     return base
 
 
+def compute_core_trade_metrics(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Shared chronological trade ledger accumulator for analytics & dashboard slices."""
+    ordered_rows = sorted(
+        rows, key=lambda r: str(r.get("exit_ts") or r.get("entry_ts") or "")
+    )
+    wins = 0
+    losses = 0
+    gross_sum = 0.0
+    charges_sum = 0.0
+    net_sum = 0.0
+    gross_win_inr = 0.0
+    win_gross_pnl_inr = 0.0
+    gross_loss_inr = 0.0
+    net_r_sum = 0.0
+    cum_inr = 0.0
+    peak_inr = 0.0
+    max_dd_inr = 0.0
+    for r in ordered_rows:
+        net = float(r.get("net_pnl_inr", 0.0) or 0.0)
+        gross = float(r.get("gross_pnl_inr", 0.0) or 0.0)
+        chg = float(r.get("charges_inr", 0.0) or 0.0)
+        nr = float(r.get("net_r", 0.0) or 0.0)
+        gross_sum += gross
+        charges_sum += chg
+        net_sum += net
+        net_r_sum += nr
+        if net > 0:
+            wins += 1
+            gross_win_inr += net
+            win_gross_pnl_inr += gross if gross > 0 else (net + chg)
+        elif net < 0:
+            losses += 1
+            gross_loss_inr += abs(net)
+        cum_inr += net
+        if cum_inr > peak_inr:
+            peak_inr = cum_inr
+        dd = peak_inr - cum_inr
+        if dd > max_dd_inr:
+            max_dd_inr = dd
+    pf = (
+        gross_win_inr / gross_loss_inr
+        if gross_loss_inr > 0
+        else (99.0 if gross_win_inr > 0 else 0.0)
+    )
+    return {
+        "ordered_rows": ordered_rows,
+        "wins": wins,
+        "losses": losses,
+        "gross_sum": gross_sum,
+        "charges_sum": charges_sum,
+        "net_sum": net_sum,
+        "gross_win_inr": gross_win_inr,
+        "win_gross_pnl_inr": win_gross_pnl_inr,
+        "gross_loss_inr": gross_loss_inr,
+        "net_r_sum": net_r_sum,
+        "peak_inr": peak_inr,
+        "max_dd_inr": max_dd_inr,
+        "pf": pf,
+        "fee_drag_pct": compute_fee_drag_pct(charges_sum, win_gross_pnl_inr),
+    }
+
+
 def _compute_group_kpis(
     rows: List[Dict[str, Any]], capital_rs: Optional[float] = None
 ) -> Dict[str, Any]:
@@ -138,52 +193,32 @@ def _compute_group_kpis(
             total_giveback_inr=0.0,
         )
 
-    wins = 0
-    losses = 0
-    gross_sum = 0.0
-    charges_sum = 0.0
-    net_sum = 0.0
-    gross_win_inr = 0.0
-    win_gross_pnl_inr = 0.0
-    gross_loss_inr = 0.0
+    core = compute_core_trade_metrics(rows)
+    ordered_rows = core["ordered_rows"]
+    wins = core["wins"]
+    losses = core["losses"]
+    gross_sum = core["gross_sum"]
+    charges_sum = core["charges_sum"]
+    net_sum = core["net_sum"]
+    net_r_sum = core["net_r_sum"]
+    max_dd = core["max_dd_inr"]
+
     win_r_sum = 0.0
     loss_r_sum = 0.0
-    net_r_sum = 0.0
     capture_vals: List[float] = []
     giveback_sum = 0.0
-
-    equity = 0.0
-    peak_eq = 0.0
-    max_dd = 0.0
     daily_pnl: Dict[str, float] = defaultdict(float)
 
-    ordered_rows = sorted(
-        rows, key=lambda r: str(r.get("exit_ts") or r.get("entry_ts") or "")
-    )
     for r in ordered_rows:
         net = float(r.get("net_pnl_inr", 0.0))
-        gross = float(r.get("gross_pnl_inr", 0.0))
-        chg = float(r.get("charges_inr", 0.0))
         nr = float(r.get("net_r", 0.0))
         mfe_r = float(r.get("mfe_r", 0.0))
         r_pts = float(r.get("initial_opt_risk_pts", 0.0))
         units = int(r.get("lots", 1)) * int(r.get("lot_size", 1))
-
-        gross_sum += gross
-        charges_sum += chg
-        net_sum += net
-        net_r_sum += nr
-
         if net > 0:
-            wins += 1
-            gross_win_inr += net
-            win_gross_pnl_inr += gross if gross > 0 else (net + chg)
             win_r_sum += nr
         elif net < 0:
-            losses += 1
-            gross_loss_inr += abs(net)
             loss_r_sum += nr
-
         if mfe_r > 0.05:
             cap = max(0.0, min(100.0, (nr / mfe_r) * 100.0))
             capture_vals.append(cap)
@@ -191,23 +226,11 @@ def _compute_group_kpis(
             giveback_sum += compute_trade_giveback(mfe_r, nr, net, one_r_inr)[
                 "giveback_net_inr"
             ]
-
-        equity += net
-        if equity > peak_eq:
-            peak_eq = equity
-        dd = peak_eq - equity
-        if dd > max_dd:
-            max_dd = dd
-
         day_key = str(r.get("exit_ts", r.get("entry_ts", "")))[:10] or "unknown"
         daily_pnl[day_key] += net
 
-    pf = (
-        round(gross_win_inr / gross_loss_inr, 2)
-        if gross_loss_inr > 0
-        else (99.0 if gross_win_inr > 0 else 0.0)
-    )
-    fee_drag = compute_fee_drag_pct(charges_sum, win_gross_pnl_inr)
+    pf = round(core["pf"], 2)
+    fee_drag = core["fee_drag_pct"]
     dd_pcts = compute_max_dd_pcts(max_dd, equity_rs=cap_rs)
     calmar = (
         round(net_sum / max_dd, 2)
@@ -1240,28 +1263,17 @@ def compute_decision_advisor(
     return cards
 
 
-def _load_jsonl_safe(path: Path) -> List[Dict[str, Any]]:
-    if not path.is_file():
-        return []
-    out: List[Dict[str, Any]] = []
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-            if isinstance(rec, dict):
-                out.append(rec)
-        except Exception as exc:
-            log.debug("Skipping malformed JSONL record in analytics: %s", exc)
-            continue
-    return out
+def fmt_inr(val: float, signed: bool = False) -> str:
+    """Canonical INR integer formatter shared across analytics and dashboard."""
+    n = round(float(val or 0.0))
+    abs_s = f"{abs(n):,}"
+    if n < 0:
+        return f"-₹{abs_s}"
+    return f"+₹{abs_s}" if (signed and n > 0) else f"₹{abs_s}"
 
 
 def _fmt_inr_signed(val: float) -> str:
-    v = float(val)
-    sign = "+" if v > 0 else ("-" if v < 0 else "")
-    return f"{sign}₹{abs(v):,.0f}"
+    return fmt_inr(val, signed=True)
 
 
 def _fmt_r_signed(val: float) -> str:
@@ -1305,10 +1317,10 @@ def generate_daily_quant_brief(
     day_net_r = sum(float(t.get("net_r", 0.0) or 0.0) for t in day_trades)
     cum_net_r = sum(float(t.get("net_r", 0.0) or 0.0) for t in cum_trades)
 
-    decisions = _load_jsonl_safe(rdir / f"decisions_{day}.jsonl")
+    decisions = read_jsonl(rdir / f"decisions_{day}.jsonl", dict_only=True, errors="replace")
     alerts = [
         a
-        for a in _load_jsonl_safe(rdir / "daemon_alerts.jsonl")
+        for a in read_jsonl(rdir / "daemon_alerts.jsonl", dict_only=True, errors="replace")
         if str(a.get("ts") or "")[:10] == day
     ]
     err_alerts = sum(
@@ -1438,7 +1450,7 @@ def generate_daily_quant_brief(
 
         sh_trades = [
             r
-            for r in _load_jsonl_safe(rdir / "shadow_trades.jsonl")
+            for r in read_jsonl(rdir / "shadow_trades.jsonl", dict_only=True, errors="replace")
             if str(r.get("exit_time") or r.get("entry_time") or "")[:10] == day
         ]
         if sh_trades:
@@ -1558,7 +1570,7 @@ def generate_daily_quant_brief(
 
     ghosts = [
         g
-        for g in _load_jsonl_safe(rdir / "shadow_ghosts.jsonl")
+        for g in read_jsonl(rdir / "shadow_ghosts.jsonl", dict_only=True, errors="replace")
         if str(g.get("exit_ts") or g.get("entry_ts") or "")[:10] == day
         and g.get("exit_mark_source") != "STALE_LAST_KNOWN"
     ]

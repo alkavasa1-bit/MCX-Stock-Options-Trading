@@ -13,7 +13,7 @@ import uuid
 
 from core import clock
 from core import config as cfg
-from core.io_utils import append_jsonl_locked, atomic_write_json
+from core.io_utils import append_jsonl_locked, atomic_write_json, read_jsonl
 from core import models as m
 from core.pricing import compute_opt_risk_pts, compute_order_charges, round_to_tick
 from execution import exits
@@ -107,21 +107,16 @@ def load_open_positions_from_disk(reports_dir: Path) -> Dict[str, m.Position]:
         )
         return {}
     closed_ids: Set[str] = set()
-    if trades_file.is_file():
-        try:
-            for line in trades_file.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                    tid = rec.get("trade_id") if isinstance(rec, dict) else None
-                    if tid:
-                        closed_ids.add(str(tid))
-                except Exception as exc:
-                    log.debug("Skipping malformed closed trade line: %s", exc)
-        except Exception as exc:
-            log.warning("Failed scanning trades ledger for closed IDs: %s", exc)
+    for rec in read_jsonl(
+        trades_file,
+        dict_only=True,
+        on_error=lambda _p, exc: log.debug(
+            "Skipping malformed closed trade line: %s", exc
+        ),
+    ):
+        tid = rec.get("trade_id")
+        if tid:
+            closed_ids.add(str(tid))
     positions: Dict[str, m.Position] = {}
     for tid, d in raw.items():
         if str(tid) in closed_ids:

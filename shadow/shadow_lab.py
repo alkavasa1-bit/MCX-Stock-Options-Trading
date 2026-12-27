@@ -20,7 +20,7 @@ import uuid
 
 from core import clock
 from core import config as cfg
-from core.io_utils import append_jsonl_locked, atomic_write_json
+from core.io_utils import append_jsonl_locked, atomic_write_json, read_jsonl
 from core import models as m
 from core.pricing import (
     book_price,
@@ -37,18 +37,13 @@ log = logging.getLogger(__name__)
 
 
 def _journal_rows(path: Path) -> Iterator[dict]:
-    if path.is_file():
-        with path.open(encoding="utf-8") as fh:
-            for line in fh:
-                if not line.strip():
-                    continue
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    log.warning("Skipping malformed JSONL row in %s: %s", path, exc)
-                    continue
-                if isinstance(row, dict):
-                    yield row
+    yield from read_jsonl(
+        path,
+        dict_only=True,
+        on_error=lambda p, exc: log.warning(
+            "Skipping malformed JSONL row in %s: %s", p, exc
+        ),
+    )
 
 
 @dataclass
@@ -760,25 +755,24 @@ class ShadowStrategyLab:
 def _summarize_jsonl_by_tag(
     path: Path, lane_filter: str = "", *, exit_day: str = ""
 ) -> Dict[str, Dict[str, Any]]:
-    if not path.is_file():
-        return {}
     buckets: Dict[str, List[Dict[str, Any]]] = {}
     lf = lane_filter.strip().upper()
-    for ln in path.read_text(encoding="utf-8").splitlines():
-        if not ln.strip():
+    for rec in read_jsonl(
+        path,
+        dict_only=True,
+        on_error=lambda p, exc: log.warning(
+            "Skipping malformed shadow record in %s: %s", p, exc
+        ),
+    ):
+        if rec.get("exit_mark_source") == "STALE_LAST_KNOWN":
             continue
-        try:
-            rec = json.loads(ln)
-            if rec.get("exit_mark_source") == "STALE_LAST_KNOWN":
-                continue
-            if exit_day and str(rec.get("exit_ts", ""))[:10] != exit_day:
-                continue
-            if lf and lf != "ALL" and str(rec.get("lane", "")).upper() != lf:
-                continue
-            buckets.setdefault(str(rec.get("tag", "UNKNOWN")), []).append(rec)
-        except Exception as exc:
-            log.warning("Skipping malformed shadow record in %s: %s", path, exc)
+        if exit_day and str(rec.get("exit_ts", ""))[:10] != exit_day:
             continue
+        if lf and lf != "ALL" and str(rec.get("lane", "")).upper() != lf:
+            continue
+        buckets.setdefault(str(rec.get("tag", "UNKNOWN")), []).append(rec)
+    if not buckets:
+        return {}
     out: Dict[str, Dict[str, Any]] = {}
     for tag, rows in sorted(buckets.items()):
         n = len(rows)

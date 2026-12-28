@@ -113,11 +113,8 @@ def fetch_v3_candles(
                 req = https_request(url, headers=headers)
                 with https_urlopen(req, timeout=15) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
-                data_obj = (
-                    data.get("data")
-                    if isinstance(data, dict) and isinstance(data.get("data"), dict)
-                    else {}
-                )
+                raw_data = data.get("data") if isinstance(data, dict) else None
+                data_obj: Dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
                 candles_raw = data_obj.get("candles")
                 candles: List[Any] = (
                     candles_raw if isinstance(candles_raw, list) else []

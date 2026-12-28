@@ -797,14 +797,11 @@ class StrategyEngine:
         )
         sym_allowed = getattr(cfg, "SYMBOL_ALLOWED_SETUPS", {}).get(symbol)
         allowed = set(sym_allowed) if sym_allowed else set(profile.allowed_setups)
-        blocked_for_sym = set(
-            getattr(cfg, "SYMBOL_BLOCKED_SETUPS", {}).get(symbol, ())
-        )
 
         matches: List[Tuple[m.Side, str]] = []
         low_adx_breakout = False
         for setup_name in ordered_setups:
-            if (allowed and setup_name not in allowed) or setup_name in blocked_for_sym:
+            if allowed and setup_name not in allowed:
                 continue
             if setup_name == pdhl_name and snap.adx14 < adx_min:
                 if self._detect_pdhl(bar, ref_prev, snap) is not None:
@@ -838,9 +835,7 @@ class StrategyEngine:
 
         # Diagnostic classification only when zero eligible setups fired
         for setup_name in ordered_setups:
-            is_disabled = bool(allowed and setup_name not in allowed)
-            is_sym_blocked = setup_name in blocked_for_sym
-            if not (is_disabled or is_sym_blocked):
+            if not (allowed and setup_name not in allowed):
                 continue
             side = self._eval_single_setup(
                 setup_name,
@@ -856,8 +851,7 @@ class StrategyEngine:
                 underlying_key=underlying_key,
             )
             if side is not None:
-                reason = "SETUP_DISABLED" if is_disabled else "SYMBOL_SETUP_BLOCKED"
-                return [], False, (reason, setup_name)
+                return [], False, ("SETUP_DISABLED", setup_name)
         return [], False, None
 
     def _check_nse_relative_strength(

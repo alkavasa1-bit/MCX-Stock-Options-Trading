@@ -5,7 +5,7 @@ risk-distance sizing authority.
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, Optional, Set
+from typing import Any, Callable, Dict, Iterable, Optional, Set, Tuple
 
 from core import clock
 from core import config as cfg
@@ -281,11 +281,6 @@ class RiskManager:
             "exit_mode": "CLASSIC_3RUNG",
         }
 
-    @staticmethod
-    def effective_lane_capital(profile: cfg.AssetProfile, now: datetime) -> float:
-        """Unrestricted shared account capital pool across NSE and MCX."""
-        del profile, now
-        return float(cfg.ACCOUNT_CAPITAL_RS)
 
     def _check_entry_gates(
         self,
@@ -353,8 +348,7 @@ class RiskManager:
         lane_open_risk = 0.0
         account_open_risk = 0.0
         for p in open_positions.values():
-            exit_slip = cfg.PROFILES[p.profile_key].exit_slip_ticks * p.tick_size
-            stop_px = max(p.tick_size, p.current_opt_sl - exit_slip)
+            stop_px = max(p.tick_size, p.current_opt_sl)
             costs = (
                 p.entry_charges_inr
                 + compute_order_charges(
@@ -392,11 +386,7 @@ class RiskManager:
                 profile.exchange, "SELL", total_units, signal.signal_ask
             )["total"]
         )
-        worst_ask = (
-            signal.signal_ask
-            + (cfg.MAX_CHASE_TICKS + profile.entry_slip_ticks)
-            * signal.contract.tick_size
-        )
+        worst_ask = signal.signal_ask + cfg.MAX_CHASE_TICKS * signal.contract.tick_size
         total_cost = worst_ask * total_units + est_rt_chg_lots
         if total_cost > avail_cap + 1e-6:
             return 0, est_rt_chg_lots, m.RiskVerdict(
@@ -443,9 +433,6 @@ class RiskManager:
             return m.RiskVerdict(False, 0, "INVALID_CONTRACT_SPEC")
         if signal.contract.expiry < clock.to_ist(now).date():
             return m.RiskVerdict(False, 0, "EXPIRED_CONTRACT")
-        slip_pts = (
-            profile.entry_slip_ticks + profile.exit_slip_ticks
-        ) * signal.contract.tick_size
         base_risk_1lot = signal.opt_risk_pts * lot_size
         fixed_lots = int(
             getattr(cfg, "FIXED_LOTS_BY_SYMBOL", {}).get(
@@ -480,9 +467,7 @@ class RiskManager:
         account_room = max_acct_loss + total_day_pnl - account_open_risk
         lane_room = profile.max_daily_loss_rs + day_pnl - lane_open_risk
         total_units = lots * lot_size
-        est_total_risk = (
-            signal.opt_risk_pts + slip_pts
-        ) * total_units + est_rt_chg_total
+        est_total_risk = signal.opt_risk_pts * total_units + est_rt_chg_total
         if est_total_risk > account_room + 1e-6:
             return m.RiskVerdict(False, 0, "ACCOUNT_OPEN_RISK_ROOM")
         if est_total_risk > lane_room + 1e-6:
@@ -494,3 +479,43 @@ class RiskManager:
             est_risk_rs=round(est_total_risk, 2),
             est_charges_rs=round(est_rt_chg_total, 2),
         )
+
+
+def restore_risk_manager(
+    trades: Iterable[Dict[str, Any]],
+    today_iso: str,
+    *,
+    prev_paused: Optional[Set[str]] = None,
+    on_error: Optional[Callable[[Exception], None]] = None,
+) -> Tuple[RiskManager, int]:
+    """Shared deterministic RiskManager restoration from closed-trade records.
+
+    Deduplicates by trade_id, restores prior realized PnL, and replays today's closed trades.
+    """
+    risk = RiskManager()
+    for lk in prev_paused or ():
+        risk.set_lane_paused(lk, True)
+    replayed = 0
+    prior_pnl = 0.0
+    seen_trade_ids: Set[str] = set()
+    for rec in trades:
+        try:
+            tid = str(rec.get("trade_id") or "").strip()
+            if tid and tid in seen_trade_ids:
+                continue
+            if tid:
+                seen_trade_ids.add(tid)
+            exit_day = str(rec.get("exit_ts") or rec.get("entry_ts") or "")[:10]
+            if len(exit_day) == 10 and exit_day < today_iso:
+                prior_pnl += float(rec.get("net_pnl_inr", 0.0) or 0.0)
+                continue
+            if not str(rec.get("exit_ts", "")).startswith(today_iso):
+                continue
+            ct = m.ClosedTrade.from_record(rec)
+            risk.record_closed_trade(ct, cfg.PROFILES[ct.profile_key])
+            replayed += 1
+        except Exception as exc:
+            if on_error is not None:
+                on_error(exc)
+    risk.set_prior_realized_pnl(prior_pnl)
+    return risk, replayed

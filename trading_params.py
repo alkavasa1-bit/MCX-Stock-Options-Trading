@@ -19,8 +19,6 @@ from typing import Dict, Tuple
 # =============================================================================
 STRATEGY_VERSION = "v4.7"
 STRATEGY_CHECKPOINT = "cp_20261225_v47_per_symbol_setups"
-# Live paper observation window after v4.7 retail INR-aware R-ladder (R0.3 on, R0.5 off, Gear 1 trail min 0.35R/Rs1000, R3 3.5R), restored proven filters/cooldowns & dead-code cleanup
-CODE_FREEZE_UNTIL = "2027-01-12"
 DASHBOARD_HOST = "127.0.0.1"
 # Strictly separate from Index Desk (8500)
 DASHBOARD_PORT = 8501
@@ -125,8 +123,6 @@ FIXED_LOTS_BY_SYMBOL: Dict[str, int] = {
     "INFY": 1,
 }
 
-# Per-symbol blocked setup overrides (empty in v4.7)
-SYMBOL_BLOCKED_SETUPS: Dict[str, Tuple[str, ...]] = {}
 
 # Per-symbol allowed setup specialization (overrides profile.allowed_setups when present).
 # Trend/opening-drive leaders get ORB_5M + PDHL_5M + NR_SQUEEZE_BO + pullback/reversals;
@@ -147,7 +143,6 @@ SYMBOL_ALLOWED_SETUPS: Dict[str, Tuple[str, ...]] = {
 # =============================================================================
 
 DEAD_TRADE_MAX_PEAK_R = 0.50
-DEAD_TRADE_LOSS_R = 0.35
 # Instant exit on >=1.35R option drop (guarded against micro-stubs)
 OPT_STOP_CATASTROPHIC_R = 1.35
 # Instant 1-tick exit if bid drops >=0.15R below current_opt_sl
@@ -166,12 +161,9 @@ MICRO_STUB_ENTRY_FRAC = 0.05
 # =============================================================================
 # Single unrestricted shared capital pool (Rs 1.5 Lakh across NSE + MCX; blocks only if capital is insufficient)
 ACCOUNT_CAPITAL_RS = 150_000.0
-ACCOUNT_CAPITAL_EPOCH_DATE = ""
 # 12% of shared capital daily loss circuit breaker (Rs 18,000 retail guard)
 ACCOUNT_MAX_DAILY_LOSS_PCT = 0.12
 ACCOUNT_MAX_DAILY_LOSS_RS = round(ACCOUNT_CAPITAL_RS * ACCOUNT_MAX_DAILY_LOSS_PCT, 2)
-# 5m buffer before Upstox 15:20 intraday auto square-off
-NSE_SESSION_END_HHMM = 1515
 # Global fallback floor (per-lane min_opt_risk_pct takes precedence)
 MIN_OPT_RISK_PCT = 0.08
 # Retail friction kill-switches (median charges=7.3% + spread=7.7% of 1R; block toxic wide-spread/tiny-1R setups)
@@ -285,8 +277,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "min_opt_risk_pct": 0.03,
         "max_opt_risk_pct": 0.18,
         "opt_stop_confirm_ticks": 1,
-        "entry_slip_ticks": 0,
-        "exit_slip_ticks": 0,
         "rung03_arm_r": 0.30,
         "rung03_floor_r": -0.30,
         "rung1_arm_r": 0.85,
@@ -296,7 +286,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "post_rung2_trail_r": 0.35,
         "post_rung2_trail_max_inr": 1000.0,
         "rung3_target_r": 3.50,
-        "stagnation_tighten_bars": 0,
         "capital_rs": 150_000.0,
         "max_daily_loss_rs": 6_000.0,
         "max_lots_cap": 2,
@@ -305,7 +294,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "consec_loss_limit": 3,
         "consec_loss_cooldown_min": 30,
         "post_loss_cooldown_bars": 2,
-        "dead_trade_max_bars": 0,
     },
     "NATGASMINI": {
         "lane": "MCX_NATGAS",
@@ -337,8 +325,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "min_opt_risk_pct": 0.08,
         "max_opt_risk_pct": 0.22,
         "opt_stop_confirm_ticks": 1,
-        "entry_slip_ticks": 0,
-        "exit_slip_ticks": 0,
         "rung03_arm_r": 0.30,
         "rung03_floor_r": -0.30,
         "rung1_arm_r": 0.85,
@@ -348,7 +334,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "post_rung2_trail_r": 0.35,
         "post_rung2_trail_max_inr": 1000.0,
         "rung3_target_r": 3.50,
-        "stagnation_tighten_bars": 0,
         "capital_rs": 150_000.0,
         "max_daily_loss_rs": 4_500.0,
         "max_lots_cap": 3,
@@ -357,7 +342,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "consec_loss_limit": 3,
         "consec_loss_cooldown_min": 30,
         "post_loss_cooldown_bars": 2,
-        "dead_trade_max_bars": 0,
     },
     "NSE_STOCK": {
         "lane": "NSE_STOCKS",
@@ -396,8 +380,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "min_opt_risk_pct": 0.06,
         "max_opt_risk_pct": 0.22,
         "opt_stop_confirm_ticks": 1,
-        "entry_slip_ticks": 0,
-        "exit_slip_ticks": 0,
         "rung03_arm_r": 0.30,
         "rung03_floor_r": -0.30,
         "rung1_arm_r": 0.80,
@@ -407,7 +389,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "post_rung2_trail_r": 0.35,
         "post_rung2_trail_max_inr": 1000.0,
         "rung3_target_r": 3.00,
-        "stagnation_tighten_bars": 0,
         "capital_rs": 150_000.0,
         "max_daily_loss_rs": 10_000.0,
         "max_lots_cap": 3,
@@ -416,7 +397,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "consec_loss_limit": 3,
         "consec_loss_cooldown_min": 30,
         "post_loss_cooldown_bars": 2,
-        "dead_trade_max_bars": 0,
     },
 }
 
@@ -424,9 +404,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
 # 8. SHADOW LAB (PILLAR B BLOCKED GHOSTS + PILLAR C EXIT VARIANTS)
 # =============================================================================
 SHADOW_GHOST_LAB_ENABLED = True
-
-# Disabled (0.0) in v4.6 — R-rung ladder handles risk reduction cleanly
-IV_CRUSH_EXIT_DROP_PCT = 0.0
 
 # Market-Native Reference Thresholds
 NSE_RS_MIN_DIFF_PCT = 0.35

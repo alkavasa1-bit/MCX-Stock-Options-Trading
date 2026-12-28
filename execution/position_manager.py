@@ -43,7 +43,6 @@ def evaluate_three_rung_management(
     be_buf_pts: float,
     *,
     target_bid: Optional[float] = None,
-    cost_slip_pts: float = 0.0,
     update_mae: bool = True,
 ) -> Optional[str]:
     """Updates MFE/MAE and evaluates the retail R-Rung Floor + Trail."""
@@ -73,7 +72,6 @@ def evaluate_three_rung_management(
         cur_sl=pos.current_opt_sl,
         active_rung=pos.active_rung,
         target_bid=target_bid,
-        cost_slip_pts=cost_slip_pts,
         units=pos.total_units,
     )
     pos.exit_stage = stage
@@ -466,16 +464,7 @@ class PositionManager:
             est_sell_chg,
             pos.total_units,
             pos.tick_size,
-            profile.exit_slip_ticks,
             lots=pos.lots,
-            book_walk_pts=book_walk,
-        )
-        cost_slip_pts = exits.compute_cost_slip_pts(
-            pos.entry_charges_inr,
-            est_sell_chg,
-            pos.total_units,
-            pos.tick_size,
-            profile.exit_slip_ticks,
             book_walk_pts=book_walk,
         )
 
@@ -509,7 +498,6 @@ class PositionManager:
                 profile,
                 be_buf_pts,
                 target_bid=replay_bid,
-                cost_slip_pts=cost_slip_pts,
                 update_mae=not is_stub_tick,
             )
             if pos.peak_bid > prev_peak:
@@ -555,49 +543,20 @@ class PositionManager:
         holding_trend: bool = False,
         u_ofi_z: Optional[float] = None,
     ) -> Optional[str]:
-        """Handles Dead-Trade Guard, dynamic IV-Crush stall guard, and stagnation
-        tighten.
-        """
+        """Advances 5m bar-held counter and evaluates MCX shadow exit diagnostics."""
+        del holding_trend, u_ofi_z
         pos = self.open_positions.get(trade_id)
         if pos is None:
             return None
         profile = cfg.PROFILES[pos.profile_key]
         pos.bars_held += 1
-
-        if not exits.is_profit_locked(pos):
-            dt_exit = exits.check_dead_trade_guard(
-                pos.bars_held,
-                pos.mfe_r,
-                live_bid,
-                pos.entry_fill,
-                pos.opt_risk_pts,
-                profile,
-            )
-            if dt_exit is not None:
-                return dt_exit
-            iv_exit = exits.check_iv_crush_stall(
-                pos.bars_held,
-                pos.mfe_r,
-                pos.entry_iv,
-                live_iv,
-                vega=pos.entry_telemetry.get("opt_vega"),
-                opt_risk_pts=pos.opt_risk_pts,
-            )
-            if iv_exit is not None:
-                return iv_exit
+        pos.bars_since_peak = int(getattr(pos, "bars_since_peak", 0)) + 1
 
         if profile.exchange == "MCX_FO" and live_bid > 0:
             exits.evaluate_mcx_shadow_exits(
                 pos, live_bid, now or clock.now_ist(), live_iv=live_iv
             )
 
-        exits.apply_stagnation_tighten_to_pos(
-            pos,
-            live_bid,
-            profile,
-            holding_trend=holding_trend,
-            u_ofi_z=u_ofi_z,
-        )
         self.persist_open_positions()
         return None
 

@@ -50,7 +50,7 @@ from core.pricing import (
 from execution import exits
 from execution.execution_engine import ExecutionEngine
 from execution.position_manager import PositionManager
-from execution.risk_manager import RiskManager
+from execution.risk_manager import RiskManager, restore_risk_manager
 from feed.candle_fetcher import fetch_v3_candles
 from feed.instrument_resolver import InstrumentResolver
 from feed.market_data import IndicatorSnapshot, MarketDataStore
@@ -173,7 +173,7 @@ def send_desktop_alert(
 class SingletonLock:
     def __init__(self, lock_path: Path) -> None:
         self._path = lock_path
-        self._fh = None
+        self._fh: Optional[Any] = None
 
     def acquire(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -230,17 +230,20 @@ def _fetch_v3_candles(
     instrument_key: str, unit: str, interval: str, days_back: int = 5
 ) -> List[m.Bar]:
     """Delegates Upstox V3 candle seeding to feed.candle_fetcher.fetch_v3_candles."""
+    def _on_alert(title: str, msg: str, lvl: str) -> None:
+        send_desktop_alert(title, msg, level=lvl)
+
     return fetch_v3_candles(
         instrument_key,
         unit,
         interval,
         days_back=days_back,
-        on_alert=lambda title, msg, lvl: send_desktop_alert(title, msg, level=lvl),
+        on_alert=_on_alert,
     )
 
 class ExpansionDaemon:
     """Coordinates V3 feed, 30s circuit breaker, 9-gate strategy, exits, 3-pillar Shadow
-    Lab, and 6-tab UI.
+    Lab, and 3-tab UI.
     """
 
     def __init__(self, *, check_env_exists: bool = True) -> None:
@@ -248,6 +251,7 @@ class ExpansionDaemon:
         cfg.CACHE_DIR.mkdir(parents=True, exist_ok=True)
         cfg.REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
+        self._caffeinate_proc: Optional[asyncio.subprocess.Process] = None
         self.tick_queue: asyncio.Queue = asyncio.Queue(maxsize=50_000)
         self.resolver = InstrumentResolver()
         self.md = MarketDataStore()
@@ -724,19 +728,9 @@ class ExpansionDaemon:
                 est_sell,
                 p.total_units,
                 p.tick_size,
-                prof.exit_slip_ticks,
                 lots=p.lots,
             )
-            cost_slip = exits.compute_cost_slip_pts(
-                p.entry_charges_inr,
-                est_sell,
-                p.total_units,
-                p.tick_size,
-                prof.exit_slip_ticks,
-            )
-            milestones = exits.describe_exit_milestones(
-                p, prof, be_buf, cost_slip_pts=cost_slip
-            )
+            milestones = exits.describe_exit_milestones(p, prof, be_buf)
             unr_inr = round((ltp_opt - p.entry_fill) * p.total_units, 2)
             entry_chg = round(p.entry_charges_inr, 2)
             net_unr_inr = round(unr_inr - entry_chg, 2)
@@ -776,11 +770,6 @@ class ExpansionDaemon:
                     ),
                     "tp_pending_confirm": bool(
                         tp_trg > 0 and ltp_opt >= tp_trg and p.peak_bid < tp_trg
-                    ),
-                    "dead_trade_near": bool(
-                        prof.dead_trade_max_bars > 0
-                        and int(p.bars_held) >= prof.dead_trade_max_bars - 1
-                        and float(p.mfe_r) < float(cfg.DEAD_TRADE_MAX_PEAK_R)
                     ),
                     "cur_locked_net_inr": round(
                         float(milestones.get("cur_locked_net_inr", 0.0) or 0.0), 2
@@ -1335,39 +1324,27 @@ class ExpansionDaemon:
         if not trades_file.is_file():
             return 0
         prev_paused = set(getattr(self.risk, "_manual_lane_paused", set()))
-        self.risk = RiskManager()
-        self.strategy.risk = self.risk
-        for lk in prev_paused:
-            self.risk.set_lane_paused(lk, True)
-        replayed = 0
-        prior_pnl = 0.0
-        seen_trade_ids: set[str] = set()
-        epoch_iso = str(getattr(cfg, "ACCOUNT_CAPITAL_EPOCH_DATE", "") or "").strip()
+        records: List[Dict[str, Any]] = []
         for line in trades_file.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             try:
                 rec = json.loads(line)
-                tid = str(rec.get("trade_id") or "").strip()
-                if tid and tid in seen_trade_ids:
-                    continue
-                if tid:
-                    seen_trade_ids.add(tid)
-                exit_day = str(rec.get("exit_ts") or rec.get("entry_ts") or "")[:10]
-                if len(exit_day) == 10 and exit_day < today_iso:
-                    if not epoch_iso or exit_day >= epoch_iso:
-                        prior_pnl += float(rec.get("net_pnl_inr", 0.0) or 0.0)
-                    continue
-                if not str(rec.get("exit_ts", "")).startswith(today_iso):
-                    continue
-                ct = m.ClosedTrade.from_record(rec)
-                self.risk.record_closed_trade(ct, cfg.PROFILES[ct.profile_key])
-                replayed += 1
+                if isinstance(rec, dict):
+                    records.append(rec)
             except Exception as exc:
                 log.warning(
                     "Skipping malformed trades.jsonl row during risk restore: %s", exc
                 )
-        self.risk.set_prior_realized_pnl(prior_pnl)
+        self.risk, replayed = restore_risk_manager(
+            records,
+            today_iso,
+            prev_paused=prev_paused,
+            on_error=lambda exc: log.warning(
+                "Skipping malformed trades.jsonl row during risk restore: %s", exc
+            ),
+        )
+        self.strategy.risk = self.risk
         return replayed
 
     def _collect_bootstrap_targets(
@@ -1865,7 +1842,8 @@ class ExpansionDaemon:
             if q is not None and q.is_fresh(now, q_max_age):
                 live_bid = q.bid if q.bid > 0 else 0.0
             else:
-                live_bid = pos.last_live_bid if (pos.last_live_bid or 0.0) > 0 else 0.0
+                last_bid = pos.last_live_bid if pos.last_live_bid is not None else 0.0
+                live_bid = float(last_bid) if last_bid > 0 else 0.0
             live_iv = self.md.microstructure(pos.contract.instrument_key, now=now).iv
             holding_trend, u_ofi_z = self._underlying_trend_context(
                 pos.symbol, pos.profile_key, pos.contract.side, now
@@ -2535,7 +2513,7 @@ class ExpansionDaemon:
                 )
             except Exception as exc:
                 log.debug("caffeinate spawn skipped: %s", exc)
-        elif not market_active and running:
+        elif not market_active and running and proc is not None:
             try:
                 proc.terminate()
             except Exception as exc:

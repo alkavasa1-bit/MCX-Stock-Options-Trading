@@ -9,7 +9,6 @@ or changing any parameter is always a 1-file edit with zero duplicate re-exports
 from __future__ import annotations
 
 from dataclasses import dataclass
-import importlib
 import os
 from pathlib import Path
 import threading
@@ -85,12 +84,6 @@ HTTP_USER_AGENT = (
     "Safari/537.36"
 )
 
-LANE_TO_PROFILE: Dict[str, str] = {
-    "MCX_CRUDE": "CRUDEOIL",
-    "MCX_NATGAS": "NATGASMINI",
-    "NSE_STOCKS": "NSE_STOCK",
-}
-
 _VALID_SETUPS = frozenset(
     {
         "ORB_5M",
@@ -135,14 +128,11 @@ class AssetProfile:
     sl_atr_mult: float
     max_opt_risk_pct: float
     opt_stop_confirm_ticks: int
-    entry_slip_ticks: int
-    exit_slip_ticks: int
     rung1_arm_r: float
     rung1_floor_r: float
     rung2_arm_r: float
     rung2_floor_r: float
     rung3_target_r: float
-    stagnation_tighten_bars: int
     capital_rs: float
     max_daily_loss_rs: float
     max_lots_cap: int
@@ -151,7 +141,6 @@ class AssetProfile:
     consec_loss_limit: int = 0
     consec_loss_cooldown_min: int = 0
     post_loss_cooldown_bars: int = 0
-    dead_trade_max_bars: int = 0
     min_opt_risk_pct: float = 0.08
     allowed_setups: Tuple[str, ...] = ()
     evaporating_bid_ratio: float = 0.40
@@ -180,28 +169,6 @@ def __getattr__(name: str) -> Any:
         if hasattr(tp, name):
             return getattr(tp, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def reload_params() -> None:
-    """Reload trading_params.py and validate rebuilt PROFILES under PARAMS_LOCK."""
-    global PROFILES
-    with PARAMS_LOCK:
-        prev_profiles = PROFILES
-        prev_tp_dict = dict(tp.__dict__)
-        try:
-            importlib.reload(tp)
-            new_profiles = _build_profiles(tp)
-            validate_config(
-                profiles=new_profiles,
-                check_env_exists=False,
-                params_mod=tp,
-            )
-        except Exception:
-            tp.__dict__.clear()
-            tp.__dict__.update(prev_tp_dict)
-            PROFILES = prev_profiles
-            raise
-        PROFILES = new_profiles
 
 
 def filter_action(name: str, profile_key: str = "") -> str:
@@ -383,8 +350,6 @@ def _validate_profile_exits(name: str, p: AssetProfile) -> None:
 
 
 def _validate_profile_bounds(name: str, p: AssetProfile) -> None:
-    if p.stagnation_tighten_bars < 0 or p.stagnation_tighten_bars > 10:
-        raise ConfigValidationError(f"{name}: stagnation_tighten_bars must be 0..10")
     if not (0.0 < p.min_opt_risk_pct < p.max_opt_risk_pct <= 1.0):
         raise ConfigValidationError(
             f"{name}: invalid min/max opt_risk_pct "

@@ -210,7 +210,7 @@ class ShadowStrategyLab:
         if price is None or atr_val <= 0:
             return None
 
-        entry_fill = round(price + profile.entry_slip_ticks * contract.tick_size, 4)
+        entry_fill = round(price, 4)
         if quote.delta is not None and abs(quote.delta) > 0:
             delta_used = abs(quote.delta)
         elif fallback_delta is not None and abs(float(fallback_delta)) > 0:
@@ -321,9 +321,8 @@ class ShadowStrategyLab:
         exit_mark_source: Optional[str] = None,
     ) -> Dict[str, Any]:
         pos = self.open_shadows[shadow_id]
-        profile = cfg.PROFILES[pos.profile_key]
         tick = pos.contract.tick_size
-        exit_fill = max(tick, round(exit_bid - profile.exit_slip_ticks * tick, 4))
+        exit_fill = max(tick, round(exit_bid, 4))
         units = pos.contract.lot_size
         sell_chg = compute_order_charges(
             pos.contract.exchange, "SELL", units, exit_fill
@@ -376,7 +375,6 @@ class ShadowStrategyLab:
         be_buf: float,
         *,
         target_bid: Optional[float] = None,
-        cost_slip_pts: float = 0.0,
     ) -> Optional[str]:
         stg, new_sl, new_rng, r3_exit = exits.evaluate_classic_three_rung(
             pos.entry_fill,
@@ -389,7 +387,6 @@ class ShadowStrategyLab:
             pos.current_opt_sl,
             pos.active_rung,
             target_bid=target_bid,
-            cost_slip_pts=cost_slip_pts,
             units=pos.contract.lot_size,
         )
         pos.exit_stage = stg
@@ -480,14 +477,6 @@ class ShadowStrategyLab:
             est_sell,
             units,
             pos.contract.tick_size,
-            profile.exit_slip_ticks,
-        )
-        cost_slip_pts = exits.compute_cost_slip_pts(
-            pos.entry_charges_inr,
-            est_sell,
-            units,
-            pos.contract.tick_size,
-            profile.exit_slip_ticks,
         )
         u_breached_mae = underlying_ltp > 0 and (
             (pos.contract.side == m.Side.CE and underlying_ltp <= pos.underlying_sl)
@@ -517,7 +506,6 @@ class ShadowStrategyLab:
             eval_bid,
             be_buf,
             target_bid=live_bid,
-            cost_slip_pts=cost_slip_pts,
         )
         if floor_exit is not None:
             return self._close_shadow(sid, live_bid, floor_exit, now)
@@ -625,37 +613,6 @@ class ShadowStrategyLab:
                 pos.u_sl_breach_ticks = 0
         return closed_recs
 
-    @staticmethod
-    def _check_shadow_bar_stall(
-        pos: ShadowPosition,
-        live_bid: float,
-        profile: cfg.AssetProfile,
-        live_iv: Optional[float],
-    ) -> Optional[str]:
-        if exits.is_profit_locked(pos):
-            return None
-        dt_rsn = exits.check_dead_trade_guard(
-            pos.bars_held,
-            pos.mfe_r,
-            live_bid,
-            pos.entry_fill,
-            pos.opt_risk_pts,
-            profile,
-        )
-        if dt_rsn:
-            return dt_rsn
-        iv_rsn = exits.check_iv_crush_stall(
-            pos.bars_held,
-            pos.mfe_r,
-            pos.entry_iv,
-            live_iv,
-            vega=pos.entry_vega,
-            opt_risk_pts=pos.opt_risk_pts,
-        )
-        if iv_rsn:
-            return iv_rsn
-        return None
-
     def on_5m_bar_close(
         self,
         instrument_key: str,
@@ -667,6 +624,7 @@ class ShadowStrategyLab:
         holding_trend: bool = False,
         u_ofi_z: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
+        del now, live_iv, holding_trend, u_ofi_z
         closed_recs: List[Dict[str, Any]] = []
         if live_bid < 0:
             return closed_recs
@@ -675,20 +633,8 @@ class ShadowStrategyLab:
                 continue
             if pos.contract.instrument_key != instrument_key:
                 continue
-            profile = cfg.PROFILES[pos.profile_key]
             pos.bars_held += 1
-            stall_rsn = self._check_shadow_bar_stall(pos, live_bid, profile, live_iv)
-            if stall_rsn is not None:
-                if live_bid > 0:
-                    closed_recs.append(self._close_shadow(sid, live_bid, stall_rsn, now))
-                else:
-                    pos.pending_exit_reason = stall_rsn
-                    self.persist_state()
-                continue
-            if live_bid > 0:
-                exits.apply_stagnation_tighten_to_pos(
-                    pos, live_bid, profile, holding_trend=holding_trend, u_ofi_z=u_ofi_z
-                )
+            pos.bars_since_peak += 1
             if sid in self.open_shadows:
                 self.persist_state()
         return closed_recs

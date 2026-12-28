@@ -5,9 +5,10 @@ analytics (v4.7).
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 import logging
+import math
 import statistics
 import time
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
@@ -806,6 +807,12 @@ class MarketDataStore:
         """Updates live quote, microstructure tracker (preserving OFI/CVD on reconnect
         snapshots), and bar series.
         """
+        if not math.isfinite(quote.ltp) or quote.ltp <= 0.0:
+            return []
+        clean_bid = quote.bid if (math.isfinite(quote.bid) and quote.bid >= 0.0) else 0.0
+        clean_ask = quote.ask if (math.isfinite(quote.ask) and quote.ask >= 0.0) else 0.0
+        if clean_bid != quote.bid or clean_ask != quote.ask:
+            quote = replace(quote, bid=clean_bid, ask=clean_ask)
         future_skew = (clock.to_ist(quote.ts) - clock.now_ist()).total_seconds()
         if future_skew > 10.0:
             self.dropped_future_ticks += 1

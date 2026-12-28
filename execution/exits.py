@@ -14,44 +14,23 @@ from core import models as m
 from core.pricing import compute_order_charges, round_down_to_tick, round_to_tick
 
 
-def compute_cost_slip_pts(
-    entry_charges_inr: float,
-    est_sell_charges_inr: float,
-    total_units: int,
-    tick_size: float,
-    exit_slip_ticks: int,
-    *,
-    book_walk_pts: float = 0.0,
-) -> float:
-    """Per-unit round-trip charges + exit slippage + multi-lot book-walk points
-    added on top of gross R-rung floors so realized net R matches the labeled floor.
-    """
-    rt_chg = max(0.0, float(entry_charges_inr) + float(est_sell_charges_inr))
-    chg_pts = rt_chg / max(1, int(total_units))
-    slip_pts = max(0, int(exit_slip_ticks)) * float(tick_size)
-    walk_pts = max(0.0, float(book_walk_pts))
-    return chg_pts + slip_pts + walk_pts
-
-
 def compute_be_buf_pts(
     entry_charges_inr: float,
     est_sell_charges_inr: float,
     total_units: int,
     tick_size: float,
-    exit_slip_ticks: int,
     *,
     lots: int = 1,
     book_walk_pts: float = 0.0,
 ) -> float:
     """Single source of truth for exact cost-aware breakeven buffer
-    (round-trip charges + exit slippage + real depth book-walk).
+    (round-trip charges + real depth book-walk).
     """
     del lots
     rt_chg = max(0.0, float(entry_charges_inr) + float(est_sell_charges_inr))
     chg_pts = rt_chg / max(1, int(total_units))
-    slip_pts = max(0, int(exit_slip_ticks)) * float(tick_size)
     walk_pts = max(0.0, float(book_walk_pts))
-    return max(2.0 * float(tick_size), chg_pts + slip_pts + walk_pts)
+    return max(2.0 * float(tick_size), chg_pts + walk_pts)
 
 
 def is_profit_locked(pos: Any) -> bool:
@@ -199,7 +178,6 @@ def evaluate_classic_three_rung(
     active_rung: int,
     *,
     target_bid: Optional[float] = None,
-    cost_slip_pts: float = 0.0,
     units: int = 0,
 ) -> Tuple[str, float, int, Optional[str]]:
     """Retail all-lots-together 4-stage monotonic R-ladder:
@@ -207,7 +185,6 @@ def evaluate_classic_three_rung(
     Always ratchets floors BEFORE checking Rung 3 so a target spike or unfilled
     target order can never skip locking intermediate rungs.
     """
-    del cost_slip_pts
     if opt_risk_pts <= 0 or live_bid <= 0:
         stage0 = f"RUNG_{active_rung}" if active_rung > 0 else "OPEN_RISK"
         return stage0, cur_sl, active_rung, None
@@ -286,84 +263,15 @@ def evaluate_classic_three_rung(
     return stage, new_sl, new_rung, None
 
 
-def check_dead_trade_guard(
-    bars_held: int,
-    mfe_r: float,
-    live_bid: float,
-    entry_fill: float,
-    opt_risk_pts: float,
-    profile: cfg.AssetProfile,
-) -> Optional[str]:
-    """Unified Dead-Trade Time Guard (disabled when dead_trade_max_bars <= 0)."""
-    if (
-        profile.dead_trade_max_bars <= 0
-        or opt_risk_pts <= 0
-        or bars_held < profile.dead_trade_max_bars
-    ):
-        return None
-    if (
-        mfe_r < cfg.DEAD_TRADE_MAX_PEAK_R
-        and live_bid <= entry_fill - cfg.DEAD_TRADE_LOSS_R * opt_risk_pts
-    ):
-        return "EXIT_DEAD_TRADE"
-    if (
-        bars_held >= profile.dead_trade_max_bars + 2
-        and mfe_r < cfg.DEAD_TRADE_MAX_PEAK_R
-        and live_bid < entry_fill + 0.10 * opt_risk_pts
-    ):
-        return "EXIT_DEAD_TRADE"
-    return None
-
-
-
-
-
-def check_iv_crush_stall(
-    bars_held: int,
-    mfe_r: float,
-    entry_iv: Optional[float],
-    live_iv: Optional[float],
-    *,
-    vega: Optional[float] = None,
-    opt_risk_pts: float = 0.0,
-) -> Optional[str]:
-    """Exits stagnant pre-Rung-1 trades early when live Implied Volatility collapses
-    (disabled when IV_CRUSH_EXIT_DROP_PCT <= 0).
-    """
-    if float(getattr(cfg, "IV_CRUSH_EXIT_DROP_PCT", 0.0) or 0.0) <= 0.0:
-        return None
-    max_peak_r = float(getattr(cfg, "DEAD_TRADE_MAX_PEAK_R", 0.50))
-    if bars_held < 2 or mfe_r >= max_peak_r:
-        return None
-    if entry_iv is None or live_iv is None or entry_iv <= 0 or live_iv <= 0:
-        return None
-    if live_iv >= entry_iv:
-        return None
-    scale = 100.0 if entry_iv <= 1.0 else 1.0
-    abs_drop_pts = (entry_iv - live_iv) * scale
-    if vega is not None and vega > 0 and opt_risk_pts > 0:
-        if abs_drop_pts * float(vega) >= 0.25 * opt_risk_pts:
-            return "EXIT_IV_CRUSH_STALL"
-        return None
-    drop_pct = ((entry_iv - live_iv) / entry_iv) * 100.0
-    if (drop_pct >= cfg.IV_CRUSH_EXIT_DROP_PCT and abs_drop_pts >= 2.0) or (
-        abs_drop_pts >= 4.0
-    ):
-        return "EXIT_IV_CRUSH_STALL"
-    return None
-
 
 def describe_exit_milestones(
     pos: m.Position,
     profile: cfg.AssetProfile,
     be_buf_pts: float,
-    *,
-    cost_slip_pts: float = 0.0,
 ) -> Dict[str, Any]:
     """Builds exact SSOT 4-stage exit milestones with hit state and net-after-charges
     locked INR for UI display.
     """
-    del cost_slip_pts
     ep = pos.entry_fill
     rk = pos.opt_risk_pts
     units = pos.total_units
@@ -373,10 +281,7 @@ def describe_exit_milestones(
     def _net_locked(floor_px: float) -> float:
         if floor_px <= 0 or units <= 0:
             return 0.0
-        fill_px = max(
-            tick,
-            round_to_tick(floor_px - profile.exit_slip_ticks * tick, tick),
-        )
+        fill_px = max(tick, round_to_tick(floor_px, tick))
         gross = (fill_px - ep) * units
         sell_chg = compute_order_charges(
             pos.contract.exchange, "SELL", units, fill_px
@@ -481,40 +386,6 @@ def check_sl_breach_tick(
     )
     return cur_ticks >= req_ticks or deep_breach
 
-
-def apply_stagnation_tighten_to_pos(
-    pos: Any,
-    live_bid: float,
-    profile: cfg.AssetProfile,
-    *,
-    holding_trend: bool = False,
-    u_ofi_z: Optional[float] = None,
-) -> bool:
-    """Shared 5m bar-close stagnation SL tighten for live Position and ShadowPosition,
-    preserving >= 0.30R breathing room below live_bid and pausing while trend holds.
-    """
-    bars_since_peak = int(getattr(pos, "bars_since_peak", 0)) + 1
-    pos.bars_since_peak = bars_since_peak
-    if holding_trend and (u_ofi_z is None or u_ofi_z >= 0.0):
-        return False
-    active_rung = int(getattr(pos, "active_rung", 0))
-    cur_sl = float(getattr(pos, "current_opt_sl", 0.0))
-    tick_size = float(getattr(pos, "tick_size", 0.05))
-    opt_risk_pts = float(getattr(pos, "opt_risk_pts", 0.0))
-    if (
-        profile.stagnation_tighten_bars > 0
-        and active_rung >= 1
-        and bars_since_peak >= profile.stagnation_tighten_bars
-        and live_bid > cur_sl
-    ):
-        cand_sl = round_to_tick((cur_sl + live_bid) / 2.0, tick_size)
-        if opt_risk_pts > 0:
-            max_allowed = round_to_tick(live_bid - 0.30 * opt_risk_pts, tick_size)
-            cand_sl = min(cand_sl, max_allowed)
-        if cand_sl > cur_sl:
-            pos.current_opt_sl = cand_sl
-            return True
-    return False
 
 
 def resolve_sl_exit_reason(pos: Any, profile: cfg.AssetProfile) -> str:

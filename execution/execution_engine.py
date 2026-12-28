@@ -104,13 +104,8 @@ class ExecutionEngine:
             else None
         )
         filled_lots = lots if raw_px is not None else 0
-        slip = (
-            profile.entry_slip_ticks
-            if order_side == m.OrderSide.BUY
-            else -profile.exit_slip_ticks
-        )
         fill_px = (
-            round(max(contract.tick_size, raw_px + slip * contract.tick_size), 4)
+            round(max(contract.tick_size, raw_px), 4)
             if raw_px is not None
             else 0.0
         )

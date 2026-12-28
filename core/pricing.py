@@ -34,6 +34,16 @@ def compute_order_charges(
     exchange: str, side: str, total_units: int, price: float
 ) -> Dict[str, float]:
     """Exact 2026 Upstox Plus option charges for one leg (BUY or SELL)."""
+    if total_units <= 0 or not math.isfinite(price) or price <= 0.0:
+        return {
+            "brokerage": 0.0,
+            "stt_ctt": 0.0,
+            "txn": 0.0,
+            "sebi": 0.0,
+            "stamp": 0.0,
+            "gst": 0.0,
+            "total": 0.0,
+        }
     q2 = Decimal("0.01")
     turnover = max(Decimal("0"), Decimal(str(total_units)) * Decimal(str(price)))
     brokerage = Decimal(str(cfg.BROKERAGE_PER_ORDER_RS))

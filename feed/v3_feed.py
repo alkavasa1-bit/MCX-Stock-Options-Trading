@@ -165,11 +165,8 @@ class UpstoxV3FeedClient:
                 raise
             finally:
                 exc.close()
-        data_obj = (
-            payload.get("data")
-            if isinstance(payload, dict) and isinstance(payload.get("data"), dict)
-            else {}
-        )
+        raw_data = payload.get("data") if isinstance(payload, dict) else None
+        data_obj: Dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
         uri = data_obj.get("authorized_redirect_uri")
         if not uri:
             raise RuntimeError(

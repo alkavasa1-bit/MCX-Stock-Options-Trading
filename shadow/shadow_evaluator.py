@@ -189,6 +189,15 @@ class _PendingExitVariant:
         ):
             if k in self.vspec and self.vspec[k] is not None:
                 scalar_ovs[k] = float(self.vspec[k])
+        if "extra_rungs" in self.vspec:
+            raw_ex = self.vspec.get("extra_rungs") or ()
+            norm_ex: List[Tuple[float, float]] = []
+            for item in raw_ex:
+                try:
+                    norm_ex.append((float(item[0]), float(item[1])))
+                except (TypeError, ValueError, IndexError):
+                    continue
+            scalar_ovs["extra_rungs"] = tuple(norm_ex)
         if scalar_ovs:
             profile = replace(profile, **scalar_ovs)
         prev_b, conf_pk = self._update_confirmed_peak(bid)
@@ -211,39 +220,6 @@ class _PendingExitVariant:
             self.gear1_active = False
             self.gear2_active = False
         self.exit_stage = stage
-
-        extra_rungs = self.vspec.get("extra_rungs") or ()
-        if extra_rungs and self.r_pts > 0.0:
-            mfe_r_ex = max(0.0, (self.peak - self.entry_fill) / self.r_pts)
-            for item in extra_rungs:
-                try:
-                    arm_r = float(item[0])
-                    fl_r = float(item[1])
-                except (TypeError, ValueError, IndexError):
-                    continue
-                if arm_r <= 0.0 or mfe_r_ex < arm_r:
-                    continue
-                if fl_r >= 0.0:
-                    lock_pts = max(self.be_buf_pts, fl_r * self.r_pts)
-                    if self.peak >= self.entry_fill + lock_pts + tick:
-                        cand_sl = round_to_tick(self.entry_fill + lock_pts, tick)
-                        if cand_sl > self.cur_sl:
-                            self.cur_sl = cand_sl
-                            self.gear1_active = False
-                            self.gear2_active = False
-                        self.active_rung = max(self.active_rung, 1)
-                        if self.exit_stage in ("OPEN_RISK", "RUNG_03"):
-                            self.exit_stage = "RUNG_1"
-                else:
-                    cand_sl = max(
-                        tick, round_to_tick(self.entry_fill + fl_r * self.r_pts, tick)
-                    )
-                    if self.peak >= cand_sl + tick and cand_sl > self.cur_sl:
-                        self.cur_sl = cand_sl
-                        self.gear1_active = False
-                        self.gear2_active = False
-                        if self.exit_stage == "OPEN_RISK":
-                            self.exit_stage = "RUNG_03"
 
         bw_step_inr = float(self.vspec.get("big_winner_step_inr", 0.0) or 0.0)
         if bw_step_inr > 0.0 and self.units > 0 and self.r_pts > 0.0:

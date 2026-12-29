@@ -135,6 +135,7 @@ class AssetProfile:
     rung03_arm_r: float = 0.30
     rung03_floor_r: float = -0.30
     post_rung2_trail_r: float = 0.35
+    extra_rungs: Tuple[Tuple[float, float], ...] = ()
 
 
 def _build_profiles(params_mod: Any = tp) -> Dict[str, AssetProfile]:
@@ -272,9 +273,9 @@ def _validate_profile_exits(name: str, p: AssetProfile) -> None:
     if p.rung03_arm_r > 0.0:
         if not (p.rung03_arm_r < p.rung1_arm_r):
             raise ConfigValidationError(f"{name}: rung03_arm_r must be < rung1_arm_r")
-        if not (-1.0 < p.rung03_floor_r < 0.0):
+        if not (-1.0 < p.rung03_floor_r < p.rung03_arm_r):
             raise ConfigValidationError(
-                f"{name}: rung03_floor_r must be in (-1, 0), got {p.rung03_floor_r}"
+                f"{name}: rung03_floor_r must be in (-1, {p.rung03_arm_r}), got {p.rung03_floor_r}"
             )
     if not (0.0 < p.rung1_arm_r < p.rung2_arm_r):
         raise ConfigValidationError(f"{name}: invalid R1/R2 arm ordering")
@@ -290,6 +291,21 @@ def _validate_profile_exits(name: str, p: AssetProfile) -> None:
         raise ConfigValidationError(
             f"{name}: invalid post_rung2_trail_r={p.post_rung2_trail_r}"
         )
+    for item in p.extra_rungs or ():
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            raise ConfigValidationError(
+                f"{name}: extra_rungs entry must be (arm_r, floor_r), got {item!r}"
+            )
+        arm_r, fl_r = float(item[0]), float(item[1])
+        upper_arm = p.rung3_target_r if p.rung3_target_r > 0.0 else float("inf")
+        if not (0.0 < arm_r < upper_arm):
+            raise ConfigValidationError(
+                f"{name}: extra_rungs arm_r={arm_r} must be in (0, {upper_arm})"
+            )
+        if not (-1.0 < fl_r < arm_r):
+            raise ConfigValidationError(
+                f"{name}: extra_rungs floor_r={fl_r} must be in (-1, {arm_r})"
+            )
 
 
 def _validate_profile_bounds(name: str, p: AssetProfile) -> None:

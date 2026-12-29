@@ -180,8 +180,9 @@ def evaluate_classic_three_rung(
     target_bid: Optional[float] = None,
     units: int = 0,
 ) -> Tuple[str, float, int, Optional[str]]:
-    """Retail all-lots-together 4-stage monotonic R-ladder:
-    R0.3 Loss Shield -> R1 Floor -> R2 Floor + optional INR-capped Gear-1 trail -> R3 target.
+    """Retail all-lots-together monotonic R-ladder:
+    R0.3 Loss Shield -> optional bridged extra_rungs (e.g. R0.55 BE, R1.15, R1.30)
+    -> R1 Floor -> R2 Floor + optional pure R-multiple Gear-1 trail -> R3 target.
     Always ratchets floors BEFORE checking Rung 3 so a target spike or unfilled
     target order can never skip locking intermediate rungs.
     """
@@ -193,10 +194,21 @@ def evaluate_classic_three_rung(
     new_sl = cur_sl
     new_rung = active_rung
     r03_armed = False
+    extra_be_armed = False
 
     r03_arm = float(getattr(profile, "rung03_arm_r", 0.30))
     r03_fl = float(getattr(profile, "rung03_floor_r", -0.30))
     trail_r = float(getattr(profile, "post_rung2_trail_r", 0.0))
+    raw_extra = getattr(profile, "extra_rungs", ()) or ()
+    sorted_extra: List[Tuple[float, float]] = []
+    for item in raw_extra:
+        try:
+            arm_r, fl_r = float(item[0]), float(item[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if arm_r > 0.0:
+            sorted_extra.append((arm_r, fl_r))
+    sorted_extra.sort(key=lambda pair: pair[0])
 
     # Rung 0.3: Early loss-reduction shield (+0.30R -> -0.30R)
     if r03_arm > 0.0 and mfe_r >= r03_arm and new_rung < 1:
@@ -213,16 +225,17 @@ def evaluate_classic_three_rung(
                 cand03 = round_to_tick(entry_fill + lock03, tick_size)
                 if cand03 > new_sl:
                     new_sl = cand03
-                r03_armed = True
+                extra_be_armed = True
 
-    # Rung 1: Base profit lock
-    if mfe_r >= profile.rung1_arm_r and new_rung < 1:
+    # Rung 1: Base profit lock (do not gate on new_rung < 1 so pre-R1 extra rungs
+    # can never prevent R1 promotion and floor ratchet).
+    if mfe_r >= profile.rung1_arm_r:
         lock_pts = max(be_buf_pts, profile.rung1_floor_r * opt_risk_pts)
         if peak_bid >= entry_fill + lock_pts + tick_size:
             cand1 = round_to_tick(entry_fill + lock_pts, tick_size)
             if cand1 > new_sl:
                 new_sl = cand1
-            new_rung = 1
+            new_rung = max(new_rung, 1)
 
     # Rung 2: Runner lock + pure R-multiple Gear-1 trail (0.35R, stepping to 0.25R at >= 2.5R MFE)
     if mfe_r >= profile.rung2_arm_r:
@@ -240,10 +253,31 @@ def evaluate_classic_three_rung(
                 new_sl = cand2
             new_rung = max(new_rung, 2)
 
+    # Intermediate bridged rungs (monotonic ratchet; positive floors lock profit via
+    # cur_sl >= entry_fill without prematurely advancing active_rung past R1/R2).
+    for arm_r, fl_r in sorted_extra:
+        if mfe_r < arm_r:
+            continue
+        if fl_r >= 0.0:
+            lock_ex = max(be_buf_pts, fl_r * opt_risk_pts)
+            if peak_bid >= entry_fill + lock_ex + tick_size:
+                cand_ex = round_to_tick(entry_fill + lock_ex, tick_size)
+                if cand_ex > new_sl:
+                    new_sl = cand_ex
+                extra_be_armed = True
+        else:
+            cand_ex = max(tick_size, round_to_tick(entry_fill + fl_r * opt_risk_pts, tick_size))
+            if peak_bid >= cand_ex + tick_size:
+                if cand_ex > new_sl:
+                    new_sl = cand_ex
+                r03_armed = True
+
     if new_rung >= 2:
         stage = "RUNG_2"
     elif new_rung == 1:
         stage = "RUNG_1"
+    elif extra_be_armed or (entry_fill > 0.0 and new_sl >= entry_fill):
+        stage = "RUNG_05"
     elif r03_armed:
         stage = "RUNG_03"
     else:
@@ -292,8 +326,14 @@ def describe_exit_milestones(
     r03_arm = float(getattr(profile, "rung03_arm_r", 0.0) or 0.0)
     r03_fl_r = float(getattr(profile, "rung03_floor_r", -0.30))
     r3_target = float(getattr(profile, "rung3_target_r", 0.0) or 0.0)
+    trail_r = float(getattr(profile, "post_rung2_trail_r", 0.0) or 0.0)
+    r2_eff_r = (
+        max(profile.rung2_floor_r, profile.rung2_arm_r - trail_r)
+        if trail_r > 0.0
+        else profile.rung2_floor_r
+    )
     r1_lock = max(be_buf_pts, profile.rung1_floor_r * rk)
-    r2_lock = max(be_buf_pts, profile.rung2_floor_r * rk)
+    r2_lock = max(be_buf_pts, r2_eff_r * rk)
     if r03_fl_r < 0.0:
         r03_fl = max(tick, round_to_tick(ep + r03_fl_r * rk, tick))
         s03_trg = round_to_tick(ep + r03_arm * rk, tick)
@@ -309,21 +349,52 @@ def describe_exit_milestones(
     r1_fl = round_to_tick(ep + r1_lock, tick)
     r2_fl = round_to_tick(ep + r2_lock, tick)
     r3_fl = round_down_to_tick(ep + max(be_buf_pts, r3_target * rk), tick) if r3_target > 0.0 else 0.0
-    hit_map = {
+    hit_map: Dict[str, bool] = {
         "R0.3": (
             is_profit_locked(pos)
-            or pos.exit_stage in ("RUNG_03", "RUNG_1", "RUNG_2", "RUNG_3")
+            or pos.exit_stage in ("RUNG_03", "RUNG_05", "RUNG_1", "RUNG_2", "RUNG_3")
             or (r03_fl > 0 and pos.current_opt_sl + 1e-9 >= r03_fl)
         ),
         "R1": int(pos.active_rung) >= 1,
         "R2": int(pos.active_rung) >= 2,
         "R3": int(pos.active_rung) >= 3 or pos.exit_stage == "RUNG_3",
     }
-    specs = []
+    specs: List[Tuple[str, str, float, float, float]] = []
     if r03_arm > 0.0:
         specs.append(("R0.3", r03_lbl, r03_arm, s03_trg, r03_fl))
     specs.append(("R1", "Rung 1 Floor", profile.rung1_arm_r, s1_trg, r1_fl))
     specs.append(("R2", "Rung 2 Floor", profile.rung2_arm_r, s2_trg, r2_fl))
+    for item in getattr(profile, "extra_rungs", ()) or ():
+        try:
+            arm_r, fl_r = float(item[0]), float(item[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if arm_r <= 0.0:
+            continue
+        ex_key = f"R{arm_r:g}"
+        if fl_r >= 0.0:
+            ex_lock = max(be_buf_pts, fl_r * rk)
+            ex_fl = round_to_tick(ep + ex_lock, tick)
+            ex_trg = round_to_tick(max(ep + arm_r * rk, ep + ex_lock + tick), tick)
+            ex_lbl = (
+                f"Rung {arm_r:g} BE Shield"
+                if arm_r < profile.rung1_arm_r
+                else f"Rung {arm_r:g} Mid Lock"
+            )
+        else:
+            ex_fl = max(tick, round_to_tick(ep + fl_r * rk, tick))
+            ex_trg = round_to_tick(ep + arm_r * rk, tick)
+            ex_lbl = f"Rung {arm_r:g} Shield ({fl_r:+.2f}R)"
+        hit_map[ex_key] = bool(
+            int(pos.active_rung) >= 2
+            or (
+                pos.mfe_r + 1e-9 >= arm_r
+                and ex_fl > 0
+                and pos.current_opt_sl + 1e-9 >= ex_fl
+            )
+        )
+        specs.append((ex_key, ex_lbl, arm_r, ex_trg, ex_fl))
+    specs.sort(key=lambda sp: sp[2])
     if r3_target > 0.0:
         specs.append(("R3", "Rung 3 Target", r3_target, tgt_px, r3_fl))
     for key, lbl, trig_r, trg, fl in specs:
@@ -335,7 +406,7 @@ def describe_exit_milestones(
                 "trigger_px": trg,
                 "floor_px": fl,
                 "lock_net_inr": _net_locked(fl),
-                "hit": bool(hit_map[key]),
+                "hit": bool(hit_map.get(key, False)),
             }
         )
     mode = "CONVEX_RUNNER" if r3_target <= 0.0 else "CLASSIC_3RUNG"
@@ -399,6 +470,8 @@ def resolve_sl_exit_reason(pos: Any, profile: cfg.AssetProfile) -> str:
     active_rung = int(getattr(pos, "active_rung", 0))
     stage = str(getattr(pos, "exit_stage", ""))
     if active_rung == 0:
+        if stage == "RUNG_05":
+            return "EXIT_RUNG05_FLOOR"
         if stage == "RUNG_03":
             return "EXIT_RUNG03_FLOOR"
         return "EXIT_OPT_SL"

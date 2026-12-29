@@ -108,6 +108,10 @@ def _build_canonical_config_snapshot() -> Dict[str, Any]:
             "rung2_floor_r": round(float(prof.rung2_floor_r), 3),
             "rung3_target_r": round(float(prof.rung3_target_r), 3),
             "post_rung2_trail_r": round(float(prof.post_rung2_trail_r), 3),
+            "extra_rungs": [
+                [round(float(pair[0]), 3), round(float(pair[1]), 3)]
+                for pair in (getattr(prof, "extra_rungs", ()) or ())
+            ],
             "evaporating_bid_ratio": round(float(prof.evaporating_bid_ratio), 3),
             "min_vol_ratio": round(float(prof.min_vol_ratio), 3),
             "adx_min": round(float(prof.adx_min), 2),
@@ -210,6 +214,7 @@ def _diff_snapshots(
             "rung2_floor_r",
             "rung3_target_r",
             "post_rung2_trail_r",
+            "extra_rungs",
             "evaporating_bid_ratio",
             "min_vol_ratio",
             "adx_min",
@@ -834,9 +839,26 @@ def build_instrument_lab_payload(
         "entry_end_hhmm": int(prof.entry_end_hhmm),
         "entry_window_s": f"{int(prof.entry_start_hhmm):04d}–{int(prof.entry_end_hhmm):04d} IST",
         "sl_atr_mult": round(float(prof.sl_atr_mult), 2),
-        "ladder_s": (
-            f"R0.3({prof.rung03_arm_r:.2f}R) → R1({prof.rung1_arm_r:.2f}R) → "
-            f"R2({prof.rung2_arm_r:.2f}R)+Trail({prof.post_rung2_trail_r:.2f}R) → R3({prof.rung3_target_r:.1f}R)"
+        "ladder_s": " → ".join(
+            [
+                lbl
+                for _r, lbl in sorted(
+                    [
+                        (float(prof.rung03_arm_r), f"R0.3({prof.rung03_arm_r:.2f}R)"),
+                        (float(prof.rung1_arm_r), f"R1({prof.rung1_arm_r:.2f}R)"),
+                        (
+                            float(prof.rung2_arm_r),
+                            f"R2({prof.rung2_arm_r:.2f}R)+Trail({prof.post_rung2_trail_r:.2f}R)",
+                        ),
+                    ]
+                    + [
+                        (float(pair[0]), f"R{float(pair[0]):g}({float(pair[0]):.2f}R)")
+                        for pair in (getattr(prof, "extra_rungs", ()) or ())
+                    ],
+                    key=lambda x: x[0],
+                )
+            ]
+            + [f"R3({prof.rung3_target_r:.1f}R)"]
         ),
         "active_setups": active_setups,
         "blocked_setups": blocked_setups,

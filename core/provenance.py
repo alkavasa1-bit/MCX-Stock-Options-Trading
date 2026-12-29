@@ -233,10 +233,18 @@ def build_entry_params_snapshot(
             getattr(profile, "min_opt_risk_pct", getattr(tp, "MIN_OPT_RISK_PCT", 0.06))
         ),
         "sl_atr_mult": float(getattr(profile, "sl_atr_mult", 0.0)),
+        "rung03_arm_r": float(getattr(profile, "rung03_arm_r", 0.0)),
+        "rung03_floor_r": float(getattr(profile, "rung03_floor_r", 0.0)),
         "rung1_arm_r": float(getattr(profile, "rung1_arm_r", 0.0)),
+        "rung1_floor_r": float(getattr(profile, "rung1_floor_r", 0.0)),
         "rung2_arm_r": float(getattr(profile, "rung2_arm_r", 0.0)),
+        "rung2_floor_r": float(getattr(profile, "rung2_floor_r", 0.0)),
         "rung3_target_r": float(getattr(profile, "rung3_target_r", 0.0)),
         "post_rung2_trail_r": float(getattr(profile, "post_rung2_trail_r", 0.35)),
+        "extra_rungs": [
+            [float(pair[0]), float(pair[1])]
+            for pair in (getattr(profile, "extra_rungs", ()) or ())
+        ],
         "active_setups": active_setups,
         "active_filters": active_filters,
         "spread_at_entry": (

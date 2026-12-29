@@ -359,13 +359,13 @@ FILTER_DISPLAY: Dict[str, str] = {
 }
 
 _VARIANT_LABELS = {
-    "V0_BASELINE": "Current Active Exit",
-    "V1_CLASSIC_3RUNG": "No Negative Shields (R0.3/R0.5 Off)",
-    "V2_R_GEAR1_TRAIL": "Pure R-Trail 0.35R (R3 3.5R)",
-    "V3_R_TIGHT_TRAIL": "Tight Pure R-Trail 0.25R (R3 3.5R)",
-    "V4_MID_BE_055": "Live + Mid BE Shield (+0.55R → +0.05R)",
-    "V5_MID_LOCK_115": "Live + Mid Lock (+1.15R → +0.60R)",
-    "V6_MID_COMBO": "Live + Mid BE (0.55R) + Lock (1.15R)",
+    "V0_BASELINE": "Current Bridged R-Ladder (R0.55/R1.15/R1.30)",
+    "V1_CLASSIC_3RUNG": "Pure 3-Rung Control (No R0.3/Extras/Trail)",
+    "V2_R_GEAR1_TRAIL": "Unbridged v4.8 Control (No R0.55/R1.15/R1.30)",
+    "V3_R_TIGHT_TRAIL": "Bridged + Tight R-Trail 0.25R (R3 3.5R)",
+    "V4_MID_BE_055": "BE Shield Only (+0.55R → +0.05R)",
+    "V5_MID_LOCK_115": "Mid Lock Only (+1.15R → +0.60R)",
+    "V6_MID_COMBO": "Bridged Without R1.30 (+0.55R & +1.15R)",
     "V7_STRUCTURAL_R": "Unclamped Structural R-Ladder (Live SL)",
     "V2_INR_GEAR1_TRAIL": "Gear 1 Pure R-Trail (0.35R → 0.25R at ≥2.5R MFE, R3 3.5R)",
     "V3_INR_GEAR2_STEP500": "Gear 2 Big-Winner Step (₹500 Ratchet ≥ ₹5k & 2R, R3 3.5R)",

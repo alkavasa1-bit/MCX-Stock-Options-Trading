@@ -19,7 +19,7 @@ from typing import Dict, Tuple
 # 1. DESK RUNTIME, PAPER-ONLY LOCK, AUTO-SCHEDULE & FEED RESILIENCE
 # =============================================================================
 STRATEGY_VERSION = "v4.8"
-STRATEGY_CHECKPOINT = "cp_20261228_v48_fixed_lots_no_pnl_locks"
+STRATEGY_CHECKPOINT = "cp_20261229_v48_bridged_r_ladder"
 PAPER_ONLY_MODE = True
 PAPER_DATA_COLLECTION_POLICY = "FIXED_LOTS_NO_PNL_LOCKS_NO_LOT_DOWNGRADE"
 
@@ -289,6 +289,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "rung2_floor_r": 1.00,
         "post_rung2_trail_r": 0.35,
         "rung3_target_r": 3.50,
+        "extra_rungs": ((0.55, 0.05), (1.15, 0.60), (1.30, 0.80)),
         "capital_rs": 150_000.0,
         "max_lots_cap": 2,
         "max_concurrent": 1,
@@ -330,6 +331,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "rung2_floor_r": 1.00,
         "post_rung2_trail_r": 0.35,
         "rung3_target_r": 3.50,
+        "extra_rungs": ((0.55, 0.05), (1.15, 0.60), (1.30, 0.80)),
         "capital_rs": 150_000.0,
         "max_lots_cap": 3,
         "max_concurrent": 1,
@@ -371,6 +373,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "rung2_floor_r": 1.00,
         "post_rung2_trail_r": 0.35,
         "rung3_target_r": 3.00,
+        "extra_rungs": ((0.55, 0.05), (1.15, 0.60), (1.30, 0.80)),
         "capital_rs": 150_000.0,
         "max_lots_cap": 3,
         "max_concurrent": 6,
@@ -394,29 +397,32 @@ SHADOW_VARIANTS: Dict[str, Dict[str, object]] = {
         "mode": "CLASSIC_3RUNG",
         "rung03_arm_r": 0.0,
         "post_rung2_trail_r": 0.0,
+        "extra_rungs": (),
     },
+    # Prior unbridged v4.8 ladder control (no intermediate R0.55/R1.15/R1.30 rungs)
     "V2_R_GEAR1_TRAIL": {
         "mode": "CLASSIC_3RUNG",
         "rung3_target_r": 3.50,
         "post_rung2_trail_r": 0.35,
+        "extra_rungs": (),
     },
     "V3_R_TIGHT_TRAIL": {
         "mode": "CLASSIC_3RUNG",
         "rung3_target_r": 3.50,
         "post_rung2_trail_r": 0.25,
     },
-    # Dead-zone (0.50R-1.50R) & unclamped structural-R counterfactuals
+    # Ablation counterfactuals isolating each bridged rung + unclamped structural-R
     "V4_MID_BE_055": {
         "mode": "CLASSIC_3RUNG",
-        "extra_rungs": [[0.55, 0.05]],
+        "extra_rungs": ((0.55, 0.05),),
     },
     "V5_MID_LOCK_115": {
         "mode": "CLASSIC_3RUNG",
-        "extra_rungs": [[1.15, 0.60]],
+        "extra_rungs": ((1.15, 0.60),),
     },
     "V6_MID_COMBO": {
         "mode": "CLASSIC_3RUNG",
-        "extra_rungs": [[0.55, 0.05], [1.15, 0.60]],
+        "extra_rungs": ((0.55, 0.05), (1.15, 0.60)),
     },
     "V7_STRUCTURAL_R": {
         "mode": "CLASSIC_3RUNG",

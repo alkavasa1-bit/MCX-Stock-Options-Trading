@@ -39,7 +39,10 @@ from dashboard.forensics import (
     fmt_pct,
     fmt_r,
 )
-from dashboard.instrument_lab import build_instrument_lab_payload
+from dashboard.instrument_lab import (
+    apply_instrument_lab_action,
+    build_instrument_lab_payload,
+)
 from execution import exits
 from execution.position_manager import load_open_positions_from_disk
 from execution.risk_manager import restore_risk_manager
@@ -476,20 +479,26 @@ def _build_live_view(
         )
 
     # Compact 10-Instrument Live Tape
+    paused_syms = {str(s).upper() for s in getattr(cfg, "PAUSED_SYMBOLS", ())}
     tape = []
     for r in st.get("radar") or []:
+        sym_u = str(r.get("symbol") or "").upper()
         ltp = _sf(r.get("ltp"))
         chg = r.get("chg_pct")
         ofi = _sf(r.get("ofi_z"))
         adx = _sf(r.get("adx14"))
-        prox = str(r.get("gate_proximity") or "Standby")
-        tone = (
-            "pos" if prox.startswith(("In trade", "Ready"))
-            else ("warn" if prox.startswith(("Lane", "Cooldown", "EIA", "F&O", "Daily")) else "neu")
-        )
+        if sym_u in paused_syms and not bool(r.get("has_open_pos")):
+            prox = "Paused"
+            tone = "warn"
+        else:
+            prox = str(r.get("gate_proximity") or "Standby")
+            tone = (
+                "pos" if prox.startswith(("In trade", "Ready"))
+                else ("warn" if prox.startswith(("Lane", "Cooldown", "EIA", "F&O", "Daily", "Paused")) else "neu")
+            )
         tape.append(
             {
-                "symbol": str(r.get("symbol") or ""),
+                "symbol": sym_u,
                 "lane": str(r.get("lane") or "").replace("MCX_", "").replace("NSE_", ""),
                 "ltp_s": f"{ltp:,.2f}" if ltp > 0 else "—",
                 "chg_s": fmt_pct(_sf(chg), 2, signed=True) if chg is not None else "—",
@@ -765,6 +774,25 @@ def _route_api_instrument_lab(ctx: _DashboardCtx):
     return jsonify(_sanitize_json(payload))
 
 
+def _route_api_instrument_lab_apply(ctx: _DashboardCtx):
+    err = _check_csrf(ctx.csrf_token)
+    if err:
+        return jsonify(err[0]), err[1]
+    body = request.get_json(silent=True) or {}
+    action = str(body.get("action") or "").strip()
+    symbol = str(body.get("symbol") or "CRUDEOIL").strip().upper()
+    res = apply_instrument_lab_action(action, body)
+    if not res.get("ok"):
+        return jsonify(_sanitize_json(res)), 400
+    ctx.invalidate_state_cache()
+    res["lab"] = build_instrument_lab_payload(
+        _read_jsonl_all,
+        ctx.rdir,
+        symbol=symbol,
+    )
+    return jsonify(_sanitize_json(res))
+
+
 
 def _route_api_trade_detail(ctx: _DashboardCtx, trade_id: str):
     all_rows = _read_jsonl_all(ctx.rdir / "trades.jsonl")
@@ -974,6 +1002,7 @@ def create_app(
         ("/api/lane/pause", "api_lane_pause", _route_api_lane_pause),
         ("/api/position/flatten", "api_position_flatten", _route_api_position_flatten),
         ("/api/positions/flatten_all", "api_positions_flatten_all", _route_api_positions_flatten_all),
+        ("/api/instrument_lab/apply", "api_instrument_lab_apply", _route_api_instrument_lab_apply),
     ):
         app.add_url_rule(path, endpoint=ep, view_func=lambda _f=fn: _f(ctx), methods=["POST"])
 

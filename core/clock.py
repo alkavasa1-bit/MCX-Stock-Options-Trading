@@ -6,7 +6,8 @@ and Upstox token expiry.
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
-from typing import Optional, Tuple
+from functools import lru_cache
+from typing import Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 from core import config as cfg
@@ -40,6 +41,12 @@ def hhmm(dt: datetime) -> int:
     return dt.hour * 100 + dt.minute
 
 
+def _add_hhmm_minutes(hm: int, delta_min: int) -> int:
+    total = (hm // 100) * 60 + (hm % 100) + delta_min
+    total = max(0, min(23 * 60 + 59, total))
+    return (total // 60) * 100 + (total % 60)
+
+
 def is_us_dst(dt: datetime) -> bool:
     """Return True when US Eastern Daylight Time (summer) is active."""
     aware = to_ist(dt)
@@ -54,12 +61,18 @@ def mcx_close_hhmm(now: Optional[datetime] = None) -> int:
 
 
 def is_exchange_market_open(
-    exchange: str, now: Optional[datetime] = None, *, is_holiday: bool = False
+    exchange: str,
+    now: Optional[datetime] = None,
+    *,
+    is_holiday: bool = False,
+    session_window: Optional[Tuple[int, int]] = None,
 ) -> bool:
     """Returns True when the specified exchange ('MCX_FO', 'NSE_EQ', or 'NSE_FO') is
     within Dec 2026 regular trading hours in IST (and not a weekend/holiday).
-    SEBI CAS 2.0 (eff. Dec 7, 2026): NSE_EQ cash closes at 15:30 IST (CAS 15:30-15:40),
-    NSE_FO trades 09:15-15:45 IST; MCX trades 09:00-23:30 IST (US summer) / 09:00-23:55 IST (US winter).
+    SEBI CAS 2.0 (eff. Dec 7, 2026): NSE_EQ cash closes strictly at 15:30 IST (CAS
+    15:30-15:40 excluded via `< 1530`), NSE_FO trades 09:15-15:45 IST; MCX trades
+    09:00-23:30 IST (US summer) / 09:00-23:55 IST (US winter), or `session_window`
+    on partial-session holiday dates.
     """
     if is_holiday:
         return False
@@ -68,10 +81,15 @@ def is_exchange_market_open(
         return False
     hm = hhmm(dt)
     ex = str(exchange or "").upper()
+    if session_window is not None:
+        s_hm, e_hm = int(session_window[0]), int(session_window[1])
+        if ex == "NSE_EQ":
+            return s_hm <= hm < e_hm
+        return s_hm <= hm <= e_hm
     if ex == "MCX_FO":
         return 900 <= hm <= mcx_close_hhmm(dt)
     if ex == "NSE_EQ":
-        return 915 <= hm <= 1530
+        return 915 <= hm < 1530
     return 915 <= hm <= 1545
 
 
@@ -107,13 +125,19 @@ def should_auto_shutdown(now: Optional[datetime] = None) -> bool:
     return hhmm(dt) >= mcx_shutdown_hhmm(dt)
 
 
-def effective_entry_window(profile: cfg.AssetProfile, now: datetime) -> Tuple[int, int]:
+def effective_entry_window(
+    profile: cfg.AssetProfile, now: datetime, symbol: str = ""
+) -> Tuple[int, int]:
     """Return DST-aware (entry_start_hhmm, entry_end_hhmm) in IST.
 
-    NSE stocks stay fixed year-round. MCX energy lanes shift entry_end to winter cutoff
-    during US EST.
+    Per-symbol overrides in SYMBOL_ENTRY_WINDOWS take precedence when specified.
+    MCX energy lanes shift entry_end to winter cutoff during US EST.
     """
     now = to_ist(now)
+    sym_u = str(symbol or "").upper()
+    sym_win = (getattr(cfg, "SYMBOL_ENTRY_WINDOWS", {}) or {}).get(sym_u)
+    if sym_win is not None and len(sym_win) == 2:
+        return int(sym_win[0]), int(sym_win[1])
     start_hm = profile.entry_start_hhmm
     end_hm = profile.entry_end_hhmm
     if profile.exchange != "MCX_FO":
@@ -126,19 +150,98 @@ def effective_entry_window(profile: cfg.AssetProfile, now: datetime) -> Tuple[in
     return start_hm, end_hm
 
 
+def _observed_us_holiday(d: date) -> date:
+    if d.weekday() == 5:
+        return d - timedelta(days=1)
+    if d.weekday() == 6:
+        return d + timedelta(days=1)
+    return d
+
+
+def _nth_weekday_of_month(year: int, month: int, weekday: int, n: int) -> date:
+    first = date(year, month, 1)
+    offset = (weekday - first.weekday()) % 7
+    return first + timedelta(days=offset + 7 * (n - 1))
+
+
+def _last_weekday_of_month(year: int, month: int, weekday: int) -> date:
+    nxt = date(year + (1 if month == 12 else 0), 1 if month == 12 else month + 1, 1)
+    last = nxt - timedelta(days=1)
+    offset = (last.weekday() - weekday) % 7
+    return last - timedelta(days=offset)
+
+
+@lru_cache(maxsize=16)
+def _us_federal_holidays(year: int) -> Set[date]:
+    """US Federal holidays that shift EIA Weekly Petroleum / Natural Gas releases."""
+    hols: Set[date] = {
+        _observed_us_holiday(date(year, 1, 1)),         # New Year's Day
+        _nth_weekday_of_month(year, 1, 0, 3),           # MLK Day (3rd Mon Jan)
+        _nth_weekday_of_month(year, 2, 0, 3),           # Presidents' Day (3rd Mon Feb)
+        _last_weekday_of_month(year, 5, 0),             # Memorial Day (last Mon May)
+        _observed_us_holiday(date(year, 6, 19)),        # Juneteenth
+        _observed_us_holiday(date(year, 7, 4)),         # Independence Day
+        _nth_weekday_of_month(year, 9, 0, 1),           # Labor Day (1st Mon Sep)
+        _nth_weekday_of_month(year, 11, 3, 4),          # Thanksgiving (4th Thu Nov)
+        _observed_us_holiday(date(year, 12, 25)),       # Christmas Day
+    }
+    # Include observed Jan 1 of next year if it falls on Dec 31 of `year`
+    next_nyd = _observed_us_holiday(date(year + 1, 1, 1))
+    if next_nyd.year == year:
+        hols.add(next_nyd)
+    return hols
+
+
+def _eia_crude_release_info(d: date) -> Tuple[int, bool]:
+    """Returns (release_weekday, shifted_to_thursday) for EIA Weekly Petroleum Status.
+    Normally Wednesday (2) at 10:30 ET; shifts to Thursday (3) at 11:00 ET (+30m) when
+    any US federal holiday falls on Monday, Tuesday, or Wednesday of that week.
+    """
+    week_mon = d - timedelta(days=d.weekday())
+    hols = _us_federal_holidays(week_mon.year) | _us_federal_holidays(
+        (week_mon + timedelta(days=6)).year
+    )
+    if any((week_mon + timedelta(days=offset)) in hols for offset in (0, 1, 2)):
+        return 3, True
+    return 2, False
+
+
+def _eia_natgas_release_weekday(d: date) -> int:
+    """Returns release weekday for EIA Weekly Natural Gas Storage.
+    Normally Thursday (3) at 10:30 ET; shifts to Wednesday (2) at 12:00 ET on US
+    Thanksgiving week (4th Thursday of November).
+    """
+    week_mon = d - timedelta(days=d.weekday())
+    week_thu = week_mon + timedelta(days=3)
+    thanksgiving = _nth_weekday_of_month(week_thu.year, 11, 3, 4)
+    if week_thu == thanksgiving:
+        return 2
+    return 3
+
+
 def is_eia_blackout(symbol: str, now: datetime) -> bool:
-    """Block MCX entries around weekly US EIA Crude (Wed) & Natural Gas (Thu) releases.
+    """Block MCX entries around weekly US EIA Crude & Natural Gas releases (US-holiday
+    shift aware).
     """
     now = to_ist(now)
     sym = symbol.upper()
     hm = hhmm(now)
     summer = is_us_dst(now)
-    if sym.startswith("CRUDE") and now.weekday() == 2:
+    if sym.startswith("CRUDE"):
+        rel_wd, shifted = _eia_crude_release_info(now.date())
+        if now.weekday() != rel_wd:
+            return False
         lo, hi = (
             cfg.EIA_CRUDE_BLACKOUT_SUMMER if summer else cfg.EIA_CRUDE_BLACKOUT_WINTER
         )
+        if shifted:
+            # Holiday-shifted EIA Petroleum releases at 11:00 ET (+30m vs 10:30 ET)
+            lo, hi = _add_hhmm_minutes(lo, 30), _add_hhmm_minutes(hi, 30)
         return lo <= hm <= hi
-    if sym.startswith("NATGAS") and now.weekday() == 3:
+    if sym.startswith("NATGAS"):
+        rel_wd = _eia_natgas_release_weekday(now.date())
+        if now.weekday() != rel_wd:
+            return False
         lo, hi = (
             cfg.EIA_NATGAS_BLACKOUT_SUMMER if summer else cfg.EIA_NATGAS_BLACKOUT_WINTER
         )
@@ -154,7 +257,7 @@ def is_eia_flatten_window(
     profit_locked: bool = False,
 ) -> bool:
     """Return True during the weekly EIA pre-release flatten window for unlocked
-    CRUDEOIL (Wed) and NATGASMINI (Thu).
+    CRUDEOIL and NATGASMINI (US-holiday shift aware).
     """
     if active_rung >= 1 or profit_locked:
         return False
@@ -162,12 +265,20 @@ def is_eia_flatten_window(
     sym = symbol.upper()
     hm = hhmm(now)
     summer = is_us_dst(now)
-    if sym.startswith("CRUDE") and now.weekday() == 2:
+    if sym.startswith("CRUDE"):
+        rel_wd, shifted = _eia_crude_release_info(now.date())
+        if now.weekday() != rel_wd:
+            return False
         lo, hi = (
             cfg.EIA_CRUDE_FLATTEN_SUMMER if summer else cfg.EIA_CRUDE_FLATTEN_WINTER
         )
+        if shifted:
+            lo, hi = _add_hhmm_minutes(lo, 30), _add_hhmm_minutes(hi, 30)
         return lo <= hm <= hi
-    if sym.startswith("NATGAS") and now.weekday() == 3:
+    if sym.startswith("NATGAS"):
+        rel_wd = _eia_natgas_release_weekday(now.date())
+        if now.weekday() != rel_wd:
+            return False
         lo, hi = (
             cfg.EIA_NATGAS_FLATTEN_SUMMER if summer else cfg.EIA_NATGAS_FLATTEN_WINTER
         )

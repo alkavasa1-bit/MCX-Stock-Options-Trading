@@ -463,10 +463,6 @@ def check_sl_breach_tick(
 def resolve_sl_exit_reason(pos: Any, profile: cfg.AssetProfile) -> str:
     """Shared stop-loss exit reason classifier for live and shadow positions."""
     del profile
-    if bool(getattr(pos, "gear2_active", False)):
-        return "EXIT_GEAR2_STEP_FLOOR"
-    if bool(getattr(pos, "gear1_active", False)):
-        return "EXIT_GEAR1_TRAIL_FLOOR"
     active_rung = int(getattr(pos, "active_rung", 0))
     stage = str(getattr(pos, "exit_stage", ""))
     if active_rung == 0:

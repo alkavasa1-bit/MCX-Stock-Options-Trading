@@ -1,5 +1,5 @@
 """Dynamic SSOT Config Loader & Startup Validator for MCX & NSE Stock Options Desk
-(v4.8 Paper Data-Collection Mode).
+(v4.9 Paper Data-Collection Mode).
 
 All editable trading parameters live strictly in root `trading_params.py`. This module
 dynamically exposes every constant from `trading_params.py` via `__getattr__` so adding
@@ -9,6 +9,7 @@ or changing any parameter is always a 1-file edit with zero duplicate re-exports
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib
 import os
 from pathlib import Path
 import threading
@@ -89,6 +90,7 @@ _VALID_SETUPS = frozenset(
         "ORB_SQUEEZE_BO",
         "ORB_PDHL_BO",
         "SWEEP_VWAP_TRAP",
+        "FAILED_BO_REV",
         "EMA_PULLBACK",
     }
 )
@@ -146,6 +148,16 @@ def _build_profiles(params_mod: Any = tp) -> Dict[str, AssetProfile]:
 
 PARAMS_LOCK = threading.RLock()
 PROFILES: Dict[str, AssetProfile] = _build_profiles(tp)
+
+
+def reload_params() -> None:
+    """Atomically reloads `trading_params.py`, validates invariants, and refreshes PROFILES."""
+    with PARAMS_LOCK:
+        reloaded = importlib.reload(tp)
+        new_profiles = _build_profiles(reloaded)
+        validate_config(profiles=new_profiles, params_mod=reloaded)
+        PROFILES.clear()
+        PROFILES.update(new_profiles)
 
 
 def __getattr__(name: str) -> Any:
@@ -235,10 +247,23 @@ def _validate_entry_limits(pm: Any) -> None:
         raise ConfigValidationError("MAX_PRE_ENTRY_IV_SPIKE_5M_PCT must be >= 0")
     if float(pm.MAX_ENTRY_VWAP_DIST_ATR) <= 0.0:
         raise ConfigValidationError("MAX_ENTRY_VWAP_DIST_ATR must be > 0")
-    if not (0.5 < float(pm.MAX_ENTRY_DAY_RANGE_POS) <= 1.0):
-        raise ConfigValidationError("MAX_ENTRY_DAY_RANGE_POS must be in (0.5, 1.0]")
     if float(pm.MAX_ENTRY_OPT_DRIFT_5M_R) <= 0.0:
         raise ConfigValidationError("MAX_ENTRY_OPT_DRIFT_5M_R must be > 0")
+    max_er = float(getattr(pm, "MAX_ENTRY_ER_13", 0.40))
+    if not (0.0 < max_er <= 1.0):
+        raise ConfigValidationError(f"MAX_ENTRY_ER_13 must be in (0, 1.0], got {max_er}")
+    ema_max_body = float(getattr(pm, "EMA_PULLBACK_MAX_BODY_RATIO", 0.55))
+    if not (0.25 < ema_max_body <= 1.0):
+        raise ConfigValidationError(
+            f"EMA_PULLBACK_MAX_BODY_RATIO must be in (0.25, 1.0], got {ema_max_body}"
+        )
+    nr_max_er = float(getattr(pm, "NR_SQUEEZE_MAX_ER_13", 0.30))
+    if not (0.0 < nr_max_er <= 1.0):
+        raise ConfigValidationError(
+            f"NR_SQUEEZE_MAX_ER_13 must be in (0, 1.0], got {nr_max_er}"
+        )
+    if float(getattr(pm, "SWEEP_TRAP_MAX_VWAP_ATR", 0.50)) <= 0.0:
+        raise ConfigValidationError("SWEEP_TRAP_MAX_VWAP_ATR must be > 0")
     sprd_100 = float(getattr(pm, "SPRD_TIGHT_SHADOW_100_PCT", 0.010))
     sprd_150 = float(getattr(pm, "SPRD_TIGHT_SHADOW_150_PCT", 0.015))
     if not (0.0 < sprd_100 < sprd_150 <= 0.20):
@@ -366,9 +391,9 @@ def validate_config(
                 raise ConfigValidationError(
                     f"FIXED_LOTS_BY_SYMBOL[{sym}]={lots_val} must be 1..{prof.max_lots_cap}"
                 )
+    known_syms = set(getattr(pm, "STOCK_UNIVERSE", ())) | {"CRUDEOIL", "NATGASMINI"}
     sym_setups = getattr(pm, "SYMBOL_ALLOWED_SETUPS", None)
     if isinstance(sym_setups, dict):
-        known_syms = set(getattr(pm, "STOCK_UNIVERSE", ())) | {"CRUDEOIL", "NATGASMINI"}
         for sym, setups_val in sym_setups.items():
             if sym not in known_syms:
                 raise ConfigValidationError(
@@ -383,3 +408,25 @@ def validate_config(
                     raise ConfigValidationError(
                         f"SYMBOL_ALLOWED_SETUPS[{sym}] has invalid setup {sn!r}"
                     )
+    paused_syms = getattr(pm, "PAUSED_SYMBOLS", ())
+    for sym in paused_syms:
+        if str(sym).upper() not in known_syms:
+            raise ConfigValidationError(
+                f"PAUSED_SYMBOLS contains unknown symbol {sym!r}"
+            )
+    sym_windows = getattr(pm, "SYMBOL_ENTRY_WINDOWS", None)
+    if isinstance(sym_windows, dict):
+        for sym, win in sym_windows.items():
+            if str(sym).upper() not in known_syms:
+                raise ConfigValidationError(
+                    f"SYMBOL_ENTRY_WINDOWS contains unknown symbol {sym!r}"
+                )
+            if not isinstance(win, (tuple, list)) or len(win) != 2:
+                raise ConfigValidationError(
+                    f"SYMBOL_ENTRY_WINDOWS[{sym}] must be (start_hhmm, end_hhmm)"
+                )
+            s_hm, e_hm = int(win[0]), int(win[1])
+            if s_hm >= e_hm:
+                raise ConfigValidationError(
+                    f"SYMBOL_ENTRY_WINDOWS[{sym}] start {s_hm} must be < end {e_hm}"
+                )

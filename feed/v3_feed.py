@@ -352,7 +352,7 @@ class UpstoxV3FeedClient:
                 status_name = str(status_val)
             parsed[str(seg)] = status_name
         if parsed:
-            self.segment_status = dict(parsed)
+            self.segment_status.update(parsed)
             self.last_market_info_ts = frame_ts
             if self._on_market_info is not None:
                 try:

@@ -137,15 +137,16 @@ class ExecutionEngine:
         is_exit: bool = False,
         exit_reason: str = "",
         *,
-        allow_thin_fill: bool = True,
+        allow_thin_fill: Optional[bool] = None,
         opt_risk_pts: Optional[float] = None,
         entry_params_snapshot: Optional[Dict[str, Any]] = None,
     ) -> m.FillEvent:
         """Executes a realistic 5-depth paper fill against live Ask/Bid + non-blocking
-        MPP slippage. Preserves full fixed lots on thin paper ask books (stamping
-        thin_depth_fill + depth_coverage_pct).
+        MPP slippage. Rejects thin-depth entries by default while allowing thin-depth
+        exits (stamping thin_depth_fill + depth_coverage_pct).
         """
         assert_paper_only_mode()
+        eff_allow_thin = bool(is_exit) if allow_thin_fill is None else bool(allow_thin_fill)
         oid = f"PAPER_{uuid.uuid4().hex[:10].upper()}"
         tag = f"EXP_{symbol[:8]}_{now.strftime('%H%M%S')}"[:40]
         max_quote_age = effective_quote_max_age(quote, is_exit=is_exit)
@@ -156,7 +157,7 @@ class ExecutionEngine:
                 order_side,
                 lots,
                 is_exit=is_exit,
-                allow_thin_fill=bool(allow_thin_fill),
+                allow_thin_fill=eff_allow_thin,
                 lane=lane.value,
                 opt_risk_pts=opt_risk_pts,
             )

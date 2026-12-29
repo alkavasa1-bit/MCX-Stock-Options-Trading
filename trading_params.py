@@ -1,6 +1,6 @@
 """
 trading_params.py — Single Control Plane for ALL Editable MCX & NSE Stock Options
-Parameters (v4.8 Paper Data-Collection Mode).
+Parameters (v4.9 Paper Data-Collection Mode).
 
 EDIT THIS FILE whenever you want to tune per-lane specs (CRUDEOIL, NATGASMINI,
 NSE_STOCK), session timings, DST/EIA windows, orthogonal entry filters, exit rules,
@@ -18,8 +18,8 @@ from typing import Dict, Tuple
 # =============================================================================
 # 1. DESK RUNTIME, PAPER-ONLY LOCK, AUTO-SCHEDULE & FEED RESILIENCE
 # =============================================================================
-STRATEGY_VERSION = "v4.8"
-STRATEGY_CHECKPOINT = "cp_20261229_v48_bridged_r_ladder"
+STRATEGY_VERSION = "v4.9"
+STRATEGY_CHECKPOINT = "cp_20261229_v49_full_overhaul"
 PAPER_ONLY_MODE = True
 PAPER_DATA_COLLECTION_POLICY = "FIXED_LOTS_NO_PNL_LOCKS_NO_LOT_DOWNGRADE"
 
@@ -93,8 +93,8 @@ GST_RATE = 0.18
 # SEBI CAS 2.0 (eff. Dec 7, 2026): NSE_EQ 09:15-15:30, CAS 15:30-15:40, NSE_FO 09:15-15:45
 
 # MCX Winter (US EST) Session End Shifts & Weekly EIA Inventory Windows (IST)
-MCX_WINTER_ENTRY_END_CRUDE = 2100
-MCX_WINTER_ENTRY_END_NATGAS = 2300
+MCX_WINTER_ENTRY_END_CRUDE = 2045
+MCX_WINTER_ENTRY_END_NATGAS = 2045
 
 # Wednesday US EDT (20:00 IST release)
 EIA_CRUDE_BLACKOUT_SUMMER: Tuple[int, int] = (1945, 2015)
@@ -130,28 +130,42 @@ STOCK_UNIVERSE: Tuple[str, ...] = (
 # Explicit fixed lots per symbol — NEVER downgraded or blocked on PnL/drawdown/thin depth
 FIXED_LOTS_BY_SYMBOL: Dict[str, int] = {
     "CRUDEOIL": 2,
-    "NATGASMINI": 3,
+    "NATGASMINI": 1,
     "SUNPHARMA": 3,
     "LT": 3,
     "M&M": 2,
     "BHARTIARTL": 2,
     "RELIANCE": 2,
-    "HDFCBANK": 2,
+    "HDFCBANK": 1,
     "ICICIBANK": 1,
     "INFY": 1,
 }
 
-# Per-symbol orthogonal setup specialization (2-3 setups per lane)
+# Symbols paused from new entries (universe preserved for Forensics & Instrument Lab)
+PAUSED_SYMBOLS: Tuple[str, ...] = ()
+
+# Per-symbol IST entry windows (overrides lane window when specified)
+SYMBOL_ENTRY_WINDOWS: Dict[str, Tuple[int, int]] = {
+    "LT": (930, 1300),
+    "INFY": (930, 1330),
+    "M&M": (1100, 1445),
+    "BHARTIARTL": (930, 1200),
+    "RELIANCE": (1100, 1445),
+    "HDFCBANK": (1000, 1445),
+    "ICICIBANK": (1000, 1400),
+}
+
+# Per-symbol orthogonal setup specialization (2-4 setups per lane)
 SYMBOL_ALLOWED_SETUPS: Dict[str, Tuple[str, ...]] = {
-    "CRUDEOIL":   ("ORB_SQUEEZE_BO", "SWEEP_VWAP_TRAP", "EMA_PULLBACK"),
-    "NATGASMINI": ("ORB_SQUEEZE_BO", "SWEEP_VWAP_TRAP", "EMA_PULLBACK"),
-    "SUNPHARMA":  ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP"),
-    "LT":         ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP"),
-    "INFY":       ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP"),
-    "M&M":        ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP"),
-    "RELIANCE":   ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP"),
-    "ICICIBANK":  ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP"),
-    "HDFCBANK":   ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP"),
+    "CRUDEOIL":   ("ORB_SQUEEZE_BO", "SWEEP_VWAP_TRAP", "FAILED_BO_REV"),
+    "NATGASMINI": ("ORB_SQUEEZE_BO", "SWEEP_VWAP_TRAP", "FAILED_BO_REV"),
+    "SUNPHARMA":  ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP", "EMA_PULLBACK"),
+    "LT":         ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP", "FAILED_BO_REV", "EMA_PULLBACK"),
+    "INFY":       ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP", "EMA_PULLBACK"),
+    "M&M":        ("FAILED_BO_REV", "EMA_PULLBACK"),
+    "RELIANCE":   ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP", "FAILED_BO_REV", "EMA_PULLBACK"),
+    "ICICIBANK":  ("SWEEP_VWAP_TRAP", "FAILED_BO_REV"),
+    "HDFCBANK":   ("SWEEP_VWAP_TRAP", "FAILED_BO_REV", "EMA_PULLBACK"),
     "BHARTIARTL": ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP"),
 }
 
@@ -183,10 +197,8 @@ MICRO_STUB_ENTRY_FRAC = 0.05
 ACCOUNT_CAPITAL_RS = 150_000.0
 # Global fallback floor (per-lane min_opt_risk_pct takes precedence)
 MIN_OPT_RISK_PCT = 0.08
-# Retail friction thresholds (spread & fee telemetry)
+# Retail friction threshold (spread telemetry)
 MAX_FRICTION_SPREAD_R = 0.20
-MAX_FRICTION_FEE_R = 0.15
-MAX_FRICTION_TOTAL_R = 0.30
 
 # =============================================================================
 # 6. MICROSTRUCTURE & ORTHOGONAL FILTER GOVERNANCE
@@ -200,10 +212,16 @@ EVAP_BID_MIN_TICKS = 5
 
 # Filter Governance: LIVE = enforce & log ghost; SHADOW = log tag without blocking; OFF = skip
 MAX_PRE_ENTRY_IV_SPIKE_5M_PCT = 1.5
-# Exhaustion Caps
+# Exhaustion, Entry-Logic & Microstructure Caps
 MAX_ENTRY_VWAP_DIST_ATR = 2.25
-MAX_ENTRY_DAY_RANGE_POS = 0.85
-MAX_ENTRY_OPT_DRIFT_5M_R = 0.50
+MAX_ENTRY_OPT_DRIFT_5M_R = 0.35
+MAX_ENTRY_ER_13 = 0.40
+MIN_ENTRY_OPT_OFI_Z = 0.0
+MAX_ENTRY_BODY_RATIO_SHADOW = 0.50
+EMA_PULLBACK_MAX_BODY_RATIO = 0.55
+EMA_PULLBACK_MAX_RANGE_ATR = 1.35
+NR_SQUEEZE_MAX_ER_13 = 0.30
+SWEEP_TRAP_MAX_VWAP_ATR = 0.50
 SPRD_TIGHT_SHADOW_100_PCT = 0.010
 SPRD_TIGHT_SHADOW_150_PCT = 0.015
 
@@ -217,34 +235,50 @@ MCX_SHADOW_FLOW_OFI_Z = -1.50
 FILTER_ACTION: Dict[str, str] = {
     "EVAPORATING_BID":         "LIVE",
     "EXHAUSTION_EXTENDED":     "LIVE",
+    "ER13_EXHAUSTED":          "LIVE",
+    "OI_QUADRANT_HOSTILE":     "LIVE",
+    "NO_1M_IGNITION":          "LIVE",
+    "OPT_OFI_HOSTILE":         "SHADOW",
+    "CLIMAX_BODY_BAR":         "SHADOW",
     "IV_SPIKE_PRE5M":          "SHADOW",
     "COUNTER_NIFTY_WEAK_RS":   "SHADOW",
     "SPRD_TIGHT_SHADOW":       "SHADOW",
     "MCX_BOOK_FLOW_DEAD_BAND": "SHADOW",
-    "MCX_OI_QUADRANT_HOSTILE": "SHADOW",
 }
 
 FILTER_ACTION_BY_PROFILE: Dict[str, Dict[str, str]] = {
     "CRUDEOIL": {
         "EVAPORATING_BID": "LIVE",
         "EXHAUSTION_EXTENDED": "LIVE",
+        "ER13_EXHAUSTED": "LIVE",
+        "OI_QUADRANT_HOSTILE": "LIVE",
+        "NO_1M_IGNITION": "LIVE",
+        "OPT_OFI_HOSTILE": "SHADOW",
+        "CLIMAX_BODY_BAR": "SHADOW",
         "IV_SPIKE_PRE5M": "SHADOW",
         "MCX_BOOK_FLOW_DEAD_BAND": "SHADOW",
-        "MCX_OI_QUADRANT_HOSTILE": "SHADOW",
     },
     "NATGASMINI": {
         "EVAPORATING_BID": "LIVE",
         "EXHAUSTION_EXTENDED": "LIVE",
+        "ER13_EXHAUSTED": "LIVE",
+        "OI_QUADRANT_HOSTILE": "LIVE",
+        "NO_1M_IGNITION": "LIVE",
+        "OPT_OFI_HOSTILE": "SHADOW",
+        "CLIMAX_BODY_BAR": "SHADOW",
         "IV_SPIKE_PRE5M": "SHADOW",
         "MCX_BOOK_FLOW_DEAD_BAND": "SHADOW",
-        "MCX_OI_QUADRANT_HOSTILE": "SHADOW",
     },
     "NSE_STOCK": {
         "EVAPORATING_BID": "LIVE",
         "EXHAUSTION_EXTENDED": "LIVE",
+        "ER13_EXHAUSTED": "LIVE",
+        "OI_QUADRANT_HOSTILE": "LIVE",
+        "NO_1M_IGNITION": "LIVE",
+        "OPT_OFI_HOSTILE": "SHADOW",
+        "CLIMAX_BODY_BAR": "SHADOW",
         "IV_SPIKE_PRE5M": "SHADOW",
         "MCX_BOOK_FLOW_DEAD_BAND": "OFF",
-        "MCX_OI_QUADRANT_HOSTILE": "OFF",
     },
 }
 
@@ -256,12 +290,12 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "lane": "MCX_CRUDE",
         "exchange": "MCX_FO",
         "entry_start_hhmm": 1330,
-        "entry_end_hhmm": 2100,
+        "entry_end_hhmm": 2045,
         "eod_flatten_hhmm_summer": 2315,
         "eod_flatten_hhmm_winter": 2335,
         "min_dte_trading_days": 1,
         "signal_timeframe_min": 5,
-        "allowed_setups": ("ORB_SQUEEZE_BO", "SWEEP_VWAP_TRAP", "EMA_PULLBACK"),
+        "allowed_setups": ("ORB_SQUEEZE_BO", "SWEEP_VWAP_TRAP", "FAILED_BO_REV"),
         "evaporating_bid_ratio": 0.35,
         "ema_fast": 9,
         "ema_slow": 21,
@@ -281,15 +315,15 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "min_opt_risk_pct": 0.06,
         "max_opt_risk_pct": 0.18,
         "opt_stop_confirm_ticks": 1,
-        "rung03_arm_r": 0.30,
+        "rung03_arm_r": 0.0,
         "rung03_floor_r": -0.30,
         "rung1_arm_r": 0.85,
         "rung1_floor_r": 0.35,
         "rung2_arm_r": 1.50,
-        "rung2_floor_r": 1.00,
+        "rung2_floor_r": 1.15,
         "post_rung2_trail_r": 0.35,
-        "rung3_target_r": 3.50,
-        "extra_rungs": ((0.55, 0.05), (1.15, 0.60), (1.30, 0.80)),
+        "rung3_target_r": 2.75,
+        "extra_rungs": ((0.65, 0.15),),
         "capital_rs": 150_000.0,
         "max_lots_cap": 2,
         "max_concurrent": 1,
@@ -298,12 +332,12 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "lane": "MCX_NATGAS",
         "exchange": "MCX_FO",
         "entry_start_hhmm": 1330,
-        "entry_end_hhmm": 2230,
+        "entry_end_hhmm": 2045,
         "eod_flatten_hhmm_summer": 2315,
         "eod_flatten_hhmm_winter": 2335,
         "min_dte_trading_days": 1,
         "signal_timeframe_min": 5,
-        "allowed_setups": ("ORB_SQUEEZE_BO", "SWEEP_VWAP_TRAP", "EMA_PULLBACK"),
+        "allowed_setups": ("ORB_SQUEEZE_BO", "SWEEP_VWAP_TRAP", "FAILED_BO_REV"),
         "evaporating_bid_ratio": 0.35,
         "ema_fast": 9,
         "ema_slow": 21,
@@ -320,18 +354,18 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "min_day_vol_lots": 10,
         "delta_bounds": (0.28, 0.82),
         "sl_atr_mult": 1.60,
-        "min_opt_risk_pct": 0.10,
+        "min_opt_risk_pct": 0.06,
         "max_opt_risk_pct": 0.22,
         "opt_stop_confirm_ticks": 1,
-        "rung03_arm_r": 0.30,
+        "rung03_arm_r": 0.0,
         "rung03_floor_r": -0.30,
         "rung1_arm_r": 0.85,
         "rung1_floor_r": 0.35,
         "rung2_arm_r": 1.50,
         "rung2_floor_r": 1.00,
         "post_rung2_trail_r": 0.35,
-        "rung3_target_r": 3.50,
-        "extra_rungs": ((0.55, 0.05), (1.15, 0.60), (1.30, 0.80)),
+        "rung3_target_r": 2.75,
+        "extra_rungs": (),
         "capital_rs": 150_000.0,
         "max_lots_cap": 3,
         "max_concurrent": 1,
@@ -345,7 +379,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "eod_flatten_hhmm_winter": 1515,
         "min_dte_trading_days": 1,
         "signal_timeframe_min": 5,
-        "allowed_setups": ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP"),
+        "allowed_setups": ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP", "EMA_PULLBACK"),
         "evaporating_bid_ratio": 0.40,
         "ema_fast": 9,
         "ema_slow": 21,
@@ -365,15 +399,15 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "min_opt_risk_pct": 0.08,
         "max_opt_risk_pct": 0.22,
         "opt_stop_confirm_ticks": 1,
-        "rung03_arm_r": 0.30,
+        "rung03_arm_r": 0.0,
         "rung03_floor_r": -0.30,
         "rung1_arm_r": 0.80,
         "rung1_floor_r": 0.30,
         "rung2_arm_r": 1.50,
-        "rung2_floor_r": 1.00,
+        "rung2_floor_r": 1.15,
         "post_rung2_trail_r": 0.35,
-        "rung3_target_r": 3.00,
-        "extra_rungs": ((0.55, 0.05), (1.15, 0.60), (1.30, 0.80)),
+        "rung3_target_r": 2.50,
+        "extra_rungs": ((0.65, 0.15),),
         "capital_rs": 150_000.0,
         "max_lots_cap": 3,
         "max_concurrent": 6,
@@ -399,7 +433,6 @@ SHADOW_VARIANTS: Dict[str, Dict[str, object]] = {
         "post_rung2_trail_r": 0.0,
         "extra_rungs": (),
     },
-    # Prior unbridged v4.8 ladder control (no intermediate R0.55/R1.15/R1.30 rungs)
     "V2_R_GEAR1_TRAIL": {
         "mode": "CLASSIC_3RUNG",
         "rung3_target_r": 3.50,
@@ -411,18 +444,10 @@ SHADOW_VARIANTS: Dict[str, Dict[str, object]] = {
         "rung3_target_r": 3.50,
         "post_rung2_trail_r": 0.25,
     },
-    # Ablation counterfactuals isolating each bridged rung + unclamped structural-R
-    "V4_MID_BE_055": {
+    # Cost-aware mid-tier breakeven shield (+0.70R -> +0.20R covers fees + slippage)
+    "V4_MID_BE_070": {
         "mode": "CLASSIC_3RUNG",
-        "extra_rungs": ((0.55, 0.05),),
-    },
-    "V5_MID_LOCK_115": {
-        "mode": "CLASSIC_3RUNG",
-        "extra_rungs": ((1.15, 0.60),),
-    },
-    "V6_MID_COMBO": {
-        "mode": "CLASSIC_3RUNG",
-        "extra_rungs": ((0.55, 0.05), (1.15, 0.60)),
+        "extra_rungs": ((0.70, 0.20),),
     },
     "V7_STRUCTURAL_R": {
         "mode": "CLASSIC_3RUNG",

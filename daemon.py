@@ -1,4 +1,4 @@
-"""Isolated Asyncio Supervisor for MCX Energy & NSE Single-Stock Options (v4.8
+"""Isolated Asyncio Supervisor for MCX Energy & NSE Single-Stock Options (v4.9
 Paper Data Collection — Fixed Lots, No Daily PnL Locks, Automatic Provenance).
 """
 
@@ -685,7 +685,6 @@ class ExpansionDaemon:
         *,
         open_pos_side: Optional[str] = None,
         lane_info: Optional[Dict[str, Any]] = None,
-        sym_trades_today: int = 0,
         vwap_dist_atr: Optional[float] = None,
     ) -> Tuple[str, int]:
         if market_closed:
@@ -693,7 +692,7 @@ class ExpansionDaemon:
         if open_pos_side:
             return f"In trade ({open_pos_side})", 0
         hm = clock.hhmm(now_ist)
-        e_start, e_end = clock.effective_entry_window(prof, now_ist)
+        e_start, e_end = clock.effective_entry_window(prof, now_ist, symbol=sym)
         if hm < e_start or hm > e_end:
             return "Outside window", 4
         if lane_info:
@@ -706,6 +705,10 @@ class ExpansionDaemon:
             return "EIA blackout", 3
         if prof.exchange == "NSE_FO" and self.resolver.is_in_fo_ban(sym):
             return "F&O ban", 3
+        if prof.exchange == "NSE_FO" and self.resolver.is_in_earnings_blackout(
+            sym, now_ist.date()
+        ):
+            return "Earnings blackout", 3
         if snap.bars_count < 15 or snap.atr14 <= 0:
             return "Warming up", 4
         max_vwap_atr = float(getattr(cfg, "MAX_ENTRY_VWAP_DIST_ATR", 2.25))
@@ -827,7 +830,7 @@ class ExpansionDaemon:
                 s_ltp = sq.ltp
             else:
                 s_ltp = sp.last_live_bid if sp.last_live_bid > 0 else sp.entry_fill
-            s_unr_inr = (s_ltp - sp.entry_fill) * sp.contract.lot_size
+            s_unr_inr = (s_ltp - sp.entry_fill) * sp.total_units
             s_unr_r = (s_ltp - sp.entry_fill) / max(0.05, sp.opt_risk_pts)
             open_shadows.append(
                 {
@@ -840,6 +843,7 @@ class ExpansionDaemon:
                     "trading_symbol": sp.contract.trading_symbol,
                     "side": sp.contract.side.value,
                     "entry_ts": sp.entry_ts.isoformat(),
+                    "lots": sp.lots,
                     "lot_size": sp.contract.lot_size,
                     "entry_fill": sp.entry_fill,
                     "opt_risk_pts": sp.opt_risk_pts,
@@ -1122,7 +1126,6 @@ class ExpansionDaemon:
                     market_closed,
                     open_pos_side=open_pos_side,
                     lane_info=lane_status.get(lane_val),
-                    sym_trades_today=sym_trades_today,
                     vwap_dist_atr=vwap_dist_atr,
                 )
                 row = {
@@ -1902,7 +1905,7 @@ class ExpansionDaemon:
                 s_bid = (
                     q.bid
                     if q.bid > 0
-                    else (book_price(q, sp.contract, m.OrderSide.SELL, 1, is_exit=True) or 0.0)
+                    else (book_price(q, sp.contract, m.OrderSide.SELL, sp.lots, is_exit=True) or 0.0)
                 )
             else:
                 s_bid = sp.last_live_bid if (sp.last_live_bid or 0.0) > 0 else 0.0
@@ -2029,7 +2032,7 @@ class ExpansionDaemon:
                         else 0.0
                     )
                     sized_sh = book_price(
-                        quote, sp.contract, m.OrderSide.SELL, 1, is_exit=True
+                        quote, sp.contract, m.OrderSide.SELL, sp.lots, is_exit=True
                     )
                     shadow_bid = (
                         sized_sh
@@ -2172,8 +2175,8 @@ class ExpansionDaemon:
                 )
             )
             return False
-        # Paper data-collection policy: preserve exact fixed lots, never downgrade or
-        # abort on thin depth; fill shortfall at worst valid ask level and stamp telemetry.
+        # Paper execution realism: enforce full L5 depth coverage on entries
+        # (thin-depth entries reject cleanly rather than filling phantom liquidity).
         eff_lots = max(1, int(lots))
         opt_max_age = effective_quote_max_age(q, is_exit=False)
         thin_depth_fill = False
@@ -2185,7 +2188,7 @@ class ExpansionDaemon:
                 m.OrderSide.BUY,
                 eff_lots,
                 is_exit=False,
-                allow_thin_fill=True,
+                allow_thin_fill=False,
                 lane=sig.lane.value,
                 opt_risk_pts=sig.opt_risk_pts,
             )
@@ -2206,7 +2209,6 @@ class ExpansionDaemon:
             lots=eff_lots,
             quote=q,
             now=now,
-            allow_thin_fill=True,
             opt_risk_pts=sig.opt_risk_pts,
             entry_params_snapshot=entry_snap,
         )
@@ -2337,7 +2339,13 @@ class ExpansionDaemon:
                     # open for option exits and 5m bars until 15:45.
                     if (
                         quote.instrument_key.startswith("NSE_EQ|")
-                        and not clock.is_exchange_market_open("NSE_EQ", now)
+                        and not clock.is_exchange_market_open(
+                            "NSE_EQ",
+                            now,
+                            session_window=self.resolver.session_window_for(
+                                now.date(), "NSE_EQ"
+                            ),
+                        )
                     ):
                         continue
                     closed_bars = self.md.on_tick(quote)
@@ -2452,6 +2460,9 @@ class ExpansionDaemon:
             if clock.is_us_dst(now)
             else nse_prof.eod_flatten_hhmm_winter
         )
+        nse_win = self.resolver.session_window_for(now.date(), "NSE_FO")
+        if nse_win is not None:
+            nse_eod_hm = min(nse_eod_hm, clock._add_hhmm_minutes(nse_win[1], -15))
         if hm >= nse_eod_hm and self._nse_shadow_flattened_day != today_iso:
             for tid, pos in list(self.positions.open_positions.items()):
                 if pos.lane == m.Lane.NSE_STOCKS:
@@ -2476,8 +2487,12 @@ class ExpansionDaemon:
                     nse_eod_hm,
                 )
 
+        mcx_eod_hm = mcx_eod_flatten_hhmm(now)
+        mcx_win = self.resolver.session_window_for(now.date(), "MCX_FO")
+        if mcx_win is not None:
+            mcx_eod_hm = min(mcx_eod_hm, clock._add_hhmm_minutes(mcx_win[1], -15))
         if (
-            hm >= mcx_eod_flatten_hhmm(now)
+            hm >= mcx_eod_hm
             and self._mcx_shadow_flattened_day != today_iso
         ):
             mcx_lanes = (m.Lane.MCX_CRUDE, m.Lane.MCX_NATGAS)

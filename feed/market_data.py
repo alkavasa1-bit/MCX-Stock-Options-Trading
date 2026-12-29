@@ -37,40 +37,6 @@ class OrderbookFlow:
     is_evaporating_bid: bool = False
 
 
-def analyze_orderbook(
-    quote: m.Quote, evap_ratio: Optional[float] = None
-) -> OrderbookFlow:
-    """Zero-lag orderbook evaporating-bid and top-of-book flow detector."""
-    if not quote.bid_depth or not quote.ask_depth:
-        return OrderbookFlow(has_depth=False)
-
-    top3_b = quote.top3_bid_qty
-    top3_a = quote.top3_ask_qty
-    top5_b = quote.top5_bid_qty
-    top5_a = quote.top5_ask_qty
-
-    top3_ratio = (top3_b / float(top3_a)) if top3_a > 0 else 1.0
-    if quote.tbq > 0 and quote.tsq > 0:
-        total_ratio = quote.tbq / float(quote.tsq)
-    else:
-        total_ratio = (top5_b / float(top5_a)) if top5_a > 0 else 1.0
-
-    eff_evap_ratio = float(
-        cfg.BOOK_EVAPORATING_BID_RATIO if evap_ratio is None else evap_ratio
-    )
-    evap = eff_evap_ratio > 0.0 and top3_a > 0 and top3_ratio < eff_evap_ratio
-
-    return OrderbookFlow(
-        has_depth=True,
-        top3_bid_qty=top3_b,
-        top3_ask_qty=top3_a,
-        top5_bid_qty=top5_b,
-        top5_ask_qty=top5_a,
-        top3_flow_ratio=round(top3_ratio, 3),
-        total_flow_ratio=round(total_ratio, 3),
-        is_evaporating_bid=evap,
-    )
-
 
 def classify_oi_regime(
     price_delta: Optional[float], oi_delta: Optional[int]
@@ -999,28 +965,6 @@ class MarketDataStore:
             bars_count=len(s.bars),
         )
 
-
-    def donchian_levels(
-        self,
-        instrument_key: str,
-        tf_min: int,
-        lookback: int,
-        *,
-        include_latest: bool = False,
-        skip_latest: Optional[int] = None,
-    ) -> Tuple[float, float]:
-        s = self._series.get((instrument_key, tf_min))
-        skip = (
-            (0 if include_latest else 1)
-            if skip_latest is None
-            else max(0, int(skip_latest))
-        )
-        required = lookback + skip
-        if s is None or lookback <= 0 or len(s.bars) < required:
-            return 0.0, 0.0
-        bars = list(s.bars)
-        window = bars[-lookback:] if skip == 0 else bars[-(lookback + skip) : -skip]
-        return max(b.high for b in window), min(b.low for b in window)
 
     def session_time_range(
         self,

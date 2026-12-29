@@ -1,26 +1,23 @@
-"""Server-side 360° Instrument Lab, Pairwise Filter Mix-and-Match & Auto-Diff Config Ledger.
+"""Server-side 360° Instrument Lab, Live Parameter Controls & Change History.
 
-Pure read-only analysis + config-diff ledger (`checkpoints/config_ledger.jsonl`).
-Never mutates `trading_params.py` or any backend strategy/execution state.
-
-Guardrails enforced server-side:
-  1. 20-Trade Statistical Gate: recommendations unlock at n >= 20 in current epoch
-     (or Emergency Bleed Override: n >= 10, PF < 0.40, Net <= -₹5,000).
-  2. Pairwise Filter Mix-and-Match (depth <= 2): evaluates single-filter toggles and
-     2-filter combinations with sample (>=20 lane ghosts), marginal edge (>=₹1,500 & |AvgR|>=0.15),
-     day-consistency (>=60% days), and NSE_STOCK sibling collateral check (<=2 stocks hurt).
-  3. Auto-Diff Config Ledger: hashes canonical `trading_params.py` state on load; any edit
-     automatically appends a diff entry and starts a new Before-vs-After monitoring epoch.
+Reads trade, shadow, and filter telemetry for all 10 instruments and supports
+direct, validated live edits to `trading_params.py` (pause/activate symbols,
+lot sizes, trading windows, setups, and entry filters) with automatic backup
+and in-process config reload (`core.config.reload_params`).
 """
 
 from __future__ import annotations
 
+import ast
 from collections import defaultdict
 import hashlib
 from itertools import combinations
 import json
-import math
+import logging
+import os
 from pathlib import Path
+import random
+import shutil
 import threading
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -52,6 +49,20 @@ FILTER_MIN_IMPACT_INR = 1500.0
 FILTER_MIN_ABS_R = 0.15
 FILTER_MIN_DAY_WIN_PCT = 60.0
 FILTER_MAX_SIBLINGS_HURT = 2
+FILTER_MIN_BOOT_PROB_POS = 80.0
+BOOTSTRAP_DRAWS = 5000
+BOOTSTRAP_SEED = 42
+
+# All currently implemented setups available per profile (used for click-to-activate/pause)
+LANE_VALID_SETUPS: Dict[str, Tuple[str, ...]] = {
+    "CRUDEOIL": ("ORB_SQUEEZE_BO", "SWEEP_VWAP_TRAP", "FAILED_BO_REV", "EMA_PULLBACK"),
+    "NATGASMINI": ("ORB_SQUEEZE_BO", "SWEEP_VWAP_TRAP", "FAILED_BO_REV", "EMA_PULLBACK"),
+    "NSE_STOCK": ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP", "FAILED_BO_REV", "EMA_PULLBACK"),
+}
+
+log = logging.getLogger("mcx.instrument_lab")
+
+_PARAMS_WRITE_LOCK = threading.Lock()
 
 
 def _all_instruments() -> List[Tuple[str, str, str]]:
@@ -73,18 +84,18 @@ def _profile_filters_map(prof_key: str) -> Dict[str, str]:
 
 
 def _symbol_allowed_setups(sym: str, prof_key: str) -> Tuple[List[str], List[str], List[str]]:
-    """Returns (all_profile_setups, active_setups, blocked_setups)."""
+    """Returns (all_valid_lane_setups, active_setups, paused_setups)."""
     prof = cfg.PROFILES[prof_key]
     profile_all = list(prof.allowed_setups)
+    lane_all = list(LANE_VALID_SETUPS.get(prof_key, prof.allowed_setups))
     sym_allowed_map = getattr(cfg, "SYMBOL_ALLOWED_SETUPS", {}) or {}
     if sym in sym_allowed_map:
-        allowed = [str(s) for s in sym_allowed_map[sym]]
+        active = [str(s) for s in sym_allowed_map[sym]]
     else:
-        allowed = list(profile_all)
-    blocked: List[str] = []
-    active = list(allowed)
-    universe = list(dict.fromkeys(profile_all + allowed))
-    return universe, active, blocked
+        active = list(profile_all)
+    universe = list(dict.fromkeys(lane_all + profile_all + active))
+    paused = [s for s in universe if s not in active]
+    return universe, active, paused
 
 
 def _build_canonical_config_snapshot() -> Dict[str, Any]:
@@ -123,11 +134,16 @@ def _build_canonical_config_snapshot() -> Dict[str, Any]:
             "filters": _profile_filters_map(prof_key),
         }
 
+    paused_set = {str(s).upper() for s in getattr(cfg, "PAUSED_SYMBOLS", ())}
+    sym_wins = getattr(cfg, "SYMBOL_ENTRY_WINDOWS", {}) or {}
     for sym, prof_key, _ in _all_instruments():
         _, active, blocked = _symbol_allowed_setups(sym, prof_key)
+        win = sym_wins.get(sym)
         symbols_cfg[sym] = {
             "profile": prof_key,
             "lots": int(lots_map.get(sym, 1)),
+            "paused": sym in paused_set,
+            "entry_window": [int(win[0]), int(win[1])] if win and len(win) == 2 else None,
             "active_setups": sorted(active),
             "blocked_setups": sorted(blocked),
         }
@@ -135,6 +151,10 @@ def _build_canonical_config_snapshot() -> Dict[str, Any]:
     return {
         "strategy_version": str(getattr(cfg, "STRATEGY_VERSION", "")),
         "strategy_checkpoint": str(getattr(cfg, "STRATEGY_CHECKPOINT", "")),
+        "global_caps": {
+            "max_entry_er_13": round(float(getattr(cfg, "MAX_ENTRY_ER_13", 0.40)), 3),
+            "max_entry_opt_drift_5m_r": round(float(getattr(cfg, "MAX_ENTRY_OPT_DRIFT_5M_R", 0.35)), 3),
+        },
         "profiles": profiles_cfg,
         "symbols": symbols_cfg,
     }
@@ -144,6 +164,7 @@ def _hash_snapshot(snap: Dict[str, Any]) -> str:
     # Hash tunable knobs only
     core_obj = {
         "strategy_version": snap.get("strategy_version"),
+        "global_caps": snap.get("global_caps"),
         "profiles": snap.get("profiles"),
         "symbols": snap.get("symbols"),
     }
@@ -173,6 +194,26 @@ def _diff_snapshots(
                     "key": f"FIXED_LOTS_BY_SYMBOL[{sym}]",
                     "old": ps.get("lots"),
                     "new": cs.get("lots"),
+                }
+            )
+            affected.add(sym)
+        if bool(ps.get("paused")) != bool(cs.get("paused")):
+            diffs.append(
+                {
+                    "scope": sym,
+                    "key": f"PAUSED_SYMBOLS[{sym}]",
+                    "old": bool(ps.get("paused")),
+                    "new": bool(cs.get("paused")),
+                }
+            )
+            affected.add(sym)
+        if ps.get("entry_window") != cs.get("entry_window"):
+            diffs.append(
+                {
+                    "scope": sym,
+                    "key": f"SYMBOL_ENTRY_WINDOWS[{sym}]",
+                    "old": ps.get("entry_window"),
+                    "new": cs.get("entry_window"),
                 }
             )
             affected.add(sym)
@@ -248,6 +289,21 @@ def _diff_snapshots(
                 )
                 affected.update(inst_by_prof.get(pk, []))
 
+    prev_caps = prev.get("global_caps") or {}
+    cur_caps = cur.get("global_caps") or {}
+    all_syms = [s for s, _, _ in _all_instruments()]
+    for gk in sorted(set(prev_caps) | set(cur_caps)):
+        if prev_caps.get(gk) != cur_caps.get(gk):
+            diffs.append(
+                {
+                    "scope": "ALL",
+                    "key": f"GLOBAL_CAPS[{gk}]",
+                    "old": prev_caps.get(gk),
+                    "new": cur_caps.get(gk),
+                }
+            )
+            affected.update(all_syms)
+
     return diffs, sorted(affected)
 
 
@@ -295,7 +351,8 @@ def _sync_config_ledger(
             try:
                 append_jsonl_locked(ledger_path, new_entry)
                 entries = list(entries) + [new_entry]
-            except Exception:
+            except Exception as exc:
+                log.debug("Could not append config_ledger entry: %s", exc)
                 entries = list(entries) + [new_entry]
 
     return entries, cur_snap, cur_hash
@@ -323,6 +380,50 @@ def _ghost_dedup_key(g: Dict[str, Any]) -> str:
     )
 
 
+def _bootstrap_expectancy(
+    values: List[float],
+    *,
+    n_boot: int = BOOTSTRAP_DRAWS,
+    seed: int = BOOTSTRAP_SEED,
+) -> Dict[str, Any]:
+    """Deterministic bootstrap distribution of sample mean expectancy (stdlib random).
+
+    Returns 5th/50th/95th percentile mean and % of bootstrap draws strictly > 0.
+    """
+    n = len(values)
+    if n == 0:
+        return {"n": 0, "p05": 0.0, "p50": 0.0, "p95": 0.0, "prob_pos_pct": 0.0}
+    if n == 1:
+        v = float(values[0])
+        return {
+            "n": 1,
+            "p05": round(v, 4),
+            "p50": round(v, 4),
+            "p95": round(v, 4),
+            "prob_pos_pct": 100.0 if v > 0.0 else 0.0,
+        }
+    rng = random.Random(seed)
+    inv_n = 1.0 / n
+    vals = [float(x) for x in values]
+    draws = max(1, int(n_boot))
+    means: List[float] = []
+    pos_cnt = 0
+    for _ in range(draws):
+        m_val = sum(rng.choices(vals, k=n)) * inv_n
+        means.append(m_val)
+        if m_val > 0.0:
+            pos_cnt += 1
+    means.sort()
+    k = len(means)
+    return {
+        "n": n,
+        "p05": round(means[min(k - 1, int(0.05 * k))], 4),
+        "p50": round(means[min(k - 1, int(0.50 * k))], 4),
+        "p95": round(means[min(k - 1, int(0.95 * k))], 4),
+        "prob_pos_pct": round((pos_cnt / k) * 100.0, 1),
+    }
+
+
 def _eval_filter_toggle_metrics(
     items: List[Dict[str, Any]],
     mode: str,
@@ -341,6 +442,10 @@ def _eval_filter_toggle_metrics(
             "day_wins": 0,
             "total_days": 0,
             "by_sym_impact": {},
+            "boot_p05_r": 0.0,
+            "boot_p50_r": 0.0,
+            "boot_p95_r": 0.0,
+            "boot_prob_pos_pct": 0.0,
         }
     tot_net = sum(_sf(x.get("net_pnl_inr")) for x in items)
     wins = sum(1 for x in items if _sf(x.get("net_pnl_inr")) > 0)
@@ -354,10 +459,12 @@ def _eval_filter_toggle_metrics(
 
     by_day: Dict[str, float] = defaultdict(float)
     by_sym: Dict[str, float] = defaultdict(float)
+    signed_rs: List[float] = []
     for x in items:
         d = str(x.get("exit_ts") or x.get("entry_ts") or "")[:10]
         s = str(x.get("symbol") or "").upper()
         val = _sf(x.get("net_pnl_inr")) * sign_mult
+        signed_rs.append(_sf(x.get("net_r")) * sign_mult)
         if d:
             by_day[d] += val
         if s:
@@ -366,6 +473,7 @@ def _eval_filter_toggle_metrics(
     total_days = len(by_day)
     day_wins = sum(1 for v in by_day.values() if v > 0.5)
     day_win_pct = (day_wins / total_days) * 100.0 if total_days else 0.0
+    boot = _bootstrap_expectancy(signed_rs) if n >= 5 else {"p05": 0.0, "p50": 0.0, "p95": 0.0, "prob_pos_pct": 0.0}
     return {
         "n": n,
         "wins": wins,
@@ -377,6 +485,10 @@ def _eval_filter_toggle_metrics(
         "day_wins": day_wins,
         "total_days": total_days,
         "by_sym_impact": dict(by_sym),
+        "boot_p05_r": boot["p05"],
+        "boot_p50_r": boot["p50"],
+        "boot_p95_r": boot["p95"],
+        "boot_prob_pos_pct": boot["prob_pos_pct"],
     }
 
 
@@ -410,6 +522,7 @@ def _build_filter_analysis(
         mode = active_filters.get(fk, "OFF")
         if mode == "OFF" and fk not in by_f_lane:
             continue
+        is_legacy = (mode == "OFF") or (fk not in active_filters)
         lm = _eval_filter_toggle_metrics(by_f_lane.get(fk, []), mode if mode in ("LIVE", "SHADOW") else "SHADOW")
         sm = _eval_filter_toggle_metrics(by_f_sym.get(fk, []), mode if mode in ("LIVE", "SHADOW") else "SHADOW")
         single_impacts[fk] = lm["impact_inr"]
@@ -431,29 +544,38 @@ def _build_filter_analysis(
         passes_edge = lm["impact_inr"] >= FILTER_MIN_IMPACT_INR and abs(lm["avg_r"]) >= FILTER_MIN_ABS_R
         passes_days = lm["day_win_pct"] >= FILTER_MIN_DAY_WIN_PCT
         passes_collateral = (prof_key != "NSE_STOCK") or (siblings_hurt <= FILTER_MAX_SIBLINGS_HURT)
+        passes_boot = lm["boot_prob_pos_pct"] >= FILTER_MIN_BOOT_PROB_POS
 
-        if not passes_sample:
-            verdict = f"COLLECT ({lm['n']}/{FILTER_LANE_MIN_GHOSTS})"
+        if is_legacy:
+            verdict = "Legacy"
             v_tone = "neu"
             actionable = False
-        elif mode == "SHADOW" and passes_edge and passes_days and passes_collateral:
-            verdict = "PROMOTE → LIVE"
+        elif not passes_sample:
+            verdict = f"Collecting ({lm['n']}/{FILTER_LANE_MIN_GHOSTS})"
+            v_tone = "neu"
+            actionable = False
+        elif mode == "SHADOW" and passes_edge and passes_days and passes_collateral and passes_boot:
+            verdict = "Activate Live"
             v_tone = "pos"
             actionable = True
-        elif mode == "LIVE" and passes_edge and passes_days and passes_collateral:
-            verdict = "LOOSEN → SHADOW"
+        elif mode == "LIVE" and passes_edge and passes_days and passes_collateral and passes_boot:
+            verdict = "Switch to Shadow"
             v_tone = "warn"
             actionable = True
         elif passes_edge and not passes_collateral:
-            verdict = f"BLOCKED ({siblings_hurt} syms hurt)"
+            verdict = f"Hurts {siblings_hurt} Stocks"
             v_tone = "neg"
             actionable = False
         elif passes_edge and not passes_days:
-            verdict = f"OUTLIER ({lm['day_win_pct']:.0f}%d)"
+            verdict = f"Inconsistent ({lm['day_win_pct']:.0f}% days)"
+            v_tone = "warn"
+            actionable = False
+        elif passes_edge and not passes_boot:
+            verdict = f"Noisy Edge ({lm['boot_prob_pos_pct']:.0f}% +)"
             v_tone = "warn"
             actionable = False
         else:
-            verdict = "KEEP"
+            verdict = "Keep As Is"
             v_tone = "neu"
             actionable = False
 
@@ -462,14 +584,15 @@ def _build_filter_analysis(
                 "key": fk,
                 "label": _filter_label(fk),
                 "mode": mode,
+                "is_legacy": is_legacy,
                 "proposed_mode": proposed_mode,
                 "sym_n": sm["n"],
-                "sym_wl_s": f"{sm['n']} ({sm['wins']}·{sm['n'] - sm['wins']})",
+                "sym_wl_s": f"{sm['n']} ({sm['wins']}W/{sm['n'] - sm['wins']}L)",
                 "sym_net_s": fmt_inr(sm["tot_net"]),
                 "sym_net_sign": _sign(sm["tot_net"]),
                 "sym_r_s": fmt_r(sm["avg_r"]) if sm["n"] else "—",
                 "lane_n": lm["n"],
-                "lane_wl_s": f"{lm['n']} ({lm['wins']}·{lm['n'] - lm['wins']})",
+                "lane_wl_s": f"{lm['n']} ({lm['wins']}W/{lm['n'] - lm['wins']}L)",
                 "lane_net_s": fmt_inr(lm["tot_net"]),
                 "lane_net_sign": _sign(lm["tot_net"]),
                 "lane_r_s": fmt_r(lm["avg_r"]) if lm["n"] else "—",
@@ -478,10 +601,12 @@ def _build_filter_analysis(
                 "impact_sign": _sign(lm["impact_inr"]),
                 "day_win_s": f"{lm['day_win_pct']:.0f}% ({lm['day_wins']}/{lm['total_days']}d)" if lm["total_days"] else "—",
                 "day_win_pct": round(lm["day_win_pct"], 1),
+                "boot_p05_r_s": fmt_r(lm["boot_p05_r"]) if lm["n"] >= 5 else "—",
+                "boot_prob_pos_s": f"{lm['boot_prob_pos_pct']:.0f}%" if lm["n"] >= 5 else "—",
                 "collateral_s": (
-                    f"+{siblings_helped} / -{siblings_hurt} syms"
+                    f"+{siblings_helped} helped / -{siblings_hurt} hurt"
                     if prof_key == "NSE_STOCK"
-                    else "1:1 Lane"
+                    else "This instrument only"
                 ),
                 "siblings_hurt": siblings_hurt,
                 "verdict": verdict,
@@ -491,11 +616,11 @@ def _build_filter_analysis(
         )
 
     filter_rows.sort(
-        key=lambda r: (0 if r["actionable"] else 1, -abs(r["impact_inr"]), -r["lane_n"])
+        key=lambda r: (1 if r["is_legacy"] else 0, 0 if r["actionable"] else 1, -abs(r["impact_inr"]), -r["lane_n"])
     )
 
     # Pairwise Mix-and-Match Combinations (depth 2, deduplicated on trade event key)
-    candidates = [r for r in filter_rows if r["mode"] in ("LIVE", "SHADOW") and r["lane_n"] >= 5]
+    candidates = [r for r in filter_rows if (not r["is_legacy"]) and r["mode"] in ("LIVE", "SHADOW") and r["lane_n"] >= 5]
     combos: List[Dict[str, Any]] = []
     redundant_pairs: List[Dict[str, Any]] = []
 
@@ -593,26 +718,31 @@ def _compute_maturity(epoch_stats: Dict[str, Any]) -> Tuple[str, str, bool, str]
     pf = epoch_stats["pf"]
     net = epoch_stats["net"]
     if n >= MIN_TRADES_GATE:
-        return (f"ACTIONABLE ({n}/{MIN_TRADES_GATE})", "pos", True, f"Sample gate cleared ({n} trades in current epoch).")
+        return (
+            f"Ready ({n}/{MIN_TRADES_GATE})",
+            "pos",
+            True,
+            f"Enough trades collected ({n} trades since the last change) to evaluate performance reliably.",
+        )
     if n >= EMERGENCY_MIN_TRADES and pf is not None and pf < EMERGENCY_MAX_PF and net <= EMERGENCY_MAX_NET:
         return (
-            f"EMERGENCY ({n}/{MIN_TRADES_GATE})",
+            f"Emergency Review ({n}/{MIN_TRADES_GATE})",
             "neg",
             True,
-            f"Emergency bleed override triggered (n={n}, PF={fmt_pf(pf)}, Net={fmt_inr(net)}).",
+            f"Heavy drawdown detected ({n} trades, PF {fmt_pf(pf)}, Net {fmt_inr(net)}) — early adjustment recommended.",
         )
     if n >= 10:
         return (
-            f"WATCH ({n}/{MIN_TRADES_GATE})",
+            f"Almost Ready ({n}/{MIN_TRADES_GATE})",
             "warn",
             False,
-            f"Collecting evidence — need {MIN_TRADES_GATE - n} more trades in current epoch before editing.",
+            f"Collecting data — {MIN_TRADES_GATE - n} more trades recommended before routine tweaks (you can still activate or pause anytime).",
         )
     return (
-        f"LOCKED ({n}/{MIN_TRADES_GATE})",
+        f"Collecting ({n}/{MIN_TRADES_GATE})",
         "neu",
         False,
-        f"Locked — need {MIN_TRADES_GATE - n} more trades in current epoch (anti-overfit gate).",
+        f"Early sample — {MIN_TRADES_GATE - n} more trades recommended for full confidence (you can still activate or pause anytime).",
     )
 
 
@@ -655,28 +785,28 @@ def _build_change_history(
         cur_st = _aggregate_group(cp_trades)
         pre_st = _aggregate_group(pre_trades)
         mat_lbl, mat_tone, _, _ = _compute_maturity(cur_st)
-        verdict, v_tone = ("BASELINE", "neu")
+        verdict, v_tone = ("Baseline", "neu")
         if pre_st["n"] >= 5 and cur_st["n"] >= 5:
             if cur_st["exp"] > pre_st["exp"] + 50:
-                verdict, v_tone = ("IMPROVED", "pos")
+                verdict, v_tone = ("Improved", "pos")
             elif cur_st["exp"] < pre_st["exp"] - 50:
-                verdict, v_tone = ("DEGRADED", "neg")
+                verdict, v_tone = ("Weaker", "neg")
             else:
-                verdict, v_tone = ("FLAT", "warn")
+                verdict, v_tone = ("Unchanged", "warn")
         row = {
             "date": str(latest.get("date") or "—"),
             "config_hash": str(latest.get("config_hash") or "—"),
             "checkpoint": latest_cp or "baseline",
             "diff_summary": _format_diff_summary(latest.get("diffs") or [], sym, prof_key),
             "before_s": (
-                f"{pre_st['n']}t · WR {fmt_pct(pre_st['wr'], 0)} · PF {fmt_pf(pre_st['pf'])} · {fmt_inr(pre_st['exp'])}/t"
+                f"{pre_st['n']} trades · WR {fmt_pct(pre_st['wr'], 0)} · PF {fmt_pf(pre_st['pf'])} · {fmt_inr(pre_st['exp'])}/trade"
                 if pre_st["n"] > 0
-                else "No prior regime"
+                else "No prior period"
             ),
             "after_s": (
-                f"{cur_st['n']}t · WR {fmt_pct(cur_st['wr'], 0)} · PF {fmt_pf(cur_st['pf'])} · {fmt_inr(cur_st['exp'])}/t"
+                f"{cur_st['n']} trades · WR {fmt_pct(cur_st['wr'], 0)} · PF {fmt_pf(cur_st['pf'])} · {fmt_inr(cur_st['exp'])}/trade"
                 if cur_st["n"] > 0
-                else "0t (Monitoring)"
+                else "0 trades yet (Monitoring)"
             ),
             "after_net_s": fmt_inr(cur_st["net"]),
             "after_net_sign": _sign(cur_st["net"]),
@@ -699,16 +829,16 @@ def _build_change_history(
         bst = _aggregate_group(before_t)
         is_cur = idx == len(relevant) - 1
         if is_cur and ast["n"] < MIN_TRADES_GATE:
-            st_lbl, st_tone = (f"MONITORING {ast['n']}/{MIN_TRADES_GATE}", "warn")
+            st_lbl, st_tone = (f"Monitoring ({ast['n']}/{MIN_TRADES_GATE})", "warn")
         elif bst["n"] >= 5 and ast["n"] >= 5:
             if ast["exp"] > bst["exp"] + 50:
-                st_lbl, st_tone = ("VERIFIED +", "pos")
+                st_lbl, st_tone = ("Improved", "pos")
             elif ast["exp"] < bst["exp"] - 50:
-                st_lbl, st_tone = ("REVERT?", "neg")
+                st_lbl, st_tone = ("Weaker — Review", "neg")
             else:
-                st_lbl, st_tone = ("NEUTRAL", "neu")
+                st_lbl, st_tone = ("Unchanged", "neu")
         else:
-            st_lbl, st_tone = ("LOGGED", "neu")
+            st_lbl, st_tone = ("Recorded", "neu")
 
         rows.append(
             {
@@ -768,7 +898,7 @@ def build_instrument_lab_payload(
         trades_by_sym[t["symbol"].upper()].append(t)
         trades_by_lane[t["lane"].upper()].append(t)
 
-    def _epoch_trades_for(sym_k: str, prof_k: str) -> List[Dict[str, Any]]:
+    def _epoch_trades_for(sym_k: str) -> List[Dict[str, Any]]:
         s_trades = trades_by_sym.get(sym_k, [])
         rel = [e for e in ledger if sym_k in (e.get("affected_symbols") or []) or not e.get("affected_symbols")]
         if len(rel) <= 1:
@@ -778,10 +908,11 @@ def build_instrument_lab_payload(
         return [t for t in s_trades if (t["entry_ts"] or t["exit_ts"]) >= start_ts]
 
     # Build 10-instrument left-rail roster
+    paused_set = {str(x).upper() for x in getattr(cfg, "PAUSED_SYMBOLS", ())}
     roster: List[Dict[str, Any]] = []
     for s, pk, ln in instruments:
         s_all = trades_by_sym.get(s, [])
-        s_ep = _epoch_trades_for(s, pk)
+        s_ep = _epoch_trades_for(s)
         st_all = _aggregate_group(s_all)
         st_ep = _aggregate_group(s_ep)
         mat_lbl, mat_tone, unlocked, _ = _compute_maturity(st_ep)
@@ -794,6 +925,7 @@ def build_instrument_lab_payload(
                 "lane": ln,
                 "lane_short": ln.replace("MCX_", "").replace("NSE_", ""),
                 "lots": lots,
+                "paused": s in paused_set,
                 "setups_s": f"{len(active_setups)}/{len(u_setups)}",
                 "epoch_n": st_ep["n"],
                 "all_n": st_all["n"],
@@ -814,7 +946,7 @@ def build_instrument_lab_payload(
     sel_lane = next(ln for s, _, ln in instruments if s == sel_sym)
     prof = cfg.PROFILES[sel_prof_key]
     sym_all = trades_by_sym.get(sel_sym, [])
-    sym_ep = _epoch_trades_for(sel_sym, sel_prof_key)
+    sym_ep = _epoch_trades_for(sel_sym)
     lane_all = trades_by_lane.get(sel_lane, [])
 
     st_all = _aggregate_group(sym_all)
@@ -828,52 +960,55 @@ def build_instrument_lab_payload(
     # Active config strip
     live_flt_cnt = sum(1 for v in active_filters.values() if v == "LIVE")
     sh_flt_cnt = sum(1 for v in active_filters.values() if v == "SHADOW")
+    eff_start, eff_end = clock.effective_entry_window(
+        prof, clock.now_ist(), symbol=sel_sym
+    )
+    prof_start, prof_end = clock.effective_entry_window(prof, clock.now_ist(), symbol=None)
+    sym_wins = getattr(cfg, "SYMBOL_ENTRY_WINDOWS", {}) or {}
+    has_custom_window = sel_sym in sym_wins
+    ladder_rungs: List[Tuple[float, str]] = []
+    if float(prof.rung03_arm_r) > 0:
+        ladder_rungs.append((float(prof.rung03_arm_r), f"R0.3({prof.rung03_arm_r:.2f}R)"))
+    ladder_rungs.append((float(prof.rung1_arm_r), f"R1({prof.rung1_arm_r:.2f}R)"))
+    r2_lbl = (
+        f"R2({prof.rung2_arm_r:.2f}R)+Trail({prof.post_rung2_trail_r:.2f}R)"
+        if float(prof.post_rung2_trail_r) > 0
+        else f"R2({prof.rung2_arm_r:.2f}R)"
+    )
+    ladder_rungs.append((float(prof.rung2_arm_r), r2_lbl))
+    for pair in (getattr(prof, "extra_rungs", ()) or ()):
+        ladder_rungs.append((float(pair[0]), f"R{float(pair[0]):g}({float(pair[0]):.2f}R)"))
+    ladder_rungs.sort(key=lambda x: x[0])
     active_config = {
         "symbol": sel_sym,
         "profile_key": sel_prof_key,
         "lane": sel_lane,
         "is_mcx": sel_prof_key in ("CRUDEOIL", "NATGASMINI"),
         "lots": cur_lots,
+        "paused": sel_sym in paused_set,
         "max_lots_cap": int(prof.max_lots_cap),
-        "entry_start_hhmm": int(prof.entry_start_hhmm),
-        "entry_end_hhmm": int(prof.entry_end_hhmm),
-        "entry_window_s": f"{int(prof.entry_start_hhmm):04d}–{int(prof.entry_end_hhmm):04d} IST",
+        "entry_start_hhmm": int(eff_start),
+        "entry_end_hhmm": int(eff_end),
+        "entry_window_s": f"{int(eff_start):04d}–{int(eff_end):04d} IST",
+        "has_custom_window": has_custom_window,
+        "profile_window_s": f"{int(prof_start):04d}–{int(prof_end):04d} IST",
         "sl_atr_mult": round(float(prof.sl_atr_mult), 2),
-        "ladder_s": " → ".join(
-            [
-                lbl
-                for _r, lbl in sorted(
-                    [
-                        (float(prof.rung03_arm_r), f"R0.3({prof.rung03_arm_r:.2f}R)"),
-                        (float(prof.rung1_arm_r), f"R1({prof.rung1_arm_r:.2f}R)"),
-                        (
-                            float(prof.rung2_arm_r),
-                            f"R2({prof.rung2_arm_r:.2f}R)+Trail({prof.post_rung2_trail_r:.2f}R)",
-                        ),
-                    ]
-                    + [
-                        (float(pair[0]), f"R{float(pair[0]):g}({float(pair[0]):.2f}R)")
-                        for pair in (getattr(prof, "extra_rungs", ()) or ())
-                    ],
-                    key=lambda x: x[0],
-                )
-            ]
-            + [f"R3({prof.rung3_target_r:.1f}R)"]
-        ),
+        "ladder_s": " → ".join([lbl for _r, lbl in ladder_rungs] + [f"R3({prof.rung3_target_r:.1f}R)"]),
         "active_setups": active_setups,
         "blocked_setups": blocked_setups,
-        "filters_s": f"{live_flt_cnt} LIVE · {sh_flt_cnt} SHADOW",
+        "filters_s": f"{live_flt_cnt} Live · {sh_flt_cnt} Shadow",
         "checkpoint": str(cur_snap.get("strategy_checkpoint") or ""),
         "config_hash": cur_hash,
     }
 
-    # Setup Matrix (all setups in profile universe + any historical setup traded on this symbol)
+    # Setup Matrix (all valid lane setups + any historical setup traded on this symbol)
     by_setup_all: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     by_setup_ep: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for t in sym_all:
         by_setup_all[t["setup"]].append(t)
     for t in sym_ep:
         by_setup_ep[t["setup"]].append(t)
+    valid_lane_set = set(u_setups)
     all_setup_names = list(dict.fromkeys(u_setups + sorted(by_setup_all.keys())))
 
     setup_rows: List[Dict[str, Any]] = []
@@ -881,29 +1016,33 @@ def build_instrument_lab_payload(
 
     for sname in all_setup_names:
         is_enabled = sname in active_setups
+        is_legacy = sname not in valid_lane_set
         s_st = _aggregate_group(by_setup_all.get(sname, []))
         ep_st = _aggregate_group(by_setup_ep.get(sname, []))
         ev_st = ep_st if ep_st["n"] >= 5 else s_st
 
         rec_action = None
-        if not is_enabled:
-            verdict, v_tone = ("DISABLED", "neu")
+        if is_legacy:
+            verdict, v_tone = ("Legacy", "neu")
+        elif not is_enabled:
+            verdict, v_tone = ("Paused", "neu")
         elif not gate_unlocked:
-            verdict, v_tone = (f"WAIT ({st_ep['n']}/{MIN_TRADES_GATE})", "neu")
+            verdict, v_tone = (f"Collecting ({st_ep['n']}/{MIN_TRADES_GATE})", "neu")
         elif ev_st["n"] >= 8 and ev_st["net"] < -500 and (ev_st["pf"] is not None and ev_st["pf"] < 0.75):
-            verdict, v_tone = ("CUT SETUP", "neg")
+            verdict, v_tone = ("Consider Pausing", "neg")
             rec_action = "DISABLE"
         elif ev_st["n"] >= 5 and ev_st["net"] > 500 and (ev_st["pf"] is None or ev_st["pf"] >= 1.35):
-            verdict, v_tone = ("EDGE LEADER", "pos")
+            verdict, v_tone = ("Top Performer", "pos")
         else:
-            verdict, v_tone = ("KEEP", "neu")
+            verdict, v_tone = ("Active", "neu")
 
         row_obj = {
             "setup": sname,
             "enabled": is_enabled,
+            "is_legacy": is_legacy,
             "n": s_st["n"],
             "ep_n": ep_st["n"],
-            "wl_s": f"{s_st['n']} ({s_st['wins']}·{s_st['losses']})",
+            "wl_s": f"{s_st['n']} ({s_st['wins']}W/{s_st['losses']}L)",
             "wr_s": fmt_pct(s_st["wr"], 0) if s_st["n"] else "—",
             "pf_s": fmt_pf(s_st["pf"]) if s_st["n"] else "—",
             "net_s": fmt_inr(s_st["net"]) if s_st["n"] else "₹0",
@@ -925,16 +1064,16 @@ def build_instrument_lab_payload(
                     "id": f"setup:{sel_sym}:{sname}",
                     "kind": "setup",
                     "scope": sel_sym,
-                    "title": f"Disable {sname} on {sel_sym}",
-                    "param_key": f"SYMBOL_ALLOWED_SETUPS['{sel_sym}']" if sel_prof_key == "NSE_STOCK" else f"PROFILE_CONFIGS['{sel_prof_key}']['allowed_setups']",
-                    "old_val": f"{sname} ENABLED",
-                    "new_val": f"{sname} REMOVED",
+                    "title": f"Pause {sname} on {sel_sym}",
+                    "param_key": f"SYMBOL_ALLOWED_SETUPS['{sel_sym}']",
+                    "old_val": f"{sname} Active",
+                    "new_val": f"{sname} Paused",
                     "evidence": f"n={ev_st['n']} · WR {fmt_pct(ev_st['wr'], 0)} · PF {fmt_pf(ev_st['pf'])} · Net {fmt_inr(ev_st['net'])} · Last-10 {fmt_r(ev_st['last10_r'])}",
                     "tone": "neg",
                 }
             )
 
-    setup_rows.sort(key=lambda r: (0 if r["enabled"] else 1, r["net_val"], -r["n"]))
+    setup_rows.sort(key=lambda r: (0 if r["enabled"] else (1 if not r["is_legacy"] else 2), r["net_val"], -r["n"]))
 
     # Filter Analysis + Pairwise Mix-and-Match
     filter_rows, filter_combos, redundant_pairs = _build_filter_analysis(
@@ -947,7 +1086,7 @@ def build_instrument_lab_payload(
                     "id": f"filter:{sel_prof_key}:{fr['key']}",
                     "kind": "filter",
                     "scope": sel_prof_key,
-                    "title": f"{fr['verdict']}: {fr['key']} ({sel_prof_key})",
+                    "title": f"{fr['verdict']}: {fr['label']} ({sel_prof_key})",
                     "param_key": f"FILTER_ACTION_BY_PROFILE['{sel_prof_key}']['{fr['key']}']",
                     "old_val": fr["mode"],
                     "new_val": fr["proposed_mode"],
@@ -985,7 +1124,7 @@ def build_instrument_lab_payload(
                 "hour_id": hid,
                 "label": hr_labels.get(hid, hid),
                 "sym_n": hs["n"],
-                "sym_wl_s": f"{hs['n']} ({hs['wins']}·{hs['losses']})",
+                "sym_wl_s": f"{hs['n']} ({hs['wins']}W/{hs['losses']}L)",
                 "sym_wr_s": fmt_pct(hs["wr"], 0),
                 "sym_net_s": fmt_inr(hs["net"]),
                 "sym_net_sign": _sign(hs["net"]),
@@ -993,7 +1132,7 @@ def build_instrument_lab_payload(
                 "lane_n": hl["n"],
                 "lane_net_s": fmt_inr(hl["net"]),
                 "lane_net_sign": _sign(hl["net"]),
-                "verdict": "AVOID WINDOW" if is_bleed else ("STRONG" if hs["net"] > 500 and hs["n"] >= 5 else "OK"),
+                "verdict": "Avoid Window" if is_bleed else ("Strong Window" if hs["net"] > 500 and hs["n"] >= 5 else "Normal"),
                 "verdict_tone": "neg" if is_bleed else ("pos" if hs["net"] > 500 and hs["n"] >= 5 else "neu"),
                 "actionable": is_bleed,
             }
@@ -1008,10 +1147,12 @@ def build_instrument_lab_payload(
     exit_rows: List[Dict[str, Any]] = []
     for sb in sym_bakeoff:
         lb = lane_bakeoff_map.get(sb["variant"]) or {}
+        is_leg = bool(sb.get("is_legacy", False))
         exit_rows.append(
             {
                 "variant": sb["variant"],
                 "is_live": sb["is_live"],
+                "is_legacy": is_leg,
                 "sym_wl_s": sb["wl_s"],
                 "sym_pf_s": sb["pf_s"],
                 "sym_net_s": sb["net_s"],
@@ -1021,14 +1162,16 @@ def build_instrument_lab_payload(
                 "lane_delta_s": lb.get("delta_s", "—"),
                 "lane_delta_sign": lb.get("delta_sign", 0),
                 "lane_day_win_s": lb.get("day_win_pct_s", "—"),
-                "verdict": lb.get("verdict", sb["verdict"]) if not sb["is_live"] else "LIVE",
-                "verdict_tone": lb.get("verdict_tone", sb["verdict_tone"]) if not sb["is_live"] else "neu",
-                "promote_ready": bool(lb.get("promote_ready", False)) and gate_unlocked,
+                "verdict": "Active Live" if sb["is_live"] else ("Legacy" if is_leg else lb.get("verdict", sb["verdict"])),
+                "verdict_tone": "neu" if (sb["is_live"] or is_leg) else lb.get("verdict_tone", sb["verdict_tone"]),
+                "promote_ready": (not is_leg) and bool(lb.get("promote_ready", False)) and gate_unlocked,
             }
         )
 
     # Auto-Diff Change History & Before-vs-After
     change_history, epoch_marker = _build_change_history(ledger, sym_all, sel_sym, sel_prof_key)
+    boot_r = _bootstrap_expectancy([_sf(t.get("net_r")) for t in sym_all]) if len(sym_all) >= 5 else None
+    boot_net = _bootstrap_expectancy([_sf(t.get("net_pnl_inr")) for t in sym_all]) if len(sym_all) >= 5 else None
 
     return {
         "meta": {
@@ -1061,6 +1204,12 @@ def build_instrument_lab_payload(
                 "epoch_net_s": fmt_inr(st_ep["net"]),
                 "epoch_net_sign": _sign(st_ep["net"]),
                 "epoch_pf_s": fmt_pf(st_ep["pf"]),
+                "boot_r_p05_s": fmt_r(boot_r["p05"]) if boot_r else "—",
+                "boot_r_p50_s": fmt_r(boot_r["p50"]) if boot_r else "—",
+                "boot_r_p95_s": fmt_r(boot_r["p95"]) if boot_r else "—",
+                "boot_net_p05_s": fmt_inr(boot_net["p05"]) if boot_net else "—",
+                "boot_prob_pos_s": f"{boot_r['prob_pos_pct']:.0f}%" if boot_r else "—",
+                "boot_edge_confirmed": bool(boot_r and boot_r["prob_pos_pct"] >= FILTER_MIN_BOOT_PROB_POS),
             },
             "active_config": active_config,
             "recommendations": auto_recommendations,
@@ -1073,3 +1222,317 @@ def build_instrument_lab_payload(
             "change_history": change_history,
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Live Click-to-Apply Parameter Updates (AST-safe, backed up, hot-reloaded)
+# ---------------------------------------------------------------------------
+
+def _find_top_level_assign(
+    tree: ast.Module, name: str
+) -> Tuple[int, int, ast.AST, Optional[str]]:
+    """Finds a top-level `NAME: Ann = val` or `NAME = val` node in `trading_params.py`."""
+    for node in tree.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
+            if node.value is None or node.end_lineno is None:
+                raise ValueError(f"Unsupported annotated assignment for {name}")
+            ann_src = ast.unparse(node.annotation) if hasattr(ast, "unparse") else ""
+            return node.lineno, node.end_lineno, node.value, ann_src
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == name:
+                    if node.end_lineno is None:
+                        raise ValueError(f"Unsupported assignment for {name}")
+                    return node.lineno, node.end_lineno, node.value, None
+    raise KeyError(f"Constant '{name}' not found in trading_params.py")
+
+
+def _fmt_str_tuple(items: Tuple[str, ...]) -> str:
+    if not items:
+        return "()"
+    if len(items) == 1:
+        return f"({json.dumps(items[0])},)"
+    return "(" + ", ".join(json.dumps(x) for x in items) + ")"
+
+
+def _format_params_block(name: str, value: Any, ann: Optional[str]) -> str:
+    header = f"{name}: {ann} = " if ann else f"{name} = "
+    if name == "PAUSED_SYMBOLS":
+        items = tuple(str(x).upper() for x in value)
+        if not items:
+            return f"{header}()"
+        inner = "\n".join(f"    {json.dumps(x)}," for x in items)
+        return f"{header}(\n{inner}\n)"
+
+    if name == "FIXED_LOTS_BY_SYMBOL":
+        lines = [f"{header}{{"]
+        for k, v in value.items():
+            lines.append(f"    {json.dumps(str(k))}: {int(v)},")
+        lines.append("}")
+        return "\n".join(lines)
+
+    if name == "SYMBOL_ENTRY_WINDOWS":
+        if not value:
+            return f"{header}{{}}"
+        lines = [f"{header}{{"]
+        for k, (st, en) in value.items():
+            lines.append(f"    {json.dumps(str(k))}: ({int(st)}, {int(en)}),")
+        lines.append("}")
+        return "\n".join(lines)
+
+    if name == "SYMBOL_ALLOWED_SETUPS":
+        lines = [f"{header}{{"]
+        for k, setups in value.items():
+            tup_s = _fmt_str_tuple(tuple(str(s) for s in setups))
+            lines.append(f"    {json.dumps(str(k))}: {tup_s},")
+        lines.append("}")
+        return "\n".join(lines)
+
+    if name == "FILTER_ACTION_BY_PROFILE":
+        lines = [f"{header}{{"]
+        for pk, fmap in value.items():
+            lines.append(f"    {json.dumps(str(pk))}: {{")
+            for fk, fv in fmap.items():
+                lines.append(f"        {json.dumps(str(fk))}: {json.dumps(str(fv))},")
+            lines.append("    },")
+        lines.append("}")
+        return "\n".join(lines)
+
+    raise ValueError(f"Unsupported constant formatter for {name}")
+
+
+def _valid_hhmm(val: Any) -> int:
+    iv = int(val)
+    hh, mm = divmod(iv, 100)
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        raise ValueError(f"Invalid IST time: {val}")
+    return iv
+
+
+def apply_instrument_lab_action(
+    action: str,
+    payload: Dict[str, Any],
+    *,
+    params_path: Optional[Path] = None,
+    checkpoints_dir: Optional[Path] = None,
+    reload_live: bool = True,
+) -> Dict[str, Any]:
+    """Applies a validated live edit from Instrument Lab to `trading_params.py`.
+
+    Creates a timestamped backup in `checkpoints/params_history/`, validates
+    syntax with `compile()`, writes atomically, and hot-reloads `core.config`
+    with automatic rollback if `validate_config()` rejects the change.
+    """
+    act = str(action or "").strip().lower()
+    data = payload if isinstance(payload, dict) else {}
+    target_path = (
+        Path(params_path)
+        if params_path is not None
+        else (Path(__file__).resolve().parent.parent / "trading_params.py")
+    )
+    cp_dir = (
+        Path(checkpoints_dir)
+        if checkpoints_dir is not None
+        else (cfg.CHECKPOINTS_DIR / "params_history")
+    )
+
+    instruments = _all_instruments()
+    prof_by_sym = {s: pk for s, pk, _ in instruments}
+    valid_profiles = set(cfg.PROFILES.keys())
+
+    with _PARAMS_WRITE_LOCK:
+        try:
+            orig_src = target_path.read_text(encoding="utf-8")
+            tree = ast.parse(orig_src, filename=str(target_path))
+        except Exception as exc:
+            return {"ok": False, "error": f"Could not read trading_params.py: {exc}"}
+
+        const_name = ""
+        new_value: Any = None
+        msg = ""
+
+        try:
+            if act == "toggle_pause":
+                sym = str(data.get("symbol") or "").strip().upper()
+                if sym not in prof_by_sym:
+                    return {"ok": False, "error": f"Unknown instrument: {sym}"}
+                paused_flag = bool(data.get("paused"))
+                const_name = "PAUSED_SYMBOLS"
+                lineno, end_lineno, val_node, ann = _find_top_level_assign(tree, const_name)
+                cur = list(ast.literal_eval(val_node))
+                cur_up = [str(x).upper() for x in cur]
+                if paused_flag:
+                    if sym not in cur_up:
+                        cur_up.append(sym)
+                    msg = f"Paused {sym} — new entries stopped immediately."
+                else:
+                    cur_up = [x for x in cur_up if x != sym]
+                    msg = f"Activated {sym} — trading resumed immediately."
+                new_value = tuple(cur_up)
+
+            elif act == "set_lots":
+                sym = str(data.get("symbol") or "").strip().upper()
+                if sym not in prof_by_sym:
+                    return {"ok": False, "error": f"Unknown instrument: {sym}"}
+                prof = cfg.PROFILES[prof_by_sym[sym]]
+                lots = int(data.get("lots"))
+                max_cap = int(prof.max_lots_cap)
+                if lots < 1 or lots > max_cap:
+                    return {
+                        "ok": False,
+                        "error": f"Lots for {sym} must be between 1 and {max_cap} (use Pause Trading to stop entries).",
+                    }
+                const_name = "FIXED_LOTS_BY_SYMBOL"
+                lineno, end_lineno, val_node, ann = _find_top_level_assign(tree, const_name)
+                cur_map = dict(ast.literal_eval(val_node))
+                cur_map[sym] = lots
+                new_value = cur_map
+                msg = f"Updated {sym} lot size to {lots} lot{'s' if lots != 1 else ''}."
+
+            elif act == "set_window":
+                sym = str(data.get("symbol") or "").strip().upper()
+                if sym not in prof_by_sym:
+                    return {"ok": False, "error": f"Unknown instrument: {sym}"}
+                st_raw = data.get("start_hhmm")
+                en_raw = data.get("end_hhmm")
+                const_name = "SYMBOL_ENTRY_WINDOWS"
+                lineno, end_lineno, val_node, ann = _find_top_level_assign(tree, const_name)
+                cur_map = dict(ast.literal_eval(val_node))
+                if st_raw is None and en_raw is None:
+                    cur_map.pop(sym, None)
+                    msg = f"Reset {sym} trading window to profile default."
+                else:
+                    st = _valid_hhmm(st_raw)
+                    en = _valid_hhmm(en_raw)
+                    if st >= en:
+                        return {"ok": False, "error": "Start time must be earlier than end time."}
+                    cur_map[sym] = (st, en)
+                    msg = f"Updated {sym} trading window to {st:04d}–{en:04d} IST."
+                new_value = cur_map
+
+            elif act == "toggle_setup":
+                sym = str(data.get("symbol") or "").strip().upper()
+                if sym not in prof_by_sym:
+                    return {"ok": False, "error": f"Unknown instrument: {sym}"}
+                prof_key = prof_by_sym[sym]
+                setup = str(data.get("setup") or "").strip()
+                valid_setups = LANE_VALID_SETUPS.get(prof_key, ())
+                if setup not in valid_setups:
+                    return {"ok": False, "error": f"Setup '{setup}' is not supported for {sym}."}
+                enabled_flag = bool(data.get("enabled"))
+                const_name = "SYMBOL_ALLOWED_SETUPS"
+                lineno, end_lineno, val_node, ann = _find_top_level_assign(tree, const_name)
+                cur_map = dict(ast.literal_eval(val_node))
+                cur_list = list(cur_map.get(sym, cfg.PROFILES[prof_key].allowed_setups))
+                if enabled_flag:
+                    if setup not in cur_list:
+                        cur_list.append(setup)
+                    # Keep canonical lane order
+                    order = {s: i for i, s in enumerate(valid_setups)}
+                    cur_list.sort(key=lambda s: order.get(s, 99))
+                    msg = f"Activated {setup} on {sym}."
+                else:
+                    cur_list = [s for s in cur_list if s != setup]
+                    if not cur_list:
+                        return {
+                            "ok": False,
+                            "error": "Keep at least 1 active setup, or use Pause Trading instead.",
+                        }
+                    msg = f"Paused {setup} on {sym}."
+                cur_map[sym] = tuple(cur_list)
+                new_value = cur_map
+
+            elif act == "toggle_filter":
+                prof_key = str(data.get("profile_key") or "").strip().upper()
+                if prof_key not in valid_profiles:
+                    return {"ok": False, "error": f"Unknown profile: {prof_key}"}
+                flt = _clean_filter_key(str(data.get("filter") or ""))
+                mode = str(data.get("mode") or "").strip().upper()
+                valid_filters = set((getattr(cfg, "FILTER_ACTION", {}) or {}).keys())
+                if not flt:
+                    return {"ok": False, "error": "Filter name is required."}
+                if flt not in valid_filters:
+                    return {"ok": False, "error": f"Filter '{flt}' is retired and not active in this version."}
+                if mode not in ("LIVE", "SHADOW", "OFF"):
+                    return {"ok": False, "error": f"Invalid filter mode: {mode}"}
+                const_name = "FILTER_ACTION_BY_PROFILE"
+                lineno, end_lineno, val_node, ann = _find_top_level_assign(tree, const_name)
+                cur_map = {k: dict(v) for k, v in ast.literal_eval(val_node).items()}
+                cur_map.setdefault(prof_key, {})[flt] = mode
+                new_value = cur_map
+                scope_note = " (applies to all 8 NSE stocks)" if prof_key == "NSE_STOCK" else f" ({prof_key})"
+                msg = f"Switched {_filter_label(flt)}{scope_note} to {mode}."
+
+            elif act == "apply_filter_pair":
+                prof_key = str(data.get("profile_key") or "").strip().upper()
+                if prof_key not in valid_profiles:
+                    return {"ok": False, "error": f"Unknown profile: {prof_key}"}
+                changes = data.get("changes")
+                if not isinstance(changes, list) or not changes:
+                    return {"ok": False, "error": "No filter changes provided."}
+                valid_filters = set((getattr(cfg, "FILTER_ACTION", {}) or {}).keys())
+                const_name = "FILTER_ACTION_BY_PROFILE"
+                lineno, end_lineno, val_node, ann = _find_top_level_assign(tree, const_name)
+                cur_map = {k: dict(v) for k, v in ast.literal_eval(val_node).items()}
+                prof_fmap = cur_map.setdefault(prof_key, {})
+                parts: List[str] = []
+                for ch in changes:
+                    if not isinstance(ch, dict):
+                        return {"ok": False, "error": "Invalid filter change entry."}
+                    flt = _clean_filter_key(str(ch.get("filter") or ""))
+                    mode = str(ch.get("mode") or ch.get("new") or "").strip().upper()
+                    if not flt or mode not in ("LIVE", "SHADOW", "OFF"):
+                        return {"ok": False, "error": f"Invalid filter change: {ch}"}
+                    if flt not in valid_filters:
+                        return {"ok": False, "error": f"Filter '{flt}' is retired and not active in this version."}
+                    prof_fmap[flt] = mode
+                    parts.append(f"{_filter_label(flt)} → {mode}")
+                new_value = cur_map
+                msg = f"Applied filter pair on {prof_key}: {', '.join(parts)}."
+
+            else:
+                return {"ok": False, "error": f"Unsupported action: {act}"}
+
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+        # Splice formatted block into source and verify syntax before writing
+        lines = orig_src.splitlines(keepends=True)
+        replacement = _format_params_block(const_name, new_value, ann) + "\n"
+        new_src = "".join(lines[: lineno - 1]) + replacement + "".join(lines[end_lineno:])
+
+        try:
+            compile(new_src, str(target_path), "exec")
+        except SyntaxError as exc:
+            return {"ok": False, "error": f"Generated config failed syntax check: {exc}"}
+
+        # Timestamped backup before atomic replace
+        ts = clock.now_ist().strftime("%Y%m%d_%H%M%S")
+        cp_dir.mkdir(parents=True, exist_ok=True)
+        backup_path = cp_dir / f"trading_params_{ts}_lab_ui.py"
+        try:
+            shutil.copy2(target_path, backup_path)
+            tmp_path = target_path.with_suffix(".py.tmp")
+            tmp_path.write_text(new_src, encoding="utf-8")
+            os.replace(tmp_path, target_path)
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed writing trading_params.py: {exc}"}
+
+        if reload_live:
+            try:
+                cfg.reload_params()
+                cfg.validate_config()
+            except Exception as exc:
+                try:
+                    shutil.copy2(backup_path, target_path)
+                    cfg.reload_params()
+                except Exception as rb_exc:
+                    log.warning("Rollback failed after config validation error: %s", rb_exc)
+                return {"ok": False, "error": f"Config validation failed (rolled back): {exc}"}
+
+        return {
+            "ok": True,
+            "message": msg,
+            "backup": backup_path.name,
+        }
+

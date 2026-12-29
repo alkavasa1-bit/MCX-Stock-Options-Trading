@@ -82,10 +82,15 @@ class ShadowPosition:
     last_5m_eval_bucket_iso: str = ""
     bar_ts_iso: str = ""
     setup_reason: str = ""
+    lots: int = 1
 
     @property
     def tick_size(self) -> float:
         return self.contract.tick_size
+
+    @property
+    def total_units(self) -> int:
+        return max(1, int(self.lots)) * self.contract.lot_size
 
 
 class ShadowStrategyLab:
@@ -137,6 +142,7 @@ class ShadowStrategyLab:
                 rec.setdefault("last_5m_eval_bucket_iso", "")
                 rec.setdefault("bar_ts_iso", "")
                 rec.setdefault("setup_reason", "")
+                rec.setdefault("lots", 1)
                 sp = ShadowPosition(**rec)
                 self.open_shadows[sp.shadow_id] = sp
             except Exception as exc:
@@ -217,7 +223,20 @@ class ShadowStrategyLab:
         if price is None or atr_val <= 0:
             return None
 
-        entry_fill = round(price, 4)
+        lots = max(
+            1,
+            int((getattr(cfg, "FIXED_LOTS_BY_SYMBOL", {}) or {}).get(symbol.upper(), 1)),
+        )
+        entry_slip = max(0, int(getattr(cfg, "PAPER_SLIPPAGE_TICKS_ENTRY", 1))) * max(
+            0.01, float(contract.tick_size)
+        )
+        entry_fill = round(
+            max(
+                contract.tick_size,
+                round_to_tick(price + entry_slip, contract.tick_size),
+            ),
+            4,
+        )
         if quote.delta is not None and abs(quote.delta) > 0:
             delta_used = abs(quote.delta)
         elif fallback_delta is not None and abs(float(fallback_delta)) > 0:
@@ -225,8 +244,9 @@ class ShadowStrategyLab:
         else:
             return None
         u_sl_dist = profile.sl_atr_mult * atr_val
+        units = lots * contract.lot_size
         entry_chg = compute_order_charges(
-            contract.exchange, "BUY", contract.lot_size, entry_fill
+            contract.exchange, "BUY", units, entry_fill
         )["total"]
         opt_risk_pts = compute_opt_risk_pts(
             profile, contract.tick_size, entry_fill, delta_used, u_sl_dist
@@ -271,6 +291,7 @@ class ShadowStrategyLab:
             detail=detail,
             bar_ts_iso=bar_ts.isoformat() if bar_ts is not None else "",
             setup_reason=str(setup_reason or ""),
+            lots=lots,
         )
         self.open_shadows[sid] = pos
         self._daily_counts[(tag, symbol)] = self._daily_counts.get((tag, symbol), 0) + 1
@@ -334,8 +355,17 @@ class ShadowStrategyLab:
     ) -> Dict[str, Any]:
         pos = self.open_shadows[shadow_id]
         tick = pos.contract.tick_size
-        exit_fill = max(tick, round(exit_bid, 4))
-        units = pos.contract.lot_size
+        slip_ticks = (
+            int(getattr(cfg, "PAPER_SLIPPAGE_TICKS_EXIT_TARGET", 1))
+            if exit_reason == "EXIT_RUNG3_TARGET"
+            else int(getattr(cfg, "PAPER_SLIPPAGE_TICKS_EXIT_SL", 2))
+        )
+        exit_slip = max(0, slip_ticks) * max(0.01, float(tick))
+        exit_fill = round(
+            max(tick, round_to_tick(exit_bid - exit_slip, tick)),
+            4,
+        )
+        units = pos.total_units
         sell_chg = compute_order_charges(
             pos.contract.exchange, "SELL", units, exit_fill
         )["total"]
@@ -354,6 +384,7 @@ class ShadowStrategyLab:
             "symbol": pos.symbol,
             "trading_symbol": pos.contract.trading_symbol,
             "side": pos.contract.side.value,
+            "lots": pos.lots,
             "entry_ts": pos.entry_ts.isoformat(),
             "exit_ts": now.isoformat(),
             "entry_fill": pos.entry_fill,
@@ -400,7 +431,7 @@ class ShadowStrategyLab:
             pos.current_opt_sl,
             pos.active_rung,
             target_bid=target_bid,
-            units=pos.contract.lot_size,
+            units=pos.total_units,
         )
         pos.exit_stage = stg
         pos.current_opt_sl = max(pos.current_opt_sl, new_sl)
@@ -479,7 +510,7 @@ class ShadowStrategyLab:
         if pos.pending_exit_reason:
             return self._close_shadow(sid, live_bid, pos.pending_exit_reason, now)
         profile = cfg.PROFILES[pos.profile_key]
-        units = pos.contract.lot_size
+        units = pos.total_units
         prior_floor = pos.current_opt_sl
         exits.capture_entry_iv(pos, opt_micro)
         est_sell = compute_order_charges(
@@ -490,6 +521,7 @@ class ShadowStrategyLab:
             est_sell,
             units,
             pos.contract.tick_size,
+            lots=pos.lots,
         )
         u_breached_mae = underlying_ltp > 0 and (
             (pos.contract.side == m.Side.CE and underlying_ltp <= pos.underlying_sl)
@@ -593,7 +625,7 @@ class ShadowStrategyLab:
             fresh_px: Optional[float] = None
             if q and q.is_fresh(now, effective_quote_max_age(q)):
                 sized_px = book_price(
-                    q, pos.contract, m.OrderSide.SELL, 1, is_exit=True
+                    q, pos.contract, m.OrderSide.SELL, pos.lots, is_exit=True
                 )
                 if sized_px is not None and sized_px > 0:
                     fresh_px = sized_px
@@ -684,7 +716,7 @@ class ShadowStrategyLab:
             ):
                 q = md.latest_quote(pos.contract.instrument_key)
                 px = (
-                    book_price(q, pos.contract, m.OrderSide.SELL, 1, is_exit=True)
+                    book_price(q, pos.contract, m.OrderSide.SELL, pos.lots, is_exit=True)
                     if q and q.is_fresh(now, effective_quote_max_age(q))
                     else None
                 )
@@ -711,7 +743,7 @@ class ShadowStrategyLab:
                 continue
             q = md.latest_quote(pos.contract.instrument_key)
             px = (
-                book_price(q, pos.contract, m.OrderSide.SELL, 1, is_exit=True)
+                book_price(q, pos.contract, m.OrderSide.SELL, pos.lots, is_exit=True)
                 if q and q.is_fresh(now, effective_quote_max_age(q))
                 else None
             )

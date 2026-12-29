@@ -1,5 +1,5 @@
 """Deterministic 9-gate entry decision engine with Filter Governance (LIVE / SHADOW /
-OFF), orthogonal v4.8 setups, and automatic trade provenance tracking.
+OFF), orthogonal v4.9 setups, and automatic trade provenance tracking.
 """
 
 from __future__ import annotations
@@ -278,6 +278,19 @@ class StrategyEngine:
                 ),
                 None,
             )
+        paused_syms = {str(s).upper() for s in getattr(cfg, "PAUSED_SYMBOLS", ())}
+        if symbol.upper() in paused_syms:
+            return (
+                m.DecisionEvent(
+                    now,
+                    lane,
+                    symbol,
+                    bar.ts,
+                    m.DecisionStatus.REJECTED_ELIGIBILITY,
+                    "SYMBOL_PAUSED",
+                ),
+                None,
+            )
         snap = self.md.snapshot(
             underlying_key, profile.signal_timeframe_min, closed=True
         )
@@ -324,7 +337,7 @@ class StrategyEngine:
                 None,
             )
         hm = clock.hhmm(now)
-        entry_start, entry_end = clock.effective_entry_window(profile, now)
+        entry_start, entry_end = clock.effective_entry_window(profile, now, symbol=symbol)
         if hm < entry_start or hm > entry_end:
             return (
                 m.DecisionEvent(
@@ -417,19 +430,30 @@ class StrategyEngine:
     def _detect_ema_pullback(
         bar: m.Bar, ref_prev: m.Bar, snap: IndicatorSnapshot
     ) -> Optional[m.Side]:
-        if snap.vwap <= 0:
+        """Controlled-body 2-bar anticipation pullback trigger (avoids chasing climax
+        breakout bars above ref_prev.high / below ref_prev.low).
+        """
+        if snap.vwap <= 0 or snap.atr14 <= 0:
             return None
         br = bar.bar_range
+        max_body = float(getattr(cfg, "EMA_PULLBACK_MAX_BODY_RATIO", 0.55))
+        max_rng_atr = float(getattr(cfg, "EMA_PULLBACK_MAX_RANGE_ATR", 1.35))
+        if br > max_rng_atr * snap.atr14 or bar.body_ratio >= max_body:
+            return None
+        prev_mid = (ref_prev.open + ref_prev.close) * 0.5
         ce_close_strong = br <= 0 or ((bar.close - bar.low) / br) >= 0.55
         pe_close_strong = br <= 0 or ((bar.high - bar.close) / br) >= 0.55
+        ce_zone = max(snap.ema_fast, snap.vwap) + 0.15 * snap.atr14
+        pe_zone = min(snap.ema_fast, snap.vwap) - 0.15 * snap.atr14
         if (
             snap.ema_fast > snap.ema_slow
             and bar.close > bar.open
             and ce_close_strong
             and bar.close > snap.ema_fast
             and bar.close > snap.vwap
-            and bar.close > ref_prev.high
-            and ref_prev.low <= max(snap.ema_fast, snap.vwap) + 0.15 * snap.atr14
+            and bar.close > ref_prev.close
+            and bar.close > prev_mid
+            and (ref_prev.low <= ce_zone or bar.low <= ce_zone)
         ):
             return m.Side.CE
         if (
@@ -438,8 +462,9 @@ class StrategyEngine:
             and pe_close_strong
             and bar.close < snap.ema_fast
             and bar.close < snap.vwap
-            and bar.close < ref_prev.low
-            and ref_prev.high >= min(snap.ema_fast, snap.vwap) - 0.15 * snap.atr14
+            and bar.close < ref_prev.close
+            and bar.close < prev_mid
+            and (ref_prev.high >= pe_zone or bar.high >= pe_zone)
         ):
             return m.Side.PE
         return None
@@ -501,6 +526,9 @@ class StrategyEngine:
     ) -> Optional[m.Side]:
         """Volatility-compression box breakout (tight 6-bar coil -> expansion bar)."""
         if not underlying_key or snap.vwap <= 0 or snap.atr14 <= 0:
+            return None
+        max_sq_er = float(getattr(cfg, "NR_SQUEEZE_MAX_ER_13", 0.30))
+        if float(snap.er_13) > max_sq_er:
             return None
         box_h, box_l, avg_rng = self.md.recent_bars_stats(
             underlying_key,
@@ -617,13 +645,22 @@ class StrategyEngine:
         upper_wick = (bar.high - max(bar.open, bar.close)) / br
         ce_strong = ((bar.close - bar.low) / br) >= 0.55
         pe_strong = ((bar.high - bar.close) / br) >= 0.55
+        max_vwap_atr = float(getattr(cfg, "SWEEP_TRAP_MAX_VWAP_ATR", 0.50))
+        ce_reclaim = (
+            bar.close >= snap.ema_fast
+            or bar.close >= snap.vwap - max_vwap_atr * snap.atr14
+        )
+        pe_reclaim = (
+            bar.close <= snap.ema_fast
+            or bar.close <= snap.vwap + max_vwap_atr * snap.atr14
+        )
         if (
             bar.low < sw_l
             and bar.close > sw_l
             and bar.close > bar.open
             and ce_strong
             and lower_wick >= 0.40
-            and bar.close >= snap.vwap - 1.5 * snap.atr14
+            and ce_reclaim
         ):
             return m.Side.CE
         if (
@@ -632,7 +669,53 @@ class StrategyEngine:
             and bar.close < bar.open
             and pe_strong
             and upper_wick >= 0.40
-            and bar.close <= snap.vwap + 1.5 * snap.atr14
+            and pe_reclaim
+        ):
+            return m.Side.PE
+        return None
+
+    def _detect_failed_bo_rev(
+        self,
+        profile: cfg.AssetProfile,
+        underlying_key: str,
+        bar: m.Bar,
+        ref_prev: m.Bar,
+        snap: IndicatorSnapshot,
+    ) -> Optional[m.Side]:
+        """Failed-breakout reversal: sweeps PDL/PDH or 6-bar extreme and reclaims
+        above/below the swept level, VWAP, and ref_prev extreme.
+        """
+        if not underlying_key or snap.vwap <= 0 or snap.atr14 <= 0:
+            return None
+        br = bar.bar_range
+        if br <= 0 or snap.vol_ratio < max(1.10, profile.min_vol_ratio):
+            return None
+        box_h, box_l, _ = self.md.recent_bars_stats(
+            underlying_key,
+            profile.signal_timeframe_min,
+            lookback=6,
+            skip_latest=1,
+        )
+        ce_strong = ((bar.close - bar.low) / br) >= 0.55
+        pe_strong = ((bar.high - bar.close) / br) >= 0.55
+        low_levels = [lvl for lvl in (snap.pdl, box_l) if lvl > 0]
+        high_levels = [lvl for lvl in (snap.pdh, box_h) if lvl > 0]
+        ce_swept = any(bar.low < lvl and bar.close > lvl for lvl in low_levels)
+        pe_swept = any(bar.high > lvl and bar.close < lvl for lvl in high_levels)
+        if (
+            ce_swept
+            and bar.close > bar.open
+            and ce_strong
+            and bar.close > snap.vwap
+            and bar.close > ref_prev.high
+        ):
+            return m.Side.CE
+        if (
+            pe_swept
+            and bar.close < bar.open
+            and pe_strong
+            and bar.close < snap.vwap
+            and bar.close < ref_prev.low
         ):
             return m.Side.PE
         return None
@@ -669,6 +752,10 @@ class StrategyEngine:
             return self._detect_pdhl(bar, ref_prev, snap)
         if setup_name == "SWEEP_VWAP_TRAP":
             return self._detect_sweep_vwap_trap(profile, underlying_key, bar, snap)
+        if setup_name == "FAILED_BO_REV":
+            return self._detect_failed_bo_rev(
+                profile, underlying_key, bar, ref_prev, snap
+            )
         if setup_name == "EMA_PULLBACK":
             if snap.adx14 < adx_min:
                 return None
@@ -685,14 +772,15 @@ class StrategyEngine:
         adx_min: Optional[float] = None,
         underlying_key: str = "",
     ) -> Tuple[List[Tuple[m.Side, str]], bool, Optional[Tuple[str, str]]]:
-        """Market-first setup routing across the 4 orthogonal v4.8 setups:
-        ORB_SQUEEZE_BO, ORB_PDHL_BO, SWEEP_VWAP_TRAP, EMA_PULLBACK.
+        """Market-first setup routing across the 5 orthogonal v4.9 setups:
+        ORB_SQUEEZE_BO, ORB_PDHL_BO, SWEEP_VWAP_TRAP, FAILED_BO_REV, EMA_PULLBACK.
         """
         adx_min = float(profile.adx_min if adx_min is None else adx_min)
         ordered_setups = (
             "ORB_SQUEEZE_BO",
             "ORB_PDHL_BO",
             "SWEEP_VWAP_TRAP",
+            "FAILED_BO_REV",
             "EMA_PULLBACK",
         )
         sym_allowed = getattr(cfg, "SYMBOL_ALLOWED_SETUPS", {}).get(symbol)
@@ -822,7 +910,10 @@ class StrategyEngine:
         shadow_tags: Optional[List[str]] = None,
         emit_on_reject: bool = True,
     ) -> Optional[m.DecisionEvent]:
-        if profile.exchange == "NSE_FO" and setup_reason != "SWEEP_VWAP_TRAP":
+        if profile.exchange == "NSE_FO" and setup_reason not in (
+            "SWEEP_VWAP_TRAP",
+            "FAILED_BO_REV",
+        ):
             rs_ev = self._check_nse_relative_strength(
                 profile_key,
                 lane,
@@ -1791,58 +1882,175 @@ class StrategyEngine:
                     None,
                 )
 
-            hostile_oi = (
-                (
-                    side == m.Side.CE
-                    and oi_regime_val in ("SHORT_BUILDUP", "LONG_UNWINDING")
-                )
-                or (
-                    side == m.Side.PE
-                    and oi_regime_val in ("LONG_BUILDUP", "SHORT_COVERING")
-                )
-            )
-            if self._apply_filter(
-                "MCX_OI_QUADRANT_HOSTILE",
-                profile_key,
-                hostile_oi,
-                chosen_shadow_tags,
-            ):
-                self._maybe_spawn_ghost(
-                    "MCX_OI_QUADRANT_HOSTILE",
-                    profile_key,
-                    symbol,
-                    side,
-                    bar,
-                    snap,
-                    now,
-                    contract=chosen_contract,
-                    quote=chosen_quote,
-                    fallback_delta=delta_used,
-                    setup_reason=setup_reason,
-                )
-                return (
-                    self._emit(
-                        m.DecisionEvent(
-                            now,
-                            lane,
-                            symbol,
-                            bar.ts,
-                            m.DecisionStatus.REJECTED_ELIGIBILITY,
-                            "MCX_OI_QUADRANT_HOSTILE",
-                            detail=f"side={side.value} oi_regime={oi_regime_val}",
-                            signal_id=sig_id,
-                            shadow_tags=tuple(chosen_shadow_tags),
-                        )
-                    ),
-                    None,
-                    None,
-                )
-
             if side == m.Side.PE and oi_regime_val == "SHORT_BUILDUP":
                 chosen_shadow_tags.append("MCX_PE_SHORT_BUILDUP")
 
+        hostile_oi = (
+            (
+                side == m.Side.CE
+                and oi_regime_val in ("SHORT_BUILDUP", "LONG_UNWINDING")
+            )
+            or (
+                side == m.Side.PE
+                and oi_regime_val in ("LONG_BUILDUP", "SHORT_COVERING")
+            )
+        )
+        if self._apply_filter(
+            "OI_QUADRANT_HOSTILE",
+            profile_key,
+            hostile_oi,
+            chosen_shadow_tags,
+        ):
+            self._maybe_spawn_ghost(
+                "OI_QUADRANT_HOSTILE",
+                profile_key,
+                symbol,
+                side,
+                bar,
+                snap,
+                now,
+                contract=chosen_contract,
+                quote=chosen_quote,
+                fallback_delta=delta_used,
+                setup_reason=setup_reason,
+            )
+            return (
+                self._emit(
+                    m.DecisionEvent(
+                        now,
+                        lane,
+                        symbol,
+                        bar.ts,
+                        m.DecisionStatus.REJECTED_ELIGIBILITY,
+                        "OI_QUADRANT_HOSTILE",
+                        detail=f"side={side.value} oi_regime={oi_regime_val}",
+                        signal_id=sig_id,
+                        shadow_tags=tuple(chosen_shadow_tags),
+                    )
+                ),
+                None,
+                None,
+            )
+
+        max_er_13 = float(getattr(cfg, "MAX_ENTRY_ER_13", 0.40))
+        er13_exhausted = float(snap.er_13) >= max_er_13
+        if self._apply_filter(
+            "ER13_EXHAUSTED",
+            profile_key,
+            er13_exhausted,
+            chosen_shadow_tags,
+        ):
+            self._maybe_spawn_ghost(
+                "ER13_EXHAUSTED",
+                profile_key,
+                symbol,
+                side,
+                bar,
+                snap,
+                now,
+                contract=chosen_contract,
+                quote=chosen_quote,
+                fallback_delta=delta_used,
+                setup_reason=setup_reason,
+            )
+            return (
+                self._emit(
+                    m.DecisionEvent(
+                        now,
+                        lane,
+                        symbol,
+                        bar.ts,
+                        m.DecisionStatus.REJECTED_ELIGIBILITY,
+                        "ER13_EXHAUSTED",
+                        detail=f"er_13={snap.er_13:.4f}>={max_er_13:.2f}",
+                        signal_id=sig_id,
+                        shadow_tags=tuple(chosen_shadow_tags),
+                    )
+                ),
+                None,
+                None,
+            )
+
+        min_opt_ofi = float(getattr(cfg, "MIN_ENTRY_OPT_OFI_Z", 0.0))
+        opt_ofi_val = entry_telemetry.get("opt_ofi_z")
+        ofi_hostile = opt_ofi_val is not None and float(opt_ofi_val) < min_opt_ofi
+        if self._apply_filter(
+            "OPT_OFI_HOSTILE",
+            profile_key,
+            ofi_hostile,
+            chosen_shadow_tags,
+        ):
+            self._maybe_spawn_ghost(
+                "OPT_OFI_HOSTILE",
+                profile_key,
+                symbol,
+                side,
+                bar,
+                snap,
+                now,
+                contract=chosen_contract,
+                quote=chosen_quote,
+                fallback_delta=delta_used,
+                setup_reason=setup_reason,
+            )
+            return (
+                self._emit(
+                    m.DecisionEvent(
+                        now,
+                        lane,
+                        symbol,
+                        bar.ts,
+                        m.DecisionStatus.REJECTED_ELIGIBILITY,
+                        "OPT_OFI_HOSTILE",
+                        detail=f"opt_ofi_z={float(opt_ofi_val):.3f}<{min_opt_ofi:.2f}",
+                        signal_id=sig_id,
+                        shadow_tags=tuple(chosen_shadow_tags),
+                    )
+                ),
+                None,
+                None,
+            )
+
+        max_body_shadow = float(getattr(cfg, "MAX_ENTRY_BODY_RATIO_SHADOW", 0.50))
+        climax_body = float(bar.body_ratio) >= max_body_shadow
+        if self._apply_filter(
+            "CLIMAX_BODY_BAR",
+            profile_key,
+            climax_body,
+            chosen_shadow_tags,
+        ):
+            self._maybe_spawn_ghost(
+                "CLIMAX_BODY_BAR",
+                profile_key,
+                symbol,
+                side,
+                bar,
+                snap,
+                now,
+                contract=chosen_contract,
+                quote=chosen_quote,
+                fallback_delta=delta_used,
+                setup_reason=setup_reason,
+            )
+            return (
+                self._emit(
+                    m.DecisionEvent(
+                        now,
+                        lane,
+                        symbol,
+                        bar.ts,
+                        m.DecisionStatus.REJECTED_ELIGIBILITY,
+                        "CLIMAX_BODY_BAR",
+                        detail=f"body_ratio={bar.body_ratio:.3f}>={max_body_shadow:.2f}",
+                        signal_id=sig_id,
+                        shadow_tags=tuple(chosen_shadow_tags),
+                    )
+                ),
+                None,
+                None,
+            )
+
         max_vwap_atr = float(cfg.MAX_ENTRY_VWAP_DIST_ATR)
-        max_range_pos = float(cfg.MAX_ENTRY_DAY_RANGE_POS)
         max_opt_drift_r = float(cfg.MAX_ENTRY_OPT_DRIFT_5M_R)
         u_vwap_dist = entry_telemetry.get("u_vwap_dist_atr")
         u_range_pos = entry_telemetry.get("u_day_range_pos")
@@ -1862,20 +2070,10 @@ class StrategyEngine:
                 and float(u_drift_5m_atr) >= 1.5 * profile.sl_atr_mult
             )
         )
-        side_range_pos = (
-            (float(u_range_pos) if side == m.Side.CE else (1.0 - float(u_range_pos)))
-            if u_range_pos is not None
-            else None
-        )
-        range_extreme = bool(
-            side_range_pos is not None
-            and drift_extreme
-            and side_range_pos >= max_range_pos
-        )
         if self._apply_filter(
             "EXHAUSTION_EXTENDED",
             profile_key,
-            bool(vwap_extended or range_extreme),
+            bool(vwap_extended or drift_extreme),
             chosen_shadow_tags,
         ):
             self._maybe_spawn_ghost(
@@ -1904,6 +2102,49 @@ class StrategyEngine:
                             f"vwap_atr={u_vwap_dist} range_pos={u_range_pos} "
                             f"opt_drift_5m_r={opt_drift_r}"
                         ),
+                        signal_id=sig_id,
+                        shadow_tags=tuple(chosen_shadow_tags),
+                    )
+                ),
+                None,
+                None,
+            )
+
+        opt_drift_1m = entry_telemetry.get("opt_drift_1m_pct")
+        no_1m_ign = (
+            setup_reason == "EMA_PULLBACK"
+            and opt_drift_1m is not None
+            and float(opt_drift_1m) <= 0.0
+        )
+        if self._apply_filter(
+            "NO_1M_IGNITION",
+            profile_key,
+            no_1m_ign,
+            chosen_shadow_tags,
+        ):
+            self._maybe_spawn_ghost(
+                "NO_1M_IGNITION",
+                profile_key,
+                symbol,
+                side,
+                bar,
+                snap,
+                now,
+                contract=chosen_contract,
+                quote=chosen_quote,
+                fallback_delta=delta_used,
+                setup_reason=setup_reason,
+            )
+            return (
+                self._emit(
+                    m.DecisionEvent(
+                        now,
+                        lane,
+                        symbol,
+                        bar.ts,
+                        m.DecisionStatus.REJECTED_ELIGIBILITY,
+                        "NO_1M_IGNITION",
+                        detail=f"opt_drift_1m_pct={float(opt_drift_1m):+.2f}%<=0",
                         signal_id=sig_id,
                         shadow_tags=tuple(chosen_shadow_tags),
                     )
@@ -1995,9 +2236,6 @@ class StrategyEngine:
             )
 
         # Enriched non-blocking shadow tags for data collection
-        br = bar.bar_range
-        if setup_reason == "EMA_PULLBACK" and snap.atr14 > 0 and br > 1.80 * snap.atr14:
-            chosen_shadow_tags.append("EMA_CLIMAX_BAR")
         if snap.adx14 < 15.0:
             chosen_shadow_tags.append("LOW_ADX_12_15")
         dte_val = entry_telemetry.get("dte_days")

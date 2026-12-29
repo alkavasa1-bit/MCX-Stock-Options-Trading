@@ -350,25 +350,32 @@ _LANE_DISPLAY = {
 
 FILTER_DISPLAY: Dict[str, str] = {
     "EVAPORATING_BID": "Thin Bid Book (5-Tick Flow)",
-    "EXHAUSTION_EXTENDED": "Extended / Exhausted",
+    "EXHAUSTION_EXTENDED": "Extended / Exhausted (5m Drift ≥0.35R)",
+    "ER13_EXHAUSTED": "ER(13) Exhausted (≥0.40)",
+    "OI_QUADRANT_HOSTILE": "Hostile OI Quadrant (MCX + NSE)",
+    "NO_1M_IGNITION": "EMA Pullback Missing 1m Ignition",
+    "OPT_OFI_HOSTILE": "Negative Option OFI (<0.0)",
+    "CLIMAX_BODY_BAR": "Climax Bar Body (≥0.50)",
     "IV_SPIKE_PRE5M": "Pre-Entry IV Spike",
     "COUNTER_NIFTY_WEAK_RS": "Counter-NIFTY Weak RS",
     "SPRD_TIGHT_SHADOW": "Tight Spread (1.0%)",
     "MCX_BOOK_FLOW_DEAD_BAND": "MCX Balanced Book Band",
-    "MCX_OI_QUADRANT_HOSTILE": "MCX Hostile OI Quadrant",
+    "MCX_OI_QUADRANT_HOSTILE": "Hostile OI Quadrant (Legacy MCX)",
 }
 
 _VARIANT_LABELS = {
-    "V0_BASELINE": "Current Bridged R-Ladder (R0.55/R1.15/R1.30)",
+    "V0_BASELINE": "Current Bridged R-Ladder (v4.9 Live)",
     "V1_CLASSIC_3RUNG": "Pure 3-Rung Control (No R0.3/Extras/Trail)",
-    "V2_R_GEAR1_TRAIL": "Unbridged v4.8 Control (No R0.55/R1.15/R1.30)",
-    "V3_R_TIGHT_TRAIL": "Bridged + Tight R-Trail 0.25R (R3 3.5R)",
-    "V4_MID_BE_055": "BE Shield Only (+0.55R → +0.05R)",
-    "V5_MID_LOCK_115": "Mid Lock Only (+1.15R → +0.60R)",
-    "V6_MID_COMBO": "Bridged Without R1.30 (+0.55R & +1.15R)",
+    "V2_R_GEAR1_TRAIL": "Gear 1 Pure R-Trail (0.35R → 0.25R, R3 3.5R)",
+    "V3_R_TIGHT_TRAIL": "Tight R-Trail 0.25R (R3 3.5R)",
+    "V4_MID_BE_070": "Cost-Aware BE Shield (+0.70R → +0.20R)",
     "V7_STRUCTURAL_R": "Unclamped Structural R-Ladder (Live SL)",
-    "V2_INR_GEAR1_TRAIL": "Gear 1 Pure R-Trail (0.35R → 0.25R at ≥2.5R MFE, R3 3.5R)",
-    "V3_INR_GEAR2_STEP500": "Gear 2 Big-Winner Step (₹500 Ratchet ≥ ₹5k & 2R, R3 3.5R)",
+    # Legacy labels retained strictly for historical shadow_trades.jsonl display
+    "V4_MID_BE_055": "BE Shield Only (+0.55R → +0.05R) [Legacy]",
+    "V5_MID_LOCK_115": "Mid Lock Only (+1.15R → +0.60R) [Legacy]",
+    "V6_MID_COMBO": "Bridged Combo (+0.55R & +1.15R) [Legacy]",
+    "V2_INR_GEAR1_TRAIL": "Gear 1 Pure R-Trail [Legacy]",
+    "V3_INR_GEAR2_STEP500": "Gear 2 ₹500 Step [Legacy]",
 }
 
 

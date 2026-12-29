@@ -688,12 +688,14 @@ def _build_shadow_bakeoff(
             "beat_live_pct_s": "—",
             "day_win_pct_s": "—",
             "day_win_pct": 0.0,
+            "is_legacy": False,
             "promote_ready": False,
             "verdict": "LIVE",
             "verdict_tone": "neu",
         }
     )
 
+    active_var_keys = set(cfg.SHADOW_VARIANTS.keys())
     for vk in eff_vkeys:
         pairs: List[Tuple[str, float, float, float]] = []
         day_v: Dict[str, float] = defaultdict(float)
@@ -727,12 +729,15 @@ def _build_shadow_bakeoff(
         total_days = len(day_v)
         day_wins = sum(1 for d in day_v if day_v[d] >= day_l[d] - 0.5)
         day_win_pct = (day_wins / total_days) * 100.0 if total_days else 0.0
-        promote_ready = bool(pn >= 15 and delta > 500 and day_win_pct >= 60.0)
+        is_legacy = vk not in active_var_keys
+        promote_ready = bool((not is_legacy) and vk != "V0_BASELINE" and pn >= 15 and delta > 500 and day_win_pct >= 60.0)
 
-        if promote_ready:
+        if is_legacy:
+            v_lbl, v_tone = ("LEGACY", "neu")
+        elif promote_ready:
             v_lbl, v_tone = ("PROMOTE", "pos")
         elif delta > 500 and day_win_pct < 60.0:
-            v_lbl, v_tone = ("OUTLIER-DRIVEN", "warn")
+            v_lbl, v_tone = ("OUTLIER", "warn")
         elif delta < -500:
             v_lbl, v_tone = ("WORSE", "neg")
         else:
@@ -742,6 +747,7 @@ def _build_shadow_bakeoff(
             {
                 "variant": vk,
                 "is_live": False,
+                "is_legacy": is_legacy,
                 "n": pn,
                 "wl_s": f"{pn} ({pw}·{pn - pw})",
                 "wr_s": fmt_pct(pwr, 0),
@@ -764,20 +770,60 @@ def _build_shadow_bakeoff(
     return out
 
 
+def _active_trading_state() -> Tuple[set, set, set, set, set]:
+    """Returns live SSOT sets so verdict/action cards ignore retired or already-paused items."""
+    paused_syms = {str(s).upper() for s in (getattr(cfg, "PAUSED_SYMBOLS", ()) or ())}
+    active_setups: set = set()
+    sym_setups = getattr(cfg, "SYMBOL_ALLOWED_SETUPS", {}) or {}
+    all_syms = ["CRUDEOIL", "NATGASMINI"] + [str(s).upper() for s in cfg.STOCK_UNIVERSE]
+    for sym in all_syms:
+        if sym in paused_syms:
+            continue
+        if sym in sym_setups:
+            active_setups.update(str(x) for x in sym_setups[sym])
+        else:
+            pk = sym if sym in cfg.PROFILES else "NSE_STOCK"
+            active_setups.update(str(x) for x in cfg.PROFILES[pk].allowed_setups)
+
+    active_variants = {k for k in (getattr(cfg, "SHADOW_VARIANTS", {}) or {}).keys() if k != "V0_BASELINE"}
+    live_filters: set = set()
+    tracked_filters: set = set()
+    base_f = dict(getattr(cfg, "FILTER_ACTION", {}) or {})
+    by_prof = getattr(cfg, "FILTER_ACTION_BY_PROFILE", {}) or {}
+    for pk in cfg.PROFILES.keys():
+        merged = dict(base_f)
+        merged.update(by_prof.get(pk) or {})
+        for fk, mode in merged.items():
+            m_u = str(mode).upper()
+            if m_u == "LIVE":
+                live_filters.add(str(fk))
+                tracked_filters.add(str(fk))
+            elif m_u == "SHADOW":
+                tracked_filters.add(str(fk))
+    return active_setups, paused_syms, active_variants, live_filters, tracked_filters
+
+
+def _clean_ghost_key(tag: str) -> str:
+    return str(tag or "").replace("GHOST:", "").replace("FILTER:", "").strip()
+
+
 def _build_verdict_strip(
     active_rows: List[Dict[str, Any]],
     shadow_bakeoff: List[Dict[str, Any]],
     ghost_rows: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Pinned 3-card '30-Second Desk Verdict' strip: Cut, Exit Upgrade, Filter Action."""
+    """Pinned 3-card '30-Second Desk Verdict' strip: only recommends currently active items."""
     cards: List[Dict[str, Any]] = []
+    live_setups, paused_syms, active_variants, live_filters, tracked_filters = _active_trading_state()
 
-    # 1. #1 Cut / Throttle (worst Setup or Symbol crossing kill gate)
+    # 1. #1 Cut / Throttle (worst active Setup or unpaused Instrument crossing kill gate)
     by_setup: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     by_sym: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for r in active_rows:
-        by_setup[r["setup"]].append(r)
-        by_sym[r["symbol"]].append(r)
+        if r["setup"] in live_setups:
+            by_setup[r["setup"]].append(r)
+        if r["symbol"].upper() not in paused_syms:
+            by_sym[r["symbol"]].append(r)
 
     candidates: List[Tuple[float, str, str, Dict[str, Any]]] = []
     for kind, grp in (("setup", by_setup), ("symbol", by_sym)):
@@ -798,32 +844,35 @@ def _build_verdict_strip(
         kind_lbl = "Setup" if kind == "setup" else "Instrument"
         cards.append(
             {
-                "kicker": "#1 Cut / Throttle",
+                "kicker": "#1 Pause / Cut",
                 "tag": "CUT",
                 "tone": "neg",
                 "title": f"{kind_lbl}: {key}",
                 "metric": f"Saves {fmt_inr(abs(st['net']), False)}",
                 "metric_tone": "neg",
                 "detail": f"{st['n']} trades · WR {st['wr']:.0f}% · PF {fmt_pf(st['pf'])} · Last-10 {fmt_r(st['last10_r'])}",
-                "mute_action": {"type": kind, "value": key, "label": f"Simulate Mute"},
+                "mute_action": {"type": kind, "value": key, "label": "Simulate Mute"},
             }
         )
     else:
         cards.append(
             {
-                "kicker": "#1 Cut / Throttle",
+                "kicker": "#1 Pause / Cut",
                 "tag": "HOLD",
                 "tone": "pos",
-                "title": "No Bleeder Crossing Kill Gate",
+                "title": "No Active Bleeder",
                 "metric": "0 Cuts Needed",
                 "metric_tone": "pos",
-                "detail": "No setup or instrument has n≥5, PF<0.75 & Net<-₹500 in current scope.",
+                "detail": "No active setup or unpaused instrument has n≥5, PF<0.75 & Net<-₹500 in current scope.",
                 "mute_action": None,
             }
         )
 
-    # 2. #1 Exit Upgrade (day-consistency gated shadow bake-off)
-    sh_only = [b for b in shadow_bakeoff if not b.get("is_live")]
+    # 2. #1 Exit Upgrade (active SHADOW_VARIANTS only — ignores retired legacy variants)
+    sh_only = [
+        b for b in shadow_bakeoff
+        if not b.get("is_live") and not b.get("is_legacy") and b.get("variant") in active_variants
+    ]
     if sh_only:
         promotable = [b for b in sh_only if b.get("promote_ready")]
         if promotable:
@@ -861,10 +910,10 @@ def _build_verdict_strip(
                         "kicker": "#1 Exit Upgrade",
                         "tag": "KEEP LIVE",
                         "tone": "pos",
-                        "title": "LIVE Exits Leading",
+                        "title": "Live Exits Leading",
                         "metric": "No Upgrade",
                         "metric_tone": "pos",
-                        "detail": f"Best shadow ({best['variant']}) is {best['delta_s']} vs LIVE across {best['n']} paired trades.",
+                        "detail": f"Best active shadow ({best['variant']}) is {best['delta_s']} vs LIVE across {best['n']} trades.",
                         "mute_action": None,
                     }
                 )
@@ -872,20 +921,29 @@ def _build_verdict_strip(
         cards.append(
             {
                 "kicker": "#1 Exit Upgrade",
-                "tag": "NO DATA",
+                "tag": "COLLECTING",
                 "tone": "neu",
-                "title": "No Paired Shadow Exits",
-                "metric": "Collecting",
+                "title": "Collecting Active Shadow Data",
+                "metric": "No Upgrade Yet",
                 "metric_tone": "neu",
-                "detail": "No paired shadow_trades.jsonl records in current filter.",
+                "detail": "Active shadow variants need paired trades in this scope before promoting.",
                 "mute_action": None,
             }
         )
 
-    # 3. #1 Filter Action (choking filter vs top protective shield)
-    choking_hi = [g for g in ghost_rows if g["verdict"] == "CHOKING" and g["n"] >= 10]
-    choking_any = [g for g in ghost_rows if g["verdict"] == "CHOKING"]
-    prot = [g for g in ghost_rows if g["verdict"] == "PROTECTIVE"]
+    # 3. #1 Filter Action (active LIVE filters for LOOSEN; active LIVE/SHADOW for KEEP SHIELD)
+    choking_hi = [
+        g for g in ghost_rows
+        if g["verdict"] == "CHOKING" and g["n"] >= 10 and _clean_ghost_key(g["tag"]) in live_filters
+    ]
+    choking_any = [
+        g for g in ghost_rows
+        if g["verdict"] == "CHOKING" and _clean_ghost_key(g["tag"]) in live_filters
+    ]
+    prot = [
+        g for g in ghost_rows
+        if g["verdict"] == "PROTECTIVE" and _clean_ghost_key(g["tag"]) in tracked_filters
+    ]
     if choking_hi or choking_any:
         g0 = (choking_hi or choking_any)[0]
         cards.append(
@@ -896,7 +954,7 @@ def _build_verdict_strip(
                 "title": g0["label"],
                 "metric": f"Missed {g0['tot_net_s']}",
                 "metric_tone": "warn",
-                "detail": f"CHOKING · {g0['wl_s']} blocked · WR {g0['wr_s']} · Avg {g0['avg_r_s']}",
+                "detail": f"Blocking winners · {g0['wl_s']} blocked · WR {g0['wr_s']} · Avg {g0['avg_r_s']}",
                 "mute_action": None,
             }
         )
@@ -910,7 +968,7 @@ def _build_verdict_strip(
                 "title": p0["label"],
                 "metric": f"Saved {fmt_inr(abs(p0['tot_val']), False)}",
                 "metric_tone": "pos",
-                "detail": f"PROTECTIVE · {p0['wl_s']} blocked · WR {p0['wr_s']} · Avg {p0['avg_r_s']}",
+                "detail": f"Protective · {p0['wl_s']} blocked · WR {p0['wr_s']} · Avg {p0['avg_r_s']}",
                 "mute_action": None,
             }
         )
@@ -918,12 +976,12 @@ def _build_verdict_strip(
         cards.append(
             {
                 "kicker": "#1 Filter Action",
-                "tag": "COLLECT",
+                "tag": "COLLECTING",
                 "tone": "neu",
-                "title": "Filters Neutral / Low Sample",
+                "title": "Active Filters Neutral",
                 "metric": "No Change",
                 "metric_tone": "neu",
-                "detail": "No ghost filter crosses CHOKING or PROTECTIVE threshold in current filter.",
+                "detail": "No active filter crosses blocking or protective thresholds in current scope.",
                 "mute_action": None,
             }
         )
@@ -1130,7 +1188,11 @@ def _build_action_cards(
     shadow_variant_totals: Dict[str, float],
 ) -> List[Dict[str, Any]]:
     cards: List[Dict[str, Any]] = []
-    active_setups = [r for r in setup_rows if not r.get("muted")]
+    live_setups, _paused, active_variants, live_filters, tracked_filters = _active_trading_state()
+    active_setups = [
+        r for r in setup_rows
+        if not r.get("muted") and r.get("key") in live_setups
+    ]
 
     if active_setups:
         worst = active_setups[0]
@@ -1139,7 +1201,7 @@ def _build_action_cards(
                 {
                     "tag": "FIX",
                     "tone": "neg",
-                    "title": f"Biggest Bleeder: {worst['key']}",
+                    "title": f"Weakest Active Setup: {worst['key']}",
                     "detail": (
                         f"{worst['net_s']} across {worst['n']} trades "
                         f"(WR {worst['wr_s']}, PF {worst['pf_s']})."
@@ -1152,7 +1214,7 @@ def _build_action_cards(
                 {
                     "tag": "SCALE",
                     "tone": "pos",
-                    "title": f"Edge Leader: {best['key']}",
+                    "title": f"Top Active Setup: {best['key']}",
                     "detail": (
                         f"{best['net_s']} across {best['n']} trades "
                         f"(WR {best['wr_s']}, Exp {best['exp_s']})."
@@ -1160,13 +1222,17 @@ def _build_action_cards(
                 }
             )
 
-    if overall["n"] >= 5 and shadow_variant_totals:
-        best_v, best_v_net = max(shadow_variant_totals.items(), key=lambda kv: kv[1])
+    active_sh_totals = {
+        k: v for k, v in (shadow_variant_totals or {}).items()
+        if k in active_variants
+    }
+    if overall["n"] >= 5 and active_sh_totals:
+        best_v, best_v_net = max(active_sh_totals.items(), key=lambda kv: kv[1])
         delta = best_v_net - overall["net"]
         if delta > 750:
             cards.append(
                 {
-                    "tag": "ALPHA",
+                    "tag": "EXIT",
                     "tone": "pos",
                     "title": f"Exit Upgrade: {best_v}",
                     "detail": (
@@ -1191,14 +1257,17 @@ def _build_action_cards(
                 }
             )
 
-    choking = [g for g in ghost_rows if g["verdict"] == "CHOKING"]
+    choking = [
+        g for g in ghost_rows
+        if g["verdict"] == "CHOKING" and _clean_ghost_key(g["tag"]) in live_filters
+    ]
     if choking and len(cards) < 4:
         g0 = choking[0]
         cards.append(
             {
-                "tag": "ALPHA",
+                "tag": "FILTER",
                 "tone": "warn",
-                "title": f"Choking Filter: {g0['label']}",
+                "title": f"Over-Blocking Filter: {g0['label']}",
                 "detail": (
                     f"Blocked {g0['n']} trades worth {g0['tot_net_s']} "
                     f"(WR {g0['wr_s']}, Avg {g0['avg_r_s']})."
@@ -1206,7 +1275,10 @@ def _build_action_cards(
             }
         )
     elif ghost_rows and len(cards) < 4:
-        prot = [g for g in ghost_rows if g["verdict"] == "PROTECTIVE"]
+        prot = [
+            g for g in ghost_rows
+            if g["verdict"] == "PROTECTIVE" and _clean_ghost_key(g["tag"]) in tracked_filters
+        ]
         if prot:
             p0 = prot[0]
             cards.append(

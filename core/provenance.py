@@ -1,9 +1,9 @@
 """Automatic trade provenance tracking and paper-only runtime guard.
 
-Computes deterministic SHA-256 hashes over all 11 active decision/config/feed/risk/
-execution modules (`code_sha256_12`) and canonical active `trading_params` constants
-(`params_hash`), stamps all 5 JSONL loggers, and writes startup session manifests
-plus append-only config-change ledger entries.
+Computes deterministic SHA-256 hashes over all 17 active decision/config/feed/risk/
+execution/shadow/orchestrator modules (`code_sha256_12`) and canonical active
+`trading_params` constants (`params_hash`), stamps all 5 JSONL loggers, and writes
+startup session manifests plus append-only config-change ledger entries.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import datetime
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import threading
@@ -18,6 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core.io_utils import append_jsonl_locked, atomic_write_json
 
+log = logging.getLogger("expansion.provenance")
 PKG_ROOT = Path(__file__).resolve().parent.parent
 _HASH_CACHE_LOCK = threading.Lock()
 _HASH_CACHE: Dict[
@@ -26,9 +28,13 @@ _HASH_CACHE: Dict[
 
 HASHED_CODE_FILES: Tuple[str, ...] = (
     "trading_params.py",
+    "daemon.py",
     "core/config.py",
+    "core/models.py",
     "core/pricing.py",
     "core/clock.py",
+    "feed/instrument_resolver.py",
+    "feed/candle_fetcher.py",
     "feed/market_data.py",
     "feed/v3_feed.py",
     "strategy/strategy_engine.py",
@@ -36,6 +42,8 @@ HASHED_CODE_FILES: Tuple[str, ...] = (
     "execution/exits.py",
     "execution/position_manager.py",
     "execution/execution_engine.py",
+    "shadow/shadow_evaluator.py",
+    "shadow/shadow_lab.py",
 )
 
 
@@ -113,13 +121,13 @@ def _compute_code_hashes_cached(
 def compute_code_file_hashes(
     pkg_root: Optional[Path] = None,
 ) -> Dict[str, str]:
-    """Returns {rel_path: sha256_12} for all 11 active modules (stat-cached)."""
+    """Returns {rel_path: sha256_12} for all 17 active modules (stat-cached)."""
     _, file_hashes = _compute_code_hashes_cached(pkg_root=pkg_root)
     return file_hashes
 
 
 def compute_code_sha256_12(pkg_root: Optional[Path] = None) -> str:
-    """Deterministic 12-char SHA-256 digest across all 11 active modules (stat-cached)."""
+    """Deterministic 12-char SHA-256 digest across all 17 active modules (stat-cached)."""
     digest, _ = _compute_code_hashes_cached(pkg_root=pkg_root)
     return digest
 
@@ -140,6 +148,19 @@ def active_params_payload() -> Dict[str, Any]:
             tp, "PAPER_DATA_COLLECTION_POLICY", ""
         ),
         "FIXED_LOTS_BY_SYMBOL": dict(getattr(tp, "FIXED_LOTS_BY_SYMBOL", {})),
+        "PAUSED_SYMBOLS": sorted(
+            str(s).upper() for s in getattr(tp, "PAUSED_SYMBOLS", ())
+        ),
+        "SYMBOL_ENTRY_WINDOWS": {
+            k: list(v)
+            for k, v in getattr(tp, "SYMBOL_ENTRY_WINDOWS", {}).items()
+        },
+        "MCX_WINTER_ENTRY_END_CRUDE": int(
+            getattr(tp, "MCX_WINTER_ENTRY_END_CRUDE", 2200)
+        ),
+        "MCX_WINTER_ENTRY_END_NATGAS": int(
+            getattr(tp, "MCX_WINTER_ENTRY_END_NATGAS", 2200)
+        ),
         "STOCK_UNIVERSE": list(getattr(tp, "STOCK_UNIVERSE", ())),
         "SYMBOL_ALLOWED_SETUPS": {
             k: list(v)
@@ -153,6 +174,29 @@ def active_params_payload() -> Dict[str, Any]:
         "PROFILE_CONFIGS": {
             k: dict(v) for k, v in getattr(tp, "PROFILE_CONFIGS", {}).items()
         },
+        "MAX_ENTRY_VWAP_DIST_ATR": float(
+            getattr(tp, "MAX_ENTRY_VWAP_DIST_ATR", 2.0)
+        ),
+        "MAX_ENTRY_OPT_DRIFT_5M_R": float(
+            getattr(tp, "MAX_ENTRY_OPT_DRIFT_5M_R", 0.35)
+        ),
+        "MAX_ENTRY_ER_13": float(getattr(tp, "MAX_ENTRY_ER_13", 0.40)),
+        "MIN_ENTRY_OPT_OFI_Z": float(getattr(tp, "MIN_ENTRY_OPT_OFI_Z", 0.0)),
+        "MAX_ENTRY_BODY_RATIO_SHADOW": float(
+            getattr(tp, "MAX_ENTRY_BODY_RATIO_SHADOW", 0.72)
+        ),
+        "EMA_PULLBACK_MAX_BODY_RATIO": float(
+            getattr(tp, "EMA_PULLBACK_MAX_BODY_RATIO", 0.70)
+        ),
+        "EMA_PULLBACK_MAX_RANGE_ATR": float(
+            getattr(tp, "EMA_PULLBACK_MAX_RANGE_ATR", 1.8)
+        ),
+        "NR_SQUEEZE_MAX_ER_13": float(
+            getattr(tp, "NR_SQUEEZE_MAX_ER_13", 0.40)
+        ),
+        "SWEEP_TRAP_MAX_VWAP_ATR": float(
+            getattr(tp, "SWEEP_TRAP_MAX_VWAP_ATR", 2.0)
+        ),
         "MAX_CHASE_PREM_PCT_BY_LANE": dict(
             getattr(tp, "MAX_CHASE_PREM_PCT_BY_LANE", {})
         ),
@@ -303,8 +347,8 @@ def _read_last_ledger_pair(ledger_path: Path) -> Tuple[Optional[str], Optional[s
         if last_line:
             rec = json.loads(last_line)
             return rec.get("code_sha256_12"), rec.get("params_hash")
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("Failed reading config ledger %s: %s", ledger_path, exc)
     return None, None
 
 

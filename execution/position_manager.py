@@ -287,6 +287,27 @@ class PositionManager:
                 )
             telem["opt_risk_pts"] = eff_opt_risk_pts
             telem["risk_clamp_mode"] = clamp_mode
+        prof_for_floor = cfg.PROFILES.get(sig.profile_key)
+        min_opt_pct = float(
+            getattr(prof_for_floor, "min_opt_risk_pct", cfg.MIN_OPT_RISK_PCT)
+            if prof_for_floor is not None
+            else cfg.MIN_OPT_RISK_PCT
+        )
+        min_opt_floor = round_to_tick(
+            max(4.0 * sig.contract.tick_size, min_opt_pct * fill.fill_price),
+            sig.contract.tick_size,
+        )
+        if eff_opt_risk_pts < min_opt_floor:
+            log.warning(
+                "Clamping undersized opt_risk_pts %.4f -> %.4f for %s (entry=%.2f)",
+                eff_opt_risk_pts,
+                min_opt_floor,
+                sig.symbol,
+                fill.fill_price,
+            )
+            eff_opt_risk_pts = min_opt_floor
+            telem["opt_risk_pts"] = eff_opt_risk_pts
+            telem["risk_clamp_mode"] = "FLOOR"
         init_sl = max(
             sig.contract.tick_size,
             round_to_tick(fill.fill_price - eff_opt_risk_pts, sig.contract.tick_size),

@@ -11,6 +11,7 @@
   let forensicsCache = null;
   let labSymbol = "CRUDEOIL";
   let labCache = null;
+  let labBusy = false;
   let activeEventSource = null;
   let isRestarting = false;
 
@@ -18,7 +19,6 @@
   const excludeSetups = new Set();
   const excludeSymbols = new Set();
   const excludeSlots = new Set();
-  const stagedChanges = new Map();
 
   const $ = (id) => document.getElementById(id);
   const esc = (s) =>
@@ -81,7 +81,6 @@
     const lv = st.live_view || {};
     const sm = lv.summary || {};
 
-    // Topbar status
     const dotCls = st.market_closed ? "warn" : (st.feed_paused ? "warn" : (st.ws_connected ? "live" : "neg"));
     $("feed-dot").className = "dot " + dotCls;
     const fpLabel = st.market_closed ? "Feed: CLOSED" : (st.feed_paused ? "Feed: PAUSED" : (st.ws_connected ? "Feed: LIVE" : "Feed: OFFLINE"));
@@ -104,7 +103,6 @@
     const openList = lv.open_positions || [];
     $("btn-flatten-all").classList.toggle("hidden", openList.length === 0 || !st.controls_supported);
 
-    // Tickers
     patchHtml(
       $("ticker-strip"),
       (lv.tickers || []).map((t) =>
@@ -115,7 +113,6 @@
       ).join("")
     );
 
-    // Attention Rail (hidden when healthy)
     const attn = lv.attention || [];
     const attnEl = $("live-attention");
     if (attnEl) {
@@ -131,7 +128,6 @@
       );
     }
 
-    // Symmetrical Hero Card
     setText("lv-cap", sm.capital_s || "—");
     setText("lv-dep", sm.deployed_s || "₹0");
     setText("lv-date", sm.today_iso || "Today");
@@ -144,18 +140,16 @@
     setText("lv-open-sub", `${sm.open_count || 0} active positions`);
     setText("lv-gb", sm.giveback_s || "₹0", "v amb");
     setText("lv-closed-cnt", sm.closed_count ?? 0);
-    setText("lv-ghosts-sub", `${sm.ghosts_live || 0} ghosts live`);
+    setText("lv-ghosts-sub", `${sm.ghosts_live || 0} blocked setups tracked`);
 
-    // Right 3 KPI tiles
     setText("lv-free", sm.free_cash_s || "—");
     setText("lv-risk", sm.open_risk_s || "₹0", "kpi-val " + (sm.open_risk_warn ? "neg" : ""));
     setText("lv-risk-pill", `${sm.open_count || 0} Open`, "pill " + (sm.open_count ? "amber" : ""));
-    setText("lv-loss-rem", sm.policy_mode || sm.loss_rem_s || "DATA COLLECTION — NO DAILY LOCKS");
+    setText("lv-loss-rem", sm.policy_mode || sm.loss_rem_s || "Fixed-lot paper mode");
     setText("lv-sess", sm.session_val || "—", "kpi-val " + (sm.session_tone === "pos" ? "pos" : sm.session_tone === "neg" ? "neg" : "amb"));
     setText("lv-sess-pill", sm.session_val || "—", "pill " + tonePill(sm.session_tone));
     setText("lv-ttl", `Token ${sm.token_ttl_s || "—"}`);
 
-    // 3-Lane Control Strip
     const lanes = lv.lanes || [];
     const activeLanes = lanes.filter((l) => !l.paused).length;
     setText("lane-summary-pill", `${activeLanes}/${lanes.length} Active`, "pill " + (activeLanes === lanes.length ? "green" : "amber"));
@@ -174,7 +168,6 @@
       ).join("")
     );
 
-    // Open Positions
     setText("open-meta", `${openList.length} Open`, "pill " + (openList.length ? "amber" : ""));
     patchHtml(
       $("open-tbody"),
@@ -199,7 +192,6 @@
           }).join("")
     );
 
-    // Today's Closed Trades
     const closed = lv.today_closed || [];
     setText("closed-meta", `${closed.length} Today`);
     patchHtml(
@@ -220,7 +212,6 @@
           ).join("")
     );
 
-    // 10-Instrument Live Tape (clickable -> scope Forensics to symbol)
     const tape = lv.tape || [];
     setText("tape-meta", st.market_closed ? "Market Closed" : (st.feed_state || "Live"));
     patchHtml(
@@ -297,7 +288,7 @@
         .map((fl) => `<span class="pill flag-pill ${tonePill(fl.tone)}">${esc(fl.label)}</span>`)
         .join("");
       const scopeBtn = allowScope
-        ? `<button class="btn-xs" data-scope-symbol="${esc(r.key)}" title="Filter entire Forensics to ${esc(r.key)}">Scope</button>`
+        ? `<button class="btn-xs" data-scope-symbol="${esc(r.key)}" title="Filter Forensics to ${esc(r.key)}">Scope</button>`
         : "";
       const muteBtn =
         `<button class="btn-xs ${r.muted ? "active-mute" : ""}" data-mute-type="${esc(muteType)}" data-mute-val="${esc(r.key)}" title="Simulate excluding ${esc(r.key)}">` +
@@ -319,12 +310,12 @@
       return (
         mainRow +
         `<tr class="drawer-row"><td colspan="9"><div class="drawer-grid">` +
-        `<div class="dr-item"><span class="dr-lbl">Ex-Best · Last-10</span><span class="dr-val"><span class="${signCls(d.ex_best_sign)}">${esc(d.ex_best_s)}</span> · <span class="${signCls(d.last10_sign)}">${esc(d.last10_s)}</span></span></div>` +
+        `<div class="dr-item"><span class="dr-lbl">Ex-Best · Last 10</span><span class="dr-val"><span class="${signCls(d.ex_best_sign)}">${esc(d.ex_best_s)}</span> · <span class="${signCls(d.last10_sign)}">${esc(d.last10_s)}</span></span></div>` +
         `<div class="dr-item"><span class="dr-lbl">Avg Hold</span><span class="dr-val">${esc(d.hold_s)}</span></div>` +
         `<div class="dr-item"><span class="dr-lbl">Avg MFE / MAE</span><span class="dr-val">${esc(d.mfe_mae_s)}</span></div>` +
         `<div class="dr-item"><span class="dr-lbl">Spread · IV Δ</span><span class="dr-val">${esc(d.spread_s)} · ${esc(d.iv_delta_s)}</span></div>` +
         `<div class="dr-item"><span class="dr-lbl">Exits (T·LK·SL·TM)</span><span class="dr-val">${esc(d.exits_s)}</span></div>` +
-        `<div class="dr-item"><span class="dr-lbl">Shadow Δ · GB</span><span class="dr-val"><span class="${signCls(d.shadow_delta_sign)}">${esc(d.shadow_delta_s)}</span> · <span class="amb">${esc(d.gb_chg_s)}</span></span></div>` +
+        `<div class="dr-item"><span class="dr-lbl">Shadow Δ · Giveback</span><span class="dr-val"><span class="${signCls(d.shadow_delta_sign)}">${esc(d.shadow_delta_s)}</span> · <span class="amb">${esc(d.gb_chg_s)}</span></span></div>` +
         `</div></td></tr>`
       );
     }).join("");
@@ -363,7 +354,7 @@
     const body = hm.rows.map((r) =>
       `<tr class="${r.muted ? "muted-row" : ""}">` +
       `<td><strong>${esc(r.label)}</strong>` +
-      `<button class="btn-xs ${r.muted ? "active-mute" : ""}" data-mute-type="slot" data-mute-val="${esc(r.id)}" title="Simulate muting window ${esc(r.label)}">${r.muted ? "Unmute" : "Mute"}</button></td>` +
+      `<button class="btn-xs ${r.muted ? "active-mute" : ""}" data-mute-type="slot" data-mute-val="${esc(r.id)}" title="Simulate skipping ${esc(r.label)}">${r.muted ? "Unmute" : "Mute"}</button></td>` +
       r.cells.map((c) => cellHtml(c)).join("") +
       cellHtml(r.total, "hm-tot") +
       `</tr>`
@@ -381,7 +372,6 @@
     if (!data) return;
     const f = data.filters || {};
 
-    // Sync Instrument dropdown options
     const symSel = $("f-symbol");
     const symList = f.symbols || [];
     const symSig = symList.map((s) => `${s.symbol}:${s.count}`).join("|");
@@ -393,7 +383,6 @@
     }
     symSel.value = f.symbol || "ALL";
 
-    // Sync Variant dropdown options (SSOT active + legacy keys from API)
     const varSel = $("f-variant");
     const varOpts = f.variants || ["LIVE"];
     const varSig = varOpts.join("|");
@@ -405,7 +394,6 @@
     }
     varSel.value = f.variant || "LIVE";
 
-    // Sync Checkpoint dropdown options
     const cpSel = $("f-checkpoint");
     const cpOpts = ["ALL", ...(f.checkpoints || [])];
     const cpSig = cpOpts.join("|");
@@ -418,7 +406,6 @@
     cpSel.value = f.checkpoint || "ALL";
     updateResetBtn();
 
-    // Active scope summary pill
     const parts = [
       f.lane === "ALL" ? "ALL LANES" : f.lane.replace("_", " "),
       f.symbol && f.symbol !== "ALL" ? f.symbol : null,
@@ -429,7 +416,6 @@
 
     const ov = data.overview || {};
 
-    // What-If Prune Banner
     const wi = ov.what_if || {};
     const wiEl = $("f-whatif-bar");
     if (wiEl) {
@@ -441,7 +427,7 @@
         patchHtml(
           wiEl,
           `<div class="whatif-main">` +
-          `<span class="pill amber">WHAT-IF PRUNE</span>` +
+          `<span class="pill amber">WHAT-IF SIMULATION</span>` +
           `<span>Excluded <strong>${wi.excluded_count || 0}</strong> trades (${wi.remaining_n || 0} left)</span>` +
           `<span class="muted">|</span>` +
           `<span>Net: <span class="muted">${esc(wi.baseline_net_s)}</span> → <strong class="${signCls(wi.pruned_net_sign)}">${esc(wi.pruned_net_s)}</strong> ` +
@@ -449,12 +435,11 @@
           `<span class="muted">|</span>` +
           `<span>PF: <span class="muted">${esc(wi.baseline_pf_s)}</span> → <strong>${esc(wi.pruned_pf_s)}</strong></span>` +
           `</div>` +
-          `<div class="whatif-chips">${chips}<button class="btn-sm" id="f-clear-prune" type="button">Clear Prune</button></div>`
+          `<div class="whatif-chips">${chips}<button class="btn-sm" id="f-clear-prune" type="button">Clear Simulation</button></div>`
         );
       }
     }
 
-    // 1. Overview: Pinned 3-Card Verdict Strip, Waterfall, Heatmap, Top 4 Actions
     patchHtml(
       $("f-verdict-strip"),
       (ov.verdict_strip || []).map((c) => {
@@ -500,19 +485,17 @@
       ).join("")
     );
 
-    // 2. Setups & Symbols
     const sp = data.setups || {};
     renderLeaderboard("f-setups-tbody", sp.by_setup, "setup", "setup", false);
     renderLeaderboard("f-symbols-tbody", sp.by_symbol, "sym", "symbol", true);
 
-    // 3. Leaks & Exits (5-Row Shadow Exit Bake-Off + Exit Attribution + Givebacks + Ghosts)
     const lk = data.leaks || {};
     patchHtml(
       $("f-bakeoff-tbody"),
       (lk.shadow_bakeoff || []).length === 0
         ? `<tr><td colspan="11" class="empty">No paired shadow exit data in current filter</td></tr>`
         : (lk.shadow_bakeoff || []).map((b) =>
-            `<tr class="${b.promote_ready ? "active-row" : ""}">` +
+            `<tr class="${b.promote_ready ? "active-row" : (b.is_legacy ? "muted-row" : "")}">` +
             `<td><strong>${esc(b.variant)}</strong></td>` +
             `<td class="num">${esc(b.wl_s)}</td>` +
             `<td class="num">${esc(b.wr_s)}</td>` +
@@ -565,7 +548,7 @@
     patchHtml(
       $("f-ghosts-tbody"),
       (lk.ghosts || []).length === 0
-        ? `<tr><td colspan="7" class="empty">No ghost blocks in current filter</td></tr>`
+        ? `<tr><td colspan="7" class="empty">No blocked setups in current filter</td></tr>`
         : (lk.ghosts || []).map((g) =>
             `<tr>` +
             `<td title="${esc(g.tag)}"><strong>${esc(g.label)}</strong></td>` +
@@ -579,14 +562,13 @@
           ).join("")
     );
 
-    // 4. Regimes & Micro
     const rg = data.regimes || {};
     const cps = rg.checkpoints || [];
-    setText("f-regimes-pill", `${cps.length} Regimes`);
+    setText("f-regimes-pill", `${cps.length} Versions`);
     patchHtml(
       $("f-regimes-tbody"),
       cps.length === 0
-        ? `<tr><td colspan="10" class="empty">No regime data</td></tr>`
+        ? `<tr><td colspan="10" class="empty">No version data</td></tr>`
         : cps.map((c) =>
             `<tr class="clickable ${c.active ? "active-row" : ""}" data-regime-cp="${esc(c.checkpoint)}">` +
             `<td><strong>${esc(c.checkpoint)}</strong></td>` +
@@ -606,12 +588,12 @@
     patchHtml(
       $("f-micro-grid"),
       (rg.micro || []).length === 0
-        ? `<div class="empty">No microstructure telemetry buckets in current filter</div>`
+        ? `<div class="empty">No entry quality buckets in current filter</div>`
         : (rg.micro || []).map((m) =>
             `<div class="f-bucket-box">` +
             `<div class="f-bucket-title"><span>${esc(m.title)}</span><span class="muted" style="font-size:10px;font-weight:500">${esc(m.metric)}</span></div>` +
             `<table><thead><tr>` +
-            `<th>Bucket</th><th class="num">n</th><th class="num">WR</th><th class="num">Avg R</th><th class="num">Net ₹</th><th class="num">GB ₹</th>` +
+            `<th>Bucket</th><th class="num">Trades</th><th class="num">WR</th><th class="num">Avg R</th><th class="num">Net ₹</th><th class="num">Giveback</th>` +
             `</tr></thead><tbody>` +
             m.rows.map((r) =>
               `<tr>` +
@@ -726,12 +708,11 @@
           }
         }
       } catch (_) {
-        // Expected while daemon is stopping & relaunching (~10-14s)
+        // Expected while daemon is stopping & relaunching
       }
       await sleep(500);
     }
 
-    // Timeout fallback: restore UI & reconnect stream
     isRestarting = false;
     btn.disabled = false;
     btn.classList.remove("busy");
@@ -760,14 +741,21 @@
     }
   }
 
-  /* ---- COPY DECISION BRIEF ---- */
   async function copyDecisionBrief() {
     const md = forensicsCache && forensicsCache.brief_md;
     if (!md) return;
     await copyTextWithFeedback(md, $("f-copy-brief"));
   }
 
-  /* ---- TAB 3: INSTRUMENT LAB ---- */
+  /* ---- TAB 3: CLICKABLE INSTRUMENT LAB ---- */
+  function showLabToast(text, tone = "pos", backup = "") {
+    const el = $("lab-toast");
+    if (!el) return;
+    el.className = `lab-toast ${tone}`;
+    const bk = backup ? `<span class="sub-txt">Backup: ${esc(backup)}</span>` : "";
+    el.innerHTML = `<span>${esc(text)}${bk}</span><button class="btn-xs" id="lab-toast-close" type="button">Dismiss</button>`;
+  }
+
   async function loadInstrumentLab(sym) {
     if (sym) labSymbol = String(sym).toUpperCase();
     const res = await fetch(`/api/instrument_lab?symbol=${encodeURIComponent(labSymbol)}`, { cache: "no-store" });
@@ -779,118 +767,30 @@
     renderInstrumentLab(labCache);
   }
 
-  function toggleStagedChange(id, item) {
-    if (stagedChanges.has(id)) stagedChanges.delete(id);
-    else stagedChanges.set(id, item);
-    if (labCache) renderInstrumentLab(labCache);
-  }
-
-  function buildAgentChangeSpec() {
-    if (!labCache || !labCache.selected || stagedChanges.size === 0) return "";
-    const meta = labCache.meta || {};
-    const sel = labCache.selected;
-    const mat = sel.maturity || {};
-    const cfgObj = sel.active_config || {};
-    const items = [...stagedChanges.values()];
-    const today = meta.today_iso || "YYYY-MM-DD";
-    const slugDate = today.replace(/-/g, "");
-    const newCp = `cp_${slugDate}_${sel.symbol.toLowerCase().replace(/[^a-z0-9]/g, "")}_lab_tune`;
-
-    const warnings = [];
-    if (!mat.gate_unlocked) {
-      warnings.push(`SAMPLE GATE OVERRIDE: ${sel.symbol} only has ${mat.epoch_n}/${meta.min_trades_gate || 20} trades in the current epoch (${mat.label}). Confirm you intentionally want to override the 20-trade anti-overfit gate.`);
+  async function applyLabAction(payload) {
+    if (labBusy) return;
+    labBusy = true;
+    try {
+      const res = await postJson("/api/instrument_lab/apply", {
+        symbol: labSymbol,
+        ...payload,
+      });
+      if (res.lab) {
+        labCache = res.lab;
+        if (labCache.selected && labCache.selected.symbol) {
+          labSymbol = labCache.selected.symbol;
+        }
+        renderInstrumentLab(labCache);
+      } else {
+        await loadInstrumentLab(labSymbol);
+      }
+      showLabToast(res.message || "Live setting updated.", "pos", res.backup || "");
+    } catch (err) {
+      showLabToast(err && err.message ? err.message : String(err), "neg");
+      if (labCache) renderInstrumentLab(labCache);
+    } finally {
+      labBusy = false;
     }
-    if (sel.profile_key === "NSE_STOCK" && items.some((x) => x.scope === "NSE_STOCK")) {
-      warnings.push("PROFILE-WIDE CHANGE: One or more staged filter/timing/exit edits target NSE_STOCK and will affect all 8 NSE stocks.");
-    }
-    if (items.length > 2) {
-      warnings.push(`CONFOUNDING RISK: ${items.length} changes staged simultaneously. Prefer 1–2 atomic changes per epoch for clean Before-vs-After attribution.`);
-    }
-
-    const lines = [
-      `# MCX Desk — Systematic Instrument Change Spec`,
-      `- **Date (IST):** ${today}`,
-      `- **Target Instrument:** ${sel.symbol} (Profile: \`${sel.profile_key}\`, Lane: \`${sel.lane}\`)`,
-      `- **Current Checkpoint:** \`${cfgObj.checkpoint || "—"}\` (\`config_hash\`: \`${cfgObj.config_hash || "—"}\`)`,
-      `- **Sample Gate Status:** **${mat.label}** — ${mat.reason}`,
-      `- **Performance Snapshot:** All=${mat.all_n}t (${mat.all_net_s}, PF ${mat.all_pf_s}, WR ${mat.all_wr_s}, Ex-Best ${mat.all_ex_best_s}, Last-10 ${mat.all_last10_s}) | Current Epoch=${mat.epoch_n}t (${mat.epoch_net_s}, PF ${mat.epoch_pf_s})`,
-      ``,
-    ];
-
-    if (warnings.length) {
-      lines.push(`## Guardrail Warnings`);
-      warnings.forEach((w) => lines.push(`- ${w}`));
-      lines.push(``);
-    }
-
-    lines.push(`## Proposed \`trading_params.py\` Changes (Apply Atomically)`);
-    lines.push(`| # | Scope | \`trading_params.py\` Key | Current | Proposed | Quantitative Evidence |`);
-    lines.push(`| :--- | :--- | :--- | :--- | :--- | :--- |`);
-    items.forEach((it, idx) => {
-      lines.push(
-        `| ${idx + 1} | \`${it.scope}\` | \`${it.param_key}\` | ${it.old_val} | **${it.new_val}** | ${it.evidence} |`
-      );
-    });
-
-    lines.push(``);
-    lines.push(`## Pre-Registered Monitoring & Revert Contract`);
-    lines.push(`- **New Checkpoint Name:** \`${newCp}\``);
-    lines.push(`- **Monitoring Window:** \`20\` closed trades on \`${sel.symbol}\` (auto-detected & tracked in \`checkpoints/config_ledger.jsonl\` via \`config_hash\` diff on next restart).`);
-    lines.push(`- **Success Criteria:** Post-change epoch PF >= 1.15 and Net Expectancy improves vs prior epoch.`);
-    lines.push(`- **Auto-Revert Trigger:** Revert immediately if after >= 10 trades epoch PF < 0.50 or Net <= -₹5,000.`);
-    lines.push(``);
-    lines.push(`## Agent Execution Checklist`);
-    lines.push(`1. Edit ONLY \`/Users/raj/Desktop/MCX & Stock Options Trading/trading_params.py\` (apply the exact table above and update \`STRATEGY_CHECKPOINT = "${newCp}"\`).`);
-    lines.push(`2. Do NOT edit \`/Users/raj/Desktop/Sahi\` or any backend strategy/execution/feed/daemon logic.`);
-    lines.push(`3. Run the Verification Gate (\`py_compile\`, JS syntax check, \`ops/\` lint) and clean all \`__pycache__\`.`);
-    lines.push(`4. Restart the MCX daemon and confirm Tab 3 (**Instrument Lab**) auto-logs the new \`config_hash\` diff and starts the \`0/20\` monitoring epoch.`);
-
-    return lines.join("\n");
-  }
-
-  function renderStagedTray() {
-    const items = [...stagedChanges.entries()];
-    setText("lab-stage-count", `${items.length} Staged`, "pill " + (items.length ? "green" : "amber"));
-    $("lab-stage-clear").classList.toggle("hidden", items.length === 0);
-    $("lab-copy-spec").disabled = items.length === 0;
-
-    const warnEl = $("lab-stage-warnings");
-    const preEl = $("lab-spec-pre");
-    if (!items.length) {
-      warnEl.classList.add("hidden");
-      preEl.classList.add("hidden");
-      patchHtml(
-        $("lab-stage-chips"),
-        `<span class="muted">No changes staged yet. Use Stage buttons in Setups, Filters, Mix &amp; Match, Timings, or Exits below.</span>`
-      );
-      return;
-    }
-
-    const sel = labCache && labCache.selected ? labCache.selected : {};
-    const mat = sel.maturity || {};
-    const warns = [];
-    if (!mat.gate_unlocked) {
-      warns.push(`Sample Gate Warning: ${sel.symbol} is ${mat.label} — staging overrides the 20-trade anti-overfit gate.`);
-    }
-    if (sel.profile_key === "NSE_STOCK" && items.some(([, v]) => v.scope === "NSE_STOCK")) {
-      warns.push("Profile Scope Warning: NSE_STOCK filter/timing/exit edits apply to all 8 NSE stocks.");
-    }
-    if (items.length > 2) {
-      warns.push(`Confounding Warning: ${items.length} simultaneous changes make Before-vs-After attribution harder.`);
-    }
-    warnEl.classList.toggle("hidden", warns.length === 0);
-    patchHtml(warnEl, warns.map((w) => `<div>⚠ ${esc(w)}</div>`).join(""));
-
-    patchHtml(
-      $("lab-stage-chips"),
-      items.map(([id, it]) =>
-        `<button class="wi-chip" data-unstage-id="${esc(id)}" title="Click to remove">${esc(it.title)} ×</button>`
-      ).join("")
-    );
-
-    const specMd = buildAgentChangeSpec();
-    preEl.classList.remove("hidden");
-    preEl.textContent = specMd;
   }
 
   function renderInstrumentLab(data) {
@@ -904,7 +804,9 @@
       (data.roster || []).map((r) =>
         `<div class="lab-roster-item ${r.selected ? "active" : ""}" data-lab-sym="${esc(r.symbol)}">` +
         `<div class="lab-r-top">` +
-        `<span class="lab-r-sym">${esc(r.symbol)} <span class="lab-r-sub">${r.lots}L · ${esc(r.setups_s)}</span></span>` +
+        `<span class="lab-r-sym">${esc(r.symbol)}` +
+        (r.paused ? ` <span class="pill amber flag-pill">PAUSED</span>` : ` <span class="lab-r-sub">${r.lots}L · ${esc(r.setups_s)}</span>`) +
+        `</span>` +
         `<strong class="${signCls(r.net_sign)}">${esc(r.net_s)}</strong>` +
         `</div>` +
         `<div class="lab-r-bot">` +
@@ -916,192 +818,231 @@
 
     setText("lab-sym-title", sel.symbol);
     setText("lab-lane-pill", `${sel.lane.replace("_", " ")} · ${sel.profile_key}`, "pill");
+    $("lab-paused-pill").classList.toggle("hidden", !cfgObj.paused);
     setText("lab-maturity-pill", mat.label || "—", "pill " + tonePill(mat.tone));
-    setText("lab-hash-pill", `hash: ${cfgObj.config_hash || "—"}`, "pill");
-    setText("lab-filter-scope-pill", `${sel.profile_key} FILTERS`, "pill amber");
-    setText("lab-ledger-pill", `${data.meta?.ledger_entries || 0} Epochs`, "pill");
+    setText("lab-filter-scope-pill", sel.profile_key === "NSE_STOCK" ? "ALL 8 NSE STOCKS" : `${sel.profile_key} ONLY`, "pill amber");
+    setText("lab-ledger-pill", `${data.meta?.ledger_entries || 0} Recorded`, "pill");
+
+    const pauseBtn = $("lab-pause-btn");
+    if (cfgObj.paused) {
+      pauseBtn.textContent = "Activate Trading";
+      pauseBtn.className = "btn-subtle btn-activate";
+      pauseBtn.dataset.paused = "1";
+    } else {
+      pauseBtn.textContent = "Pause Trading";
+      pauseBtn.className = "btn-subtle btn-pause";
+      pauseBtn.dataset.paused = "0";
+    }
 
     const lotsSel = $("lab-lots-sel");
-    const maxLots = Math.max(3, cfgObj.max_lots_cap || 3);
+    const maxLots = Math.max(1, cfgObj.max_lots_cap || 3);
     const lotsSig = `${sel.symbol}:${cfgObj.lots}:${maxLots}`;
     if (lotsSel.__sig !== lotsSig) {
       lotsSel.__sig = lotsSig;
       let opts = "";
-      for (let i = 0; i <= maxLots; i++) {
-        opts += `<option value="${i}">${i === 0 ? "0 (Disable)" : `${i} Lot${i > 1 ? "s" : ""}`}${i === cfgObj.lots ? " (Active)" : ""}</option>`;
+      for (let i = 1; i <= maxLots; i++) {
+        opts += `<option value="${i}">${i} Lot${i > 1 ? "s" : ""}</option>`;
       }
       lotsSel.innerHTML = opts;
-      lotsSel.value = String(cfgObj.lots);
     }
+    lotsSel.value = String(cfgObj.lots);
 
     const winSel = $("lab-win-sel");
+    const curWinKey = cfgObj.has_custom_window
+      ? `${cfgObj.entry_start_hhmm}-${cfgObj.entry_end_hhmm}`
+      : "DEFAULT";
     const winPresets = cfgObj.is_mcx
       ? [
-          [cfgObj.entry_window_s, `${cfgObj.entry_window_s} (Active)`],
-          ["1530–2100 IST", "1530–2100 IST (EU+US)"],
-          ["1730–2100 IST", "1730–2100 IST (US Only)"],
-          ["1330–2000 IST", "1330–2000 IST (Cut Late)"],
+          ["DEFAULT", `Profile Default (${cfgObj.profile_window_s || "1330–2045 IST"})`],
+          ["1330-2045", "1330–2045 IST (Full MCX)"],
+          ["1530-2045", "1530–2045 IST (EU + US)"],
+          ["1730-2045", "1730–2045 IST (US Only)"],
+          ["1330-1930", "1330–1930 IST (Cut Late)"],
         ]
       : [
-          [cfgObj.entry_window_s, `${cfgObj.entry_window_s} (Active)`],
-          ["0930–1130 IST", "0930–1130 IST (Morning Only)"],
-          ["0930–1330 IST", "0930–1330 IST (Skip Close)"],
-          ["1000–1445 IST", "1000–1445 IST (Skip Open)"],
+          ["DEFAULT", `Profile Default (${cfgObj.profile_window_s || "0930–1445 IST"})`],
+          ["930-1200", "0930–1200 IST (Morning Only)"],
+          ["930-1300", "0930–1300 IST (Morning + Midday)"],
+          ["1030-1445", "1030–1445 IST (Skip Open)"],
+          ["1100-1445", "1100–1445 IST (Midday + Afternoon)"],
+          ["1230-1445", "1230–1445 IST (Afternoon Only)"],
         ];
-    const winSig = `${sel.symbol}:${cfgObj.entry_window_s}`;
+    if (cfgObj.has_custom_window && !winPresets.some(([k]) => k === curWinKey)) {
+      winPresets.splice(1, 0, [curWinKey, `${cfgObj.entry_window_s} (Custom)`]);
+    }
+    const winSig = `${sel.symbol}:${curWinKey}:${cfgObj.profile_window_s || ""}`;
     if (winSel.__sig !== winSig) {
       winSel.__sig = winSig;
-      const seen = new Set();
       winSel.innerHTML = winPresets
-        .filter(([v]) => { if (seen.has(v)) return false; seen.add(v); return true; })
         .map(([v, lbl]) => `<option value="${esc(v)}">${esc(lbl)}</option>`)
         .join("");
-      winSel.value = cfgObj.entry_window_s;
     }
+    winSel.value = curWinKey;
 
-    const recs = sel.recommendations || [];
-    const btnPassed = $("lab-stage-passed");
-    btnPassed.textContent = recs.length ? `Stage Gate-Passed (${recs.length})` : "No Gate-Passed Edits";
-    btnPassed.disabled = recs.length === 0;
-
+    const bootChip = mat.boot_prob_pos_s && mat.boot_prob_pos_s !== "—"
+      ? ` · Boot 5k: p05 <strong>${esc(mat.boot_r_p05_s)}</strong> · P(+) <strong class="${mat.boot_edge_confirmed ? "pos" : "amb"}">${esc(mat.boot_prob_pos_s)}</strong>`
+      : "";
     patchHtml(
       $("lab-gate-bar"),
       `<span><strong class="${mat.tone === "pos" ? "pos" : mat.tone === "neg" ? "neg" : "amb"}">${esc(mat.label)}</strong> · ${esc(mat.reason)}</span>` +
-      `<span class="muted">Epoch: <strong class="${signCls(mat.epoch_net_sign)}">${esc(mat.epoch_net_s)}</strong> (PF ${esc(mat.epoch_pf_s)}) · All-Time: <strong class="${signCls(mat.all_net_sign)}">${esc(mat.all_net_s)}</strong> (${mat.all_n}t, PF ${esc(mat.all_pf_s)})</span>`
+      `<span class="muted">Since Change: <strong class="${signCls(mat.epoch_net_sign)}">${esc(mat.epoch_net_s)}</strong> (PF ${esc(mat.epoch_pf_s)}) · All-Time: <strong class="${signCls(mat.all_net_sign)}">${esc(mat.all_net_s)}</strong> (${mat.all_n} trades, PF ${esc(mat.all_pf_s)})${bootChip}</span>`
     );
 
     patchHtml(
       $("lab-cfg-grid"),
       [
-        ["Active Lots", `${cfgObj.lots} Lots`, `Max cap ${cfgObj.max_lots_cap}L · FIXED_LOTS`],
-        ["Entry Window", cfgObj.entry_window_s, `SL ATR ×${cfgObj.sl_atr_mult}`],
-        ["Active Setups", `${(cfgObj.active_setups || []).length} Enabled`, (cfgObj.active_setups || []).join(", ") || "None"],
-        ["Profile Filters", cfgObj.filters_s, `${sel.profile_key} profile`],
-        ["Exit Ladder", cfgObj.ladder_s ? cfgObj.ladder_s.split("→").pop().trim() : "—", cfgObj.ladder_s || "—"],
+        ["Trading Status", cfgObj.paused ? "Paused" : "Active", cfgObj.paused ? "New entries paused" : `${cfgObj.lots} Lot${cfgObj.lots > 1 ? "s" : ""} · Max ${cfgObj.max_lots_cap}L`],
+        ["Trading Window", cfgObj.entry_window_s, cfgObj.has_custom_window ? "Custom symbol window" : "Using profile default"],
+        ["Active Setups", `${(cfgObj.active_setups || []).length} Active`, (cfgObj.active_setups || []).join(", ") || "None"],
+        ["Entry Filters", cfgObj.filters_s, sel.profile_key === "NSE_STOCK" ? "Shared across NSE stocks" : `${sel.profile_key} profile`],
+        ["Exit Target", cfgObj.ladder_s ? cfgObj.ladder_s.split("→").pop().trim() : "—", cfgObj.ladder_s || "—"],
       ].map(([k, v, s]) =>
         `<div class="lab-cfg-box"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div><div class="s" title="${esc(s)}">${esc(s)}</div></div>`
       ).join("")
     );
 
+    const allSetups = sel.setups || [];
+    const activeSetups = allSetups.filter((s) => !s.is_legacy);
+    const legacySetups = allSetups.filter((s) => s.is_legacy);
+    const renderSetupRow = (s) => {
+      const statusPill = s.is_legacy
+        ? `<span class="pill">Legacy</span>`
+        : (s.enabled ? `<span class="pill green">Active</span>` : `<span class="pill amber">Paused</span>`);
+      const actCell = s.is_legacy
+        ? `<span class="muted">Retired</span>`
+        : `<button class="btn-xs ${s.enabled ? "btn-off" : "btn-on"}" data-toggle-setup="${esc(s.setup)}" data-next-enabled="${s.enabled ? "0" : "1"}">${s.enabled ? "Pause" : "Activate"}</button>`;
+      return (
+        `<tr class="${s.enabled ? "" : "muted-row"}">` +
+        `<td><strong>${esc(s.setup)}</strong></td>` +
+        `<td>${statusPill}</td>` +
+        `<td class="num">${esc(s.wl_s)}</td>` +
+        `<td class="num">${s.ep_n}</td>` +
+        `<td class="num">${esc(s.wr_s)}</td>` +
+        `<td class="num">${esc(s.pf_s)}</td>` +
+        `<td class="num ${signCls(s.net_sign)}"><strong>${esc(s.net_s)}</strong></td>` +
+        `<td class="num muted">${esc(s.ex_best_s)}</td>` +
+        `<td class="num ${signCls(s.last10_sign)}">${esc(s.last10_s)}</td>` +
+        `<td><span class="pill ${tonePill(s.verdict_tone)}">${esc(s.verdict)}</span></td>` +
+        `<td class="num">${actCell}</td>` +
+        `</tr>`
+      );
+    };
     patchHtml(
       $("lab-setups-tbody"),
-      (sel.setups || []).length === 0
-        ? `<tr><td colspan="11" class="empty">No setups configured</td></tr>`
-        : (sel.setups || []).map((s) => {
-            const sid = `setup:${sel.symbol}:${s.setup}`;
-            const isStaged = stagedChanges.has(sid);
-            const actLbl = isStaged ? "Staged ✓" : (s.enabled ? "Stage Disable" : "Stage Enable");
-            return (
-              `<tr class="${s.enabled ? "" : "muted-row"}">` +
-              `<td><strong>${esc(s.setup)}</strong></td>` +
-              `<td><span class="pill ${s.enabled ? "green" : ""}">${s.enabled ? "ENABLED" : "DISABLED"}</span></td>` +
-              `<td class="num">${esc(s.wl_s)}</td>` +
-              `<td class="num">${s.ep_n}</td>` +
-              `<td class="num">${esc(s.wr_s)}</td>` +
-              `<td class="num">${esc(s.pf_s)}</td>` +
-              `<td class="num ${signCls(s.net_sign)}"><strong>${esc(s.net_s)}</strong></td>` +
-              `<td class="num muted">${esc(s.ex_best_s)}</td>` +
-              `<td class="num ${signCls(s.last10_sign)}">${esc(s.last10_s)}</td>` +
-              `<td><span class="pill ${tonePill(s.verdict_tone)}">${esc(s.verdict)}</span></td>` +
-              `<td class="num"><button class="btn-xs ${isStaged ? "staged" : ""}" data-stage-setup="${esc(s.setup)}">${actLbl}</button></td>` +
-              `</tr>`
-            );
-          }).join("")
+      activeSetups.length === 0
+        ? `<tr><td colspan="11" class="empty">No active setups configured</td></tr>`
+        : activeSetups.map(renderSetupRow).join("")
     );
+    const setupsLegWrap = $("lab-setups-legacy-wrap");
+    if (setupsLegWrap) {
+      setupsLegWrap.classList.toggle("hidden", legacySetups.length === 0);
+      setText("lab-setups-legacy-summary", `Retired / Legacy Setups (${legacySetups.length})`);
+      patchHtml($("lab-setups-legacy-tbody"), legacySetups.map(renderSetupRow).join(""));
+    }
 
     const combos = sel.filter_combos || [];
     const redun = sel.redundant_pairs || [];
     let comboHtml = "";
     combos.forEach((c) => {
-      const cid = `combo:${sel.profile_key}:${c.id}`;
-      const isStaged = stagedChanges.has(cid);
       comboHtml +=
         `<div class="lab-combo-row">` +
-        `<div><span class="pill green">MIX &amp; MATCH PASS</span> <strong>${esc(c.title)}</strong> ` +
-        `<span class="sub-txt">n=${c.n} · Impact <strong class="pos">${esc(c.impact_s)}</strong> (+${esc(c.marginal_over_single_s)} over single) · Avg ${esc(c.avg_r_s)} · Day-Win ${esc(c.day_win_s)} · ${esc(c.collateral_s)}</span></div>` +
-        `<button class="btn-xs ${isStaged ? "staged" : ""}" data-stage-combo="${esc(c.id)}">${isStaged ? "Staged ✓" : "Stage Pair"}</button>` +
+        `<div><span class="pill green">RECOMMENDED PAIR</span> <strong>${esc(c.title)}</strong> ` +
+        `<span class="sub-txt">${c.n} blocked · Impact <strong class="pos">${esc(c.impact_s)}</strong> (+${esc(c.marginal_over_single_s)} vs single) · Avg ${esc(c.avg_r_s)} · ${esc(c.day_win_s)} · ${esc(c.collateral_s)}</span></div>` +
+        `<button class="btn-xs btn-on" data-apply-combo="${esc(c.id)}">Apply Pair</button>` +
         `</div>`;
     });
     redun.forEach((rp) => {
       comboHtml +=
         `<div class="lab-combo-row redundant">` +
-        `<div><span class="pill amber">REDUNDANT PAIR</span> <strong>${esc(rp.pair)}</strong> ` +
+        `<div><span class="pill amber">OVERLAPPING FILTERS</span> <strong>${esc(rp.pair)}</strong> ` +
         `<span class="sub-txt">${esc(rp.overlap_pct_s)} overlap — ${esc(rp.detail)}</span></div>` +
         `</div>`;
     });
     patchHtml($("lab-combos-wrap"), comboHtml);
 
+    const allFilters = sel.filters || [];
+    const activeFilters = allFilters.filter((f) => !f.is_legacy);
+    const legacyFilters = allFilters.filter((f) => f.is_legacy);
+    const renderFilterRow = (f) => {
+      const nextMode = f.mode === "LIVE" ? "SHADOW" : "LIVE";
+      const btnTxt = f.mode === "LIVE" ? "Switch to Shadow" : "Activate Live";
+      const btnCls = f.mode === "LIVE" ? "btn-off" : "btn-on";
+      const actCell = f.is_legacy
+        ? `<span class="muted">Retired</span>`
+        : `<button class="btn-xs ${btnCls}" data-toggle-filter="${esc(f.key)}" data-next-mode="${esc(nextMode)}">${btnTxt}</button>`;
+      return (
+        `<tr class="${f.is_legacy ? "muted-row" : ""}">` +
+        `<td title="${esc(f.key)}"><strong>${esc(f.label)}</strong><span class="sub-txt">${esc(f.key)}</span></td>` +
+        `<td><span class="pill ${f.mode === "LIVE" ? "green" : f.mode === "SHADOW" ? "amber" : ""}">${esc(f.mode)}</span></td>` +
+        `<td class="num"><span class="${signCls(f.sym_net_sign)}">${esc(f.sym_net_s)}</span> <span class="sub-txt">${esc(f.sym_wl_s)}</span></td>` +
+        `<td class="num"><span class="${signCls(f.lane_net_sign)}">${esc(f.lane_net_s)}</span> <span class="sub-txt">${esc(f.lane_wl_s)}</span></td>` +
+        `<td class="num">${esc(f.lane_r_s)}${f.boot_prob_pos_s && f.boot_prob_pos_s !== "—" ? `<span class="sub-txt">p05 ${esc(f.boot_p05_r_s)} · ${esc(f.boot_prob_pos_s)}</span>` : ""}</td>` +
+        `<td class="num ${signCls(f.impact_sign)}"><strong>${esc(f.impact_s)}</strong></td>` +
+        `<td class="num">${esc(f.day_win_s)}</td>` +
+        `<td class="muted">${esc(f.collateral_s)}</td>` +
+        `<td><span class="pill ${tonePill(f.verdict_tone)}">${esc(f.verdict)}</span></td>` +
+        `<td class="num">${actCell}</td>` +
+        `</tr>`
+      );
+    };
     patchHtml(
       $("lab-filters-tbody"),
-      (sel.filters || []).length === 0
-        ? `<tr><td colspan="10" class="empty">No filter telemetry for this profile</td></tr>`
-        : (sel.filters || []).map((f) => {
-            const fid = `filter:${sel.profile_key}:${f.key}`;
-            const isStaged = stagedChanges.has(fid);
-            const btnTxt = isStaged ? "Staged ✓" : (f.mode === "LIVE" ? "Stage Loosen" : "Stage Promote");
-            return (
-              `<tr>` +
-              `<td title="${esc(f.key)}"><strong>${esc(f.label)}</strong><span class="sub-txt">${esc(f.key)}</span></td>` +
-              `<td><span class="pill ${f.mode === "LIVE" ? "green" : f.mode === "SHADOW" ? "amber" : ""}">${esc(f.mode)}</span></td>` +
-              `<td class="num"><span class="${signCls(f.sym_net_sign)}">${esc(f.sym_net_s)}</span> <span class="sub-txt">${esc(f.sym_wl_s)}</span></td>` +
-              `<td class="num"><span class="${signCls(f.lane_net_sign)}">${esc(f.lane_net_s)}</span> <span class="sub-txt">${esc(f.lane_wl_s)}</span></td>` +
-              `<td class="num">${esc(f.lane_r_s)}</td>` +
-              `<td class="num ${signCls(f.impact_sign)}"><strong>${esc(f.impact_s)}</strong></td>` +
-              `<td class="num">${esc(f.day_win_s)}</td>` +
-              `<td class="muted">${esc(f.collateral_s)}</td>` +
-              `<td><span class="pill ${tonePill(f.verdict_tone)}">${esc(f.verdict)}</span></td>` +
-              `<td class="num"><button class="btn-xs ${isStaged ? "staged" : ""}" data-stage-filter="${esc(f.key)}">${btnTxt}</button></td>` +
-              `</tr>`
-            );
-          }).join("")
+      activeFilters.length === 0
+        ? `<tr><td colspan="10" class="empty">No active filters for this profile</td></tr>`
+        : activeFilters.map(renderFilterRow).join("")
     );
+    const filtersLegWrap = $("lab-filters-legacy-wrap");
+    if (filtersLegWrap) {
+      filtersLegWrap.classList.toggle("hidden", legacyFilters.length === 0);
+      setText("lab-filters-legacy-summary", `Retired / Legacy Filters (${legacyFilters.length})`);
+      patchHtml($("lab-filters-legacy-tbody"), legacyFilters.map(renderFilterRow).join(""));
+    }
 
     patchHtml(
       $("lab-timings-tbody"),
       (sel.timings || []).length === 0
-        ? `<tr><td colspan="7" class="empty">No hourly timing data for ${esc(sel.symbol)}</td></tr>`
-        : (sel.timings || []).map((t) => {
-            const tid = `timing:${sel.symbol}:${t.hour_id}`;
-            const isStaged = stagedChanges.has(tid);
-            return (
-              `<tr>` +
-              `<td><strong>${esc(t.label)}</strong></td>` +
-              `<td class="num">${esc(t.sym_wl_s)}</td>` +
-              `<td class="num">${esc(t.sym_wr_s)}</td>` +
-              `<td class="num ${signCls(t.sym_net_sign)}"><strong>${esc(t.sym_net_s)}</strong></td>` +
-              `<td class="num ${signCls(t.lane_net_sign)}">${esc(t.lane_net_s)}</td>` +
-              `<td><span class="pill ${tonePill(t.verdict_tone)}">${esc(t.verdict)}</span></td>` +
-              `<td class="num"><button class="btn-xs ${isStaged ? "staged" : ""}" data-stage-timing="${esc(t.hour_id)}">${isStaged ? "Staged ✓" : "Stage Avoid"}</button></td>` +
-              `</tr>`
-            );
-          }).join("")
+        ? `<tr><td colspan="6" class="empty">No hourly trade data for ${esc(sel.symbol)}</td></tr>`
+        : (sel.timings || []).map((t) =>
+            `<tr>` +
+            `<td><strong>${esc(t.label)}</strong></td>` +
+            `<td class="num">${esc(t.sym_wl_s)}</td>` +
+            `<td class="num">${esc(t.sym_wr_s)}</td>` +
+            `<td class="num ${signCls(t.sym_net_sign)}"><strong>${esc(t.sym_net_s)}</strong></td>` +
+            `<td class="num ${signCls(t.lane_net_sign)}">${esc(t.lane_net_s)}</td>` +
+            `<td><span class="pill ${tonePill(t.verdict_tone)}">${esc(t.verdict)}</span></td>` +
+            `</tr>`
+          ).join("")
     );
 
+    const allExits = sel.exits || [];
+    const activeExits = allExits.filter((ex) => !ex.is_legacy);
+    const legacyExits = allExits.filter((ex) => ex.is_legacy);
+    const renderExitRow = (ex) =>
+      `<tr class="${ex.promote_ready ? "active-row" : (ex.is_legacy ? "muted-row" : "")}">` +
+      `<td><strong>${esc(ex.variant)}</strong></td>` +
+      `<td class="num ${signCls(ex.sym_net_sign)}">${esc(ex.sym_net_s)}</td>` +
+      `<td class="num ${signCls(ex.sym_delta_sign)}">${esc(ex.sym_delta_s)}</td>` +
+      `<td class="num ${signCls(ex.lane_delta_sign)}"><strong>${esc(ex.lane_delta_s)}</strong></td>` +
+      `<td class="num">${esc(ex.lane_day_win_s)}</td>` +
+      `<td><span class="pill ${tonePill(ex.verdict_tone)}">${esc(ex.verdict)}</span></td>` +
+      `</tr>`;
     patchHtml(
       $("lab-exits-tbody"),
-      (sel.exits || []).length === 0
-        ? `<tr><td colspan="7" class="empty">No paired shadow exit data</td></tr>`
-        : (sel.exits || []).map((ex) => {
-            const eid = `exit:${sel.profile_key}:${ex.variant}`;
-            const isStaged = stagedChanges.has(eid);
-            return (
-              `<tr class="${ex.promote_ready ? "active-row" : ""}">` +
-              `<td><strong>${esc(ex.variant)}</strong></td>` +
-              `<td class="num ${signCls(ex.sym_net_sign)}">${esc(ex.sym_net_s)}</td>` +
-              `<td class="num ${signCls(ex.sym_delta_sign)}">${esc(ex.sym_delta_s)}</td>` +
-              `<td class="num ${signCls(ex.lane_delta_sign)}"><strong>${esc(ex.lane_delta_s)}</strong></td>` +
-              `<td class="num">${esc(ex.lane_day_win_s)}</td>` +
-              `<td><span class="pill ${tonePill(ex.verdict_tone)}">${esc(ex.verdict)}</span></td>` +
-              `<td class="num">${ex.is_live ? "—" : `<button class="btn-xs ${isStaged ? "staged" : ""}" data-stage-exit="${esc(ex.variant)}">${isStaged ? "Staged ✓" : "Stage Exit"}</button>`}</td>` +
-              `</tr>`
-            );
-          }).join("")
+      activeExits.length === 0
+        ? `<tr><td colspan="6" class="empty">No paired shadow exit data</td></tr>`
+        : activeExits.map(renderExitRow).join("")
     );
+    const exitsLegWrap = $("lab-exits-legacy-wrap");
+    if (exitsLegWrap) {
+      exitsLegWrap.classList.toggle("hidden", legacyExits.length === 0);
+      setText("lab-exits-legacy-summary", `Retired / Legacy Exit Variants (${legacyExits.length})`);
+      patchHtml($("lab-exits-legacy-tbody"), legacyExits.map(renderExitRow).join(""));
+    }
 
     patchHtml(
       $("lab-history-tbody"),
       (sel.change_history || []).length === 0
-        ? `<tr><td colspan="7" class="empty">No config epochs recorded yet</td></tr>`
+        ? `<tr><td colspan="7" class="empty">No config changes recorded yet</td></tr>`
         : (sel.change_history || []).map((h) =>
             `<tr class="${h.is_current ? "active-row" : ""}">` +
             `<td><strong>${esc(h.date)}</strong><span class="sub-txt">${esc(h.config_hash)}</span></td>` +
@@ -1114,8 +1055,6 @@
             `</tr>`
           ).join("")
     );
-
-    renderStagedTray();
   }
 
   /* ---- EVENTS ---- */
@@ -1226,7 +1165,7 @@
       try {
         await postJson("/api/position/flatten", { trade_id: flatBtn.dataset.flatten });
       } catch (err) {
-        openModal("Flatten Failed", `<p class="neg">${esc(err && err.message ? err.message : String(err))}</p>`);
+        openModal("Close Failed", `<p class="neg">${esc(err && err.message ? err.message : String(err))}</p>`);
       }
       return;
     }
@@ -1242,116 +1181,68 @@
       return;
     }
 
-    // Tab 3: Instrument Lab interactions
+    // Tab 3: Direct Click-to-Apply Instrument Lab Controls
+    const toastClose = ev.target.closest("#lab-toast-close");
+    if (toastClose) {
+      $("lab-toast").classList.add("hidden");
+      return;
+    }
+
     const labItem = ev.target.closest("[data-lab-sym]");
     if (labItem) {
-      stagedChanges.clear();
+      $("lab-toast").classList.add("hidden");
       loadInstrumentLab(labItem.dataset.labSym);
       return;
     }
 
-    const unstageBtn = ev.target.closest("[data-unstage-id]");
-    if (unstageBtn) {
-      stagedChanges.delete(unstageBtn.dataset.unstageId);
-      if (labCache) renderInstrumentLab(labCache);
+    const setupBtn = ev.target.closest("[data-toggle-setup]");
+    if (setupBtn && labCache && labCache.selected) {
+      const setup = setupBtn.dataset.toggleSetup;
+      const enabled = setupBtn.dataset.nextEnabled === "1";
+      await applyLabAction({
+        action: "toggle_setup",
+        symbol: labCache.selected.symbol,
+        setup,
+        enabled,
+      });
       return;
     }
 
-    const stSetup = ev.target.closest("[data-stage-setup]");
-    if (stSetup && labCache && labCache.selected) {
+    const filterBtn = ev.target.closest("[data-toggle-filter]");
+    if (filterBtn && labCache && labCache.selected) {
       const sel = labCache.selected;
-      const sname = stSetup.dataset.stageSetup;
-      const row = (sel.setups || []).find((x) => x.setup === sname);
-      if (row) {
-        const id = `setup:${sel.symbol}:${sname}`;
-        const paramKey = sel.profile_key === "NSE_STOCK"
-          ? `SYMBOL_ALLOWED_SETUPS['${sel.symbol}']`
-          : `PROFILE_CONFIGS['${sel.profile_key}']['allowed_setups']`;
-        toggleStagedChange(id, {
-          scope: sel.symbol,
-          title: `${row.enabled ? "Disable" : "Enable"} ${sname}`,
-          param_key: paramKey,
-          old_val: `${sname} ${row.enabled ? "ENABLED" : "DISABLED"}`,
-          new_val: `${sname} ${row.enabled ? "REMOVED" : "ENABLED"}`,
-          evidence: `All=${row.wl_s}, Epoch n=${row.ep_n}, WR ${row.wr_s}, PF ${row.pf_s}, Net ${row.net_s}, Last-10 ${row.last10_s}`,
-        });
-      }
-      return;
-    }
-
-    const stFilter = ev.target.closest("[data-stage-filter]");
-    if (stFilter && labCache && labCache.selected) {
-      const sel = labCache.selected;
-      const fk = stFilter.dataset.stageFilter;
+      const fk = filterBtn.dataset.toggleFilter;
+      const mode = filterBtn.dataset.nextMode;
       const row = (sel.filters || []).find((x) => x.key === fk);
-      if (row) {
-        const id = `filter:${sel.profile_key}:${fk}`;
-        toggleStagedChange(id, {
-          scope: sel.profile_key,
-          title: `${fk}: ${row.mode}→${row.proposed_mode}`,
-          param_key: `FILTER_ACTION_BY_PROFILE['${sel.profile_key}']['${fk}']`,
-          old_val: `"${row.mode}"`,
-          new_val: `"${row.proposed_mode}"`,
-          evidence: `Sym=${row.sym_net_s} (${row.sym_wl_s}) | Lane=${row.lane_net_s} (${row.lane_wl_s}, Impact ${row.impact_s}, Day-Win ${row.day_win_s}, ${row.collateral_s})`,
-        });
+      const lbl = row ? row.label : fk;
+      if (sel.profile_key === "NSE_STOCK") {
+        if (!confirm(`Switch "${lbl}" to ${mode} for ALL 8 NSE stocks?`)) return;
       }
+      await applyLabAction({
+        action: "toggle_filter",
+        symbol: sel.symbol,
+        profile_key: sel.profile_key,
+        filter: fk,
+        mode,
+      });
       return;
     }
 
-    const stCombo = ev.target.closest("[data-stage-combo]");
-    if (stCombo && labCache && labCache.selected) {
+    const comboBtn = ev.target.closest("[data-apply-combo]");
+    if (comboBtn && labCache && labCache.selected) {
       const sel = labCache.selected;
-      const cidRaw = stCombo.dataset.stageCombo;
-      const c = (sel.filter_combos || []).find((x) => x.id === cidRaw);
-      if (c) {
-        const id = `combo:${sel.profile_key}:${c.id}`;
-        toggleStagedChange(id, {
-          scope: sel.profile_key,
-          title: `Pair: ${c.title}`,
-          param_key: `FILTER_ACTION_BY_PROFILE['${sel.profile_key}'] (2 filters)`,
-          old_val: c.changes.map((x) => `${x.filter}=${x.old}`).join(", "),
-          new_val: c.changes.map((x) => `${x.filter}=${x.new}`).join(", "),
-          evidence: `Mix&Match n=${c.n}, Impact ${c.impact_s} (+${c.marginal_over_single_s} vs single), Avg ${c.avg_r_s}, Day-Win ${c.day_win_s}, ${c.collateral_s}`,
-        });
+      const cid = comboBtn.dataset.applyCombo;
+      const combo = (sel.filter_combos || []).find((x) => x.id === cid);
+      if (!combo) return;
+      if (sel.profile_key === "NSE_STOCK") {
+        if (!confirm(`Apply this 2-filter change to ALL 8 NSE stocks?\n${combo.title}`)) return;
       }
-      return;
-    }
-
-    const stTiming = ev.target.closest("[data-stage-timing]");
-    if (stTiming && labCache && labCache.selected) {
-      const sel = labCache.selected;
-      const hid = stTiming.dataset.stageTiming;
-      const row = (sel.timings || []).find((x) => x.hour_id === hid);
-      if (row) {
-        const id = `timing:${sel.symbol}:${hid}`;
-        toggleStagedChange(id, {
-          scope: sel.profile_key,
-          title: `Avoid ${row.label} IST`,
-          param_key: `PROFILE_CONFIGS['${sel.profile_key}'] entry window / blackout`,
-          old_val: sel.active_config?.entry_window_s || "Active",
-          new_val: `Exclude ${row.label} IST`,
-          evidence: `Sym=${row.sym_net_s} (${row.sym_wl_s}, WR ${row.sym_wr_s}) | Lane=${row.lane_net_s}`,
-        });
-      }
-      return;
-    }
-
-    const stExit = ev.target.closest("[data-stage-exit]");
-    if (stExit && labCache && labCache.selected) {
-      const sel = labCache.selected;
-      const vname = stExit.dataset.stageExit;
-      const row = (sel.exits || []).find((x) => x.variant === vname);
-      if (row) {
-        const id = `exit:${sel.profile_key}:${vname}`;
-        toggleStagedChange(id, {
-          scope: sel.profile_key,
-          title: `Promote Exit ${vname}`,
-          param_key: `PROFILE_CONFIGS['${sel.profile_key}'] exit ladder`,
-          old_val: "LIVE",
-          new_val: vname,
-          evidence: `Sym Δ=${row.sym_delta_s} | Lane Δ=${row.lane_delta_s}, Day-Win ${row.lane_day_win_s} (${row.verdict})`,
-        });
-      }
+      await applyLabAction({
+        action: "apply_filter_pair",
+        symbol: sel.symbol,
+        profile_key: sel.profile_key,
+        changes: combo.changes.map((x) => ({ filter: x.filter, mode: x.new })),
+      });
       return;
     }
   });
@@ -1360,72 +1251,50 @@
     $(id).addEventListener("change", loadForensics);
   });
 
-  $("lab-lots-sel").addEventListener("change", () => {
+  $("lab-pause-btn").addEventListener("click", async () => {
     if (!labCache || !labCache.selected) return;
     const sel = labCache.selected;
-    const cur = sel.active_config.lots;
-    const next = Number($("lab-lots-sel").value);
-    const id = `lots:${sel.symbol}`;
-    if (next === cur) {
-      stagedChanges.delete(id);
-    } else {
-      stagedChanges.set(id, {
-        scope: sel.symbol,
-        title: `Lots ${cur}→${next}`,
-        param_key: `FIXED_LOTS_BY_SYMBOL['${sel.symbol}']`,
-        old_val: String(cur),
-        new_val: String(next),
-        evidence: `All=${sel.maturity.all_n}t (${sel.maturity.all_net_s}, PF ${sel.maturity.all_pf_s}), Epoch=${sel.maturity.epoch_n}t (${sel.maturity.epoch_net_s})`,
-      });
-    }
-    renderInstrumentLab(labCache);
-  });
-
-  $("lab-win-sel").addEventListener("change", () => {
-    if (!labCache || !labCache.selected) return;
-    const sel = labCache.selected;
-    const cur = sel.active_config.entry_window_s;
-    const next = $("lab-win-sel").value;
-    const id = `window:${sel.profile_key}`;
-    if (next === cur) {
-      stagedChanges.delete(id);
-    } else {
-      stagedChanges.set(id, {
-        scope: sel.profile_key,
-        title: `Window ${next}`,
-        param_key: `PROFILE_CONFIGS['${sel.profile_key}'].entry_start/end_hhmm`,
-        old_val: cur,
-        new_val: next,
-        evidence: `Profile window adjustment for ${sel.profile_key} (current ${cur})`,
-      });
-    }
-    renderInstrumentLab(labCache);
-  });
-
-  $("lab-stage-passed").addEventListener("click", () => {
-    if (!labCache || !labCache.selected) return;
-    (labCache.selected.recommendations || []).forEach((r) => {
-      stagedChanges.set(r.id, {
-        scope: r.scope,
-        title: r.title,
-        param_key: r.param_key,
-        old_val: r.old_val,
-        new_val: r.new_val,
-        evidence: r.evidence,
-      });
+    const nextPaused = !sel.active_config.paused;
+    await applyLabAction({
+      action: "toggle_pause",
+      symbol: sel.symbol,
+      paused: nextPaused,
     });
-    renderInstrumentLab(labCache);
   });
 
-  $("lab-stage-clear").addEventListener("click", () => {
-    stagedChanges.clear();
-    if (labCache) renderInstrumentLab(labCache);
+  $("lab-lots-sel").addEventListener("change", async () => {
+    if (!labCache || !labCache.selected) return;
+    const sel = labCache.selected;
+    const lots = Number($("lab-lots-sel").value);
+    if (lots === sel.active_config.lots) return;
+    await applyLabAction({
+      action: "set_lots",
+      symbol: sel.symbol,
+      lots,
+    });
   });
 
-  $("lab-copy-spec").addEventListener("click", async () => {
-    const spec = buildAgentChangeSpec();
-    if (!spec) return;
-    await copyTextWithFeedback(spec, $("lab-copy-spec"));
+  $("lab-win-sel").addEventListener("change", async () => {
+    if (!labCache || !labCache.selected) return;
+    const sel = labCache.selected;
+    const val = $("lab-win-sel").value;
+    if (val === "DEFAULT") {
+      await applyLabAction({
+        action: "set_window",
+        symbol: sel.symbol,
+        start_hhmm: null,
+        end_hhmm: null,
+      });
+      return;
+    }
+    const [st, en] = val.split("-").map(Number);
+    if (!Number.isFinite(st) || !Number.isFinite(en)) return;
+    await applyLabAction({
+      action: "set_window",
+      symbol: sel.symbol,
+      start_hhmm: st,
+      end_hhmm: en,
+    });
   });
 
   $("lab-refresh").addEventListener("click", () => loadInstrumentLab(labSymbol));
@@ -1454,11 +1323,11 @@
   });
 
   $("btn-flatten-all").addEventListener("click", async () => {
-    if (!confirm("Emergency flatten ALL open paper positions?")) return;
+    if (!confirm("Close ALL open paper positions now?")) return;
     try {
       await postJson("/api/positions/flatten_all");
     } catch (err) {
-      openModal("Flatten All Failed", `<p class="neg">${esc(err && err.message ? err.message : String(err))}</p>`);
+      openModal("Close All Failed", `<p class="neg">${esc(err && err.message ? err.message : String(err))}</p>`);
     }
   });
 

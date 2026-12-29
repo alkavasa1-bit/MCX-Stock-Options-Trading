@@ -84,7 +84,7 @@
             <div class="foot-item">
               <div class="k">Closed Today</div>
               <div id="lv-closed-cnt" class="v">0</div>
-              <div id="lv-ghosts-sub" class="s">0 ghosts live</div>
+              <div id="lv-ghosts-sub" class="s">0 blocked setups tracked</div>
             </div>
           </div>
         </div>
@@ -99,7 +99,7 @@
             <div class="kpi-tile">
               <div class="kpi-top"><span class="label">Open Risk</span><span id="lv-risk-pill" class="pill">0 Open</span></div>
               <div id="lv-risk" class="kpi-val">—</div>
-              <div id="lv-loss-rem" class="sub">Daily room —</div>
+              <div id="lv-loss-rem" class="sub">Fixed-lot paper mode</div>
             </div>
             <div class="kpi-tile">
               <div class="kpi-top"><span class="label">Session Status</span><span id="lv-sess-pill" class="pill">—</span></div>
@@ -110,7 +110,7 @@
 
           <div class="lane-panel">
             <div class="kpi-top">
-              <span class="label">Execution Lanes</span>
+              <span class="label">Trading Lanes</span>
               <span class="pill" id="lane-summary-pill">3 Lanes</span>
             </div>
             <div class="lane-grid" id="lane-bar"></div>
@@ -123,7 +123,7 @@
         <div class="card-head">
           <div>
             <h2>Open Positions</h2>
-            <div class="card-desc">Live mark-to-bid net P&amp;L, active R-rung lock, and manual flatten controls</div>
+            <div class="card-desc">Live mark-to-bid net P&amp;L, active profit lock, and quick close controls</div>
           </div>
           <span class="pill amber" id="open-meta">0 Open</span>
         </div>
@@ -155,7 +155,7 @@
         <div class="card-head">
           <div>
             <h2>Today's Closed Trades</h2>
-            <div class="card-desc">Click any trade row to inspect entry telemetry &amp; 4 shadow exit variants</div>
+            <div class="card-desc">Click any trade row to inspect entry details &amp; shadow exit variants</div>
           </div>
           <span class="pill" id="closed-meta">0 Closed</span>
         </div>
@@ -185,7 +185,7 @@
         <div class="card-head">
           <div>
             <h2>10-Instrument Live Tape</h2>
-            <div class="card-desc">Click any instrument row to open Forensics scoped directly to that symbol</div>
+            <div class="card-desc">Click any instrument row to open Forensics for that symbol</div>
           </div>
           <span class="pill" id="tape-meta">Standby</span>
         </div>
@@ -200,7 +200,7 @@
                 <th>EMA / VWAP</th>
                 <th class="num">OFI-Z</th>
                 <th class="num">ADX</th>
-                <th>Gate Status</th>
+                <th>Status</th>
               </tr>
             </thead>
             <tbody id="tape-tbody">
@@ -219,7 +219,7 @@
             <button class="tab-btn active" data-sub="overview" type="button">Overview</button>
             <button class="tab-btn" data-sub="setups" type="button">Setups &amp; Symbols</button>
             <button class="tab-btn" data-sub="leaks" type="button">Leaks &amp; Exits</button>
-            <button class="tab-btn" data-sub="regimes" type="button">Regimes &amp; Micro</button>
+            <button class="tab-btn" data-sub="regimes" type="button">Versions &amp; Micro</button>
           </div>
           <span class="pill" id="f-meta-pill">ALL · 0 trades</span>
         </div>
@@ -245,11 +245,11 @@
             <option value="{{ vk }}">{{ vk }}</option>
             {% endfor %}
           </select>
-          <select id="f-checkpoint" class="f-select" title="Filter by Checkpoint Regime">
+          <select id="f-checkpoint" class="f-select" title="Filter by Strategy Version">
             <option value="ALL">All Checkpoints</option>
           </select>
-          <button class="btn-subtle hidden" id="f-reset" type="button" title="Reset all filters &amp; What-If mutes">Reset</button>
-          <button class="btn-subtle" id="f-copy-brief" type="button" title="Copy 10-line Markdown Decision Brief">Copy Brief</button>
+          <button class="btn-subtle hidden" id="f-reset" type="button" title="Reset all filters &amp; simulations">Reset</button>
+          <button class="btn-subtle" id="f-copy-brief" type="button" title="Copy summary brief">Copy Brief</button>
           <button class="btn-subtle" id="f-refresh" type="button">Refresh</button>
         </div>
       </section>
@@ -265,7 +265,7 @@
           <div class="card-head">
             <div>
               <h2>Time-of-Day × Setup P&amp;L Matrix</h2>
-              <div class="card-desc">Bucketed by entry time (IST) · hover cells for Gross/Charges · click Mute on any window to simulate dropping it</div>
+              <div class="card-desc">Grouped by entry time (IST) · hover cells for Gross &amp; Charges · click Mute on any window to simulate skipping it</div>
             </div>
             <div class="f-ctrl-group">
               <div class="tab-bar" id="hm-bucket-seg">
@@ -274,7 +274,7 @@
               </div>
               <div class="tab-bar" id="hm-metric-seg">
                 <button class="tab-btn active" data-metric="net" type="button">Net ₹</button>
-                <button class="tab-btn" data-metric="wr" type="button">WR / n</button>
+                <button class="tab-btn" data-metric="wr" type="button">WR / Trades</button>
                 <button class="tab-btn" data-metric="chg" type="button">Charges</button>
               </div>
             </div>
@@ -291,7 +291,7 @@
           <div class="card-head">
             <div>
               <h2>Setup Leaderboard</h2>
-              <div class="card-desc">Sorted worst Net P&amp;L first · OUTLIER/DECAY flags · click row to expand Ex-Best &amp; Last-10 R · click Mute to simulate pruning</div>
+              <div class="card-desc">Sorted worst Net P&amp;L first · click any row for details · click Mute to simulate pausing it</div>
             </div>
             <span class="pill green">SETUPS</span>
           </div>
@@ -300,13 +300,13 @@
               <thead>
                 <tr>
                   <th>Setup</th>
-                  <th class="num">n (W·L)</th>
-                  <th class="num">WR</th>
+                  <th class="num">Trades (W·L)</th>
+                  <th class="num">Win Rate</th>
                   <th class="num">Expectancy</th>
                   <th class="num">PF</th>
                   <th class="num">Gross − Charges = Net</th>
-                  <th class="num">Fric / Win</th>
-                  <th class="num">Cap / GB</th>
+                  <th class="num">Fee Drag</th>
+                  <th class="num">Capture / Giveback</th>
                   <th>Verdict</th>
                 </tr>
               </thead>
@@ -319,7 +319,7 @@
           <div class="card-head">
             <div>
               <h2>Instrument Leaderboard</h2>
-              <div class="card-desc">Sorted worst Net P&amp;L first · Scope isolates instrument · Mute simulates removing instrument from book</div>
+              <div class="card-desc">Sorted worst Net P&amp;L first · Scope isolates an instrument · Mute simulates pausing it</div>
             </div>
             <span class="pill amber">INSTRUMENTS</span>
           </div>
@@ -328,13 +328,13 @@
               <thead>
                 <tr>
                   <th>Instrument · Lane</th>
-                  <th class="num">n (W·L)</th>
-                  <th class="num">WR</th>
+                  <th class="num">Trades (W·L)</th>
+                  <th class="num">Win Rate</th>
                   <th class="num">Expectancy</th>
                   <th class="num">PF</th>
                   <th class="num">Gross − Charges = Net</th>
-                  <th class="num">Fric / Win</th>
-                  <th class="num">Cap / GB</th>
+                  <th class="num">Fee Drag</th>
+                  <th class="num">Capture / Giveback</th>
                   <th>Verdict</th>
                 </tr>
               </thead>
@@ -349,26 +349,26 @@
         <section class="card">
           <div class="card-head">
             <div>
-              <h2>Shadow Exit Bake-Off (Paired Live vs 4 Variants)</h2>
-              <div class="card-desc">Same filtered trades · PROMOTE requires Δ &gt; +₹500, n ≥ 15 &amp; Day-Win ≥ 60% (filters single-day outliers)</div>
+              <h2>Exit Strategy Comparison (Live vs Shadow Variants)</h2>
+              <div class="card-desc">Same filtered trades · Promote requires &gt; +₹500 gain, ≥ 15 trades &amp; ≥ 60% winning days</div>
             </div>
-            <span class="pill amber">BAKE-OFF</span>
+            <span class="pill amber">EXITS</span>
           </div>
           <div class="tbl-wrap">
             <table>
               <thead>
                 <tr>
                   <th>Exit Variant</th>
-                  <th class="num">n (W·L)</th>
-                  <th class="num">WR</th>
+                  <th class="num">Trades (W·L)</th>
+                  <th class="num">Win Rate</th>
                   <th class="num">PF</th>
                   <th class="num">Max DD</th>
                   <th class="num">Giveback</th>
                   <th class="num">Net P&amp;L</th>
-                  <th class="num">Δ vs LIVE</th>
-                  <th class="num">Beat Trade</th>
-                  <th class="num">Day-Win %</th>
-                  <th>Decision</th>
+                  <th class="num">vs Live</th>
+                  <th class="num">Beats Live</th>
+                  <th class="num">Winning Days</th>
+                  <th>Verdict</th>
                 </tr>
               </thead>
               <tbody id="f-bakeoff-tbody"></tbody>
@@ -380,8 +380,8 @@
           <section class="card">
             <div class="card-head">
               <div>
-                <h2>Exit-Reason Attribution</h2>
-                <div class="card-desc">Sorted by highest Giveback ₹ · Shadow Best Δ shows exit upgrade headroom</div>
+                <h2>Exit Reason Breakdown</h2>
+                <div class="card-desc">Sorted by highest profit giveback · Shadow Δ shows upside from the best shadow exit</div>
               </div>
             </div>
             <div class="tbl-wrap med-wrap">
@@ -389,12 +389,12 @@
                 <thead>
                   <tr>
                     <th>Exit Reason</th>
-                    <th class="num">n (W·L)</th>
-                    <th class="num">WR</th>
+                    <th class="num">Trades (W·L)</th>
+                    <th class="num">Win Rate</th>
                     <th class="num">Net P&amp;L</th>
-                    <th class="num">GB ₹</th>
-                    <th class="num">Cap</th>
-                    <th class="num">Hold</th>
+                    <th class="num">Giveback</th>
+                    <th class="num">Capture</th>
+                    <th class="num">Avg Hold</th>
                     <th class="num">Shadow Δ</th>
                   </tr>
                 </thead>
@@ -407,7 +407,7 @@
             <div class="card-head">
               <div>
                 <h2>Top 10 Profit Giveback Trades</h2>
-                <div class="card-desc">Peak unrealized green surrendered before exit · click any trade for detail</div>
+                <div class="card-desc">Largest peak unrealized gains given back before exit · click any trade for details</div>
               </div>
             </div>
             <div class="tbl-wrap med-wrap">
@@ -418,7 +418,7 @@
                     <th>Setup</th>
                     <th class="num">Peak ₹</th>
                     <th class="num">Exit ₹</th>
-                    <th class="num">GB ₹</th>
+                    <th class="num">Giveback</th>
                     <th>Exit</th>
                   </tr>
                 </thead>
@@ -431,8 +431,8 @@
         <section class="card">
           <div class="card-head">
             <div>
-              <h2>Filter Blocks · Ghost Verdict</h2>
-              <div class="card-desc">Scoped to current Lane / Instrument / Checkpoint · negative ghost = saved loss (PROTECTIVE), positive = missed win (CHOKING)</div>
+              <h2>Entry Filter Performance (Blocked Setups)</h2>
+              <div class="card-desc">Scoped to current filters · negative net = saved loss (Protective), positive = missed profit (Too Tight)</div>
             </div>
             <span class="pill">shadow_ghosts.jsonl</span>
           </div>
@@ -441,11 +441,11 @@
               <thead>
                 <tr>
                   <th>Filter</th>
-                  <th class="num">n (W·L)</th>
-                  <th class="num">WR</th>
+                  <th class="num">Blocked (W·L)</th>
+                  <th class="num">Win Rate</th>
                   <th class="num">Avg R</th>
                   <th class="num">Avg Net</th>
-                  <th class="num">Ghost Net</th>
+                  <th class="num">Total Net</th>
                   <th>Verdict</th>
                 </tr>
               </thead>
@@ -455,15 +455,15 @@
         </section>
       </div>
 
-      <!-- SUB-VIEW 4: REGIMES & MICRO -->
+      <!-- SUB-VIEW 4: VERSIONS & MICRO -->
       <div id="sub-regimes" class="sub-pane">
         <section class="card">
           <div class="card-head">
             <div>
-              <h2>Checkpoint / Version Regime Comparison</h2>
-              <div class="card-desc">Click any checkpoint row to scope the entire Forensics view to that regime</div>
+              <h2>Strategy Version Comparison</h2>
+              <div class="card-desc">Click any checkpoint row to filter Forensics to that version</div>
             </div>
-            <span class="pill" id="f-regimes-pill">0 Regimes</span>
+            <span class="pill" id="f-regimes-pill">0 Versions</span>
           </div>
           <div class="tbl-wrap med-wrap">
             <table>
@@ -471,13 +471,13 @@
                 <tr>
                   <th>Checkpoint</th>
                   <th>Version</th>
-                  <th>Window</th>
-                  <th class="num">n (W·L)</th>
-                  <th class="num">WR</th>
+                  <th>Dates</th>
+                  <th class="num">Trades (W·L)</th>
+                  <th class="num">Win Rate</th>
                   <th class="num">PF</th>
                   <th class="num">Charges</th>
                   <th class="num">Net P&amp;L</th>
-                  <th class="num">Cap %</th>
+                  <th class="num">Capture %</th>
                   <th>Verdict</th>
                 </tr>
               </thead>
@@ -489,8 +489,8 @@
         <section class="card">
           <div class="card-head">
             <div>
-              <h2>Microstructure Edge Buckets</h2>
-              <div class="card-desc">Scoped to active Lane, Instrument, Variant &amp; Checkpoint — isolate exact parameter pockets</div>
+              <h2>Entry Quality &amp; Microstructure Buckets</h2>
+              <div class="card-desc">Scoped to active Lane, Instrument, Variant &amp; Checkpoint — spot exact market-condition pockets</div>
             </div>
           </div>
           <div class="f-bucket-grid" id="f-micro-grid"></div>
@@ -498,15 +498,15 @@
       </div>
     </section>
 
-    <!-- TAB 3: INSTRUMENT LAB (360° Inspector + 20-Trade Gate + Agent Change Spec) -->
+    <!-- TAB 3: INSTRUMENT LAB (Live Click-to-Apply Controls & Before/After Monitor) -->
     <section id="tab-lab" class="tab-pane">
       <div class="lab-layout">
         <aside class="lab-rail">
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>10-Instrument Roster</h2>
-                <div class="card-desc">20-trade epoch gate · click to inspect 360°</div>
+                <h2>Instruments (10)</h2>
+                <div class="card-desc">Click any instrument to inspect or update live settings</div>
               </div>
               <button class="btn-xs" id="lab-refresh" type="button">Refresh</button>
             </div>
@@ -515,56 +515,37 @@
         </aside>
 
         <div class="lab-main">
+          <div id="lab-toast" class="lab-toast hidden"></div>
+
           <section class="card">
             <div class="card-head">
               <div class="lab-title-row">
                 <h2 id="lab-sym-title">CRUDEOIL</h2>
                 <span class="pill" id="lab-lane-pill">MCX CRUDE</span>
-                <span class="pill" id="lab-maturity-pill">LOCKED</span>
-                <span class="pill" id="lab-hash-pill">hash: —</span>
+                <span class="pill amber hidden" id="lab-paused-pill">PAUSED</span>
+                <span class="pill" id="lab-maturity-pill">—</span>
               </div>
               <div class="f-ctrl-group">
+                <button class="btn-subtle btn-pause" id="lab-pause-btn" type="button">Pause Trading</button>
                 <label class="lab-inline-lbl">Lots:
                   <select id="lab-lots-sel" class="f-select"></select>
                 </label>
-                <label class="lab-inline-lbl">Window:
+                <label class="lab-inline-lbl">Trading Window:
                   <select id="lab-win-sel" class="f-select"></select>
                 </label>
-                <button class="btn-subtle" id="lab-stage-passed" type="button" title="Stage all recommendations that passed the 20-trade / lane gate">Stage Gate-Passed</button>
               </div>
             </div>
             <div class="lab-gate-bar" id="lab-gate-bar"></div>
             <div class="lab-cfg-grid" id="lab-cfg-grid"></div>
           </section>
 
-          <section class="card lab-stage-card" id="lab-stage-card">
-            <div class="card-head">
-              <div>
-                <h2>Systematic Agent Change Spec</h2>
-                <div class="card-desc">Stage any setup, filter, lot, timing, or exit change below → copy structured spec → paste to agent → auto-tracked after restart</div>
-              </div>
-              <div class="f-ctrl-group">
-                <span class="pill amber" id="lab-stage-count">0 Staged</span>
-                <button class="btn-subtle hidden" id="lab-stage-clear" type="button">Clear</button>
-                <button class="btn-subtle" id="lab-copy-spec" type="button">Copy Agent Change Spec</button>
-              </div>
-            </div>
-            <div class="lab-stage-body">
-              <div class="lab-stage-warnings hidden" id="lab-stage-warnings"></div>
-              <div class="lab-stage-chips" id="lab-stage-chips">
-                <span class="muted">No changes staged yet. Use Stage buttons in Setups, Filters, Mix &amp; Match, Timings, or Exits below.</span>
-              </div>
-              <pre class="lab-spec-pre hidden" id="lab-spec-pre"></pre>
-            </div>
-          </section>
-
           <section class="card">
             <div class="card-head">
               <div>
-                <h2>Setup Matrix (Enable / Disable)</h2>
-                <div class="card-desc">All setups in this instrument's profile · stage disabling bleeders or re-enabling disabled setups</div>
+                <h2>Trading Setups</h2>
+                <div class="card-desc">Click Activate or Pause to immediately change which setups trade on this instrument</div>
               </div>
-              <span class="pill green">SETUPS</span>
+              <span class="pill green">LIVE CONTROLS</span>
             </div>
             <div class="tbl-wrap med-wrap">
               <table>
@@ -572,27 +553,50 @@
                   <tr>
                     <th>Setup</th>
                     <th>Status</th>
-                    <th class="num">All n (W·L)</th>
-                    <th class="num">Epoch n</th>
-                    <th class="num">WR</th>
+                    <th class="num">All Trades</th>
+                    <th class="num">Since Change</th>
+                    <th class="num">Win Rate</th>
                     <th class="num">PF</th>
                     <th class="num">Net P&amp;L</th>
                     <th class="num">Ex-Best</th>
-                    <th class="num">Last-10</th>
-                    <th>Verdict</th>
+                    <th class="num">Last 10</th>
+                    <th>Note</th>
                     <th class="num">Action</th>
                   </tr>
                 </thead>
                 <tbody id="lab-setups-tbody"></tbody>
               </table>
             </div>
+            <details class="lab-legacy-drop hidden" id="lab-setups-legacy-wrap">
+              <summary id="lab-setups-legacy-summary">Retired / Legacy Setups (0)</summary>
+              <div class="tbl-wrap med-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Setup</th>
+                      <th>Status</th>
+                      <th class="num">All Trades</th>
+                      <th class="num">Since Change</th>
+                      <th class="num">Win Rate</th>
+                      <th class="num">PF</th>
+                      <th class="num">Net P&amp;L</th>
+                      <th class="num">Ex-Best</th>
+                      <th class="num">Last 10</th>
+                      <th>Note</th>
+                      <th class="num">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="lab-setups-legacy-tbody"></tbody>
+                </table>
+              </div>
+            </details>
           </section>
 
           <section class="card">
             <div class="card-head">
               <div>
-                <h2>Filter Mix &amp; Match Solver (Symbol + Lane Gated)</h2>
-                <div class="card-desc">Requires ≥20 lane ghosts, ≥₹1,500 impact, |Avg R| ≥ 0.15, ≥60% day-win, and ≤2 sibling stocks hurt</div>
+                <h2>Entry Filters</h2>
+                <div class="card-desc">Click to switch filters between Live (blocks trades) and Shadow (tracks only) · NSE Stock filters apply to all 8 stocks</div>
               </div>
               <span class="pill amber" id="lab-filter-scope-pill">PROFILE FILTERS</span>
             </div>
@@ -603,27 +607,49 @@
                   <tr>
                     <th>Filter</th>
                     <th>Mode</th>
-                    <th class="num">Symbol Ghosts</th>
-                    <th class="num">Lane Ghosts</th>
+                    <th class="num">This Symbol</th>
+                    <th class="num">Full Lane</th>
                     <th class="num">Lane Avg R</th>
-                    <th class="num">Toggle Impact</th>
-                    <th class="num">Day-Win</th>
-                    <th>Collateral</th>
-                    <th>Verdict</th>
+                    <th class="num">Est. Impact</th>
+                    <th class="num">Winning Days</th>
+                    <th>Impact Scope</th>
+                    <th>Recommendation</th>
                     <th class="num">Action</th>
                   </tr>
                 </thead>
                 <tbody id="lab-filters-tbody"></tbody>
               </table>
             </div>
+            <details class="lab-legacy-drop hidden" id="lab-filters-legacy-wrap">
+              <summary id="lab-filters-legacy-summary">Retired / Legacy Filters (0)</summary>
+              <div class="tbl-wrap med-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Filter</th>
+                      <th>Mode</th>
+                      <th class="num">This Symbol</th>
+                      <th class="num">Full Lane</th>
+                      <th class="num">Lane Avg R</th>
+                      <th class="num">Est. Impact</th>
+                      <th class="num">Winning Days</th>
+                      <th>Impact Scope</th>
+                      <th>Note</th>
+                      <th class="num">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="lab-filters-legacy-tbody"></tbody>
+                </table>
+              </div>
+            </details>
           </section>
 
           <div class="f-two-col">
             <section class="card">
               <div class="card-head">
                 <div>
-                  <h2>Hourly Timing Windows (IST)</h2>
-                  <div class="card-desc">Symbol vs Lane hourly P&amp;L · stage avoiding dead/bleeding hours</div>
+                  <h2>Performance by Hour (IST)</h2>
+                  <div class="card-desc">Symbol vs lane hourly P&amp;L — use the Trading Window selector above to adjust entry hours</div>
                 </div>
               </div>
               <div class="tbl-wrap med-wrap">
@@ -631,12 +657,11 @@
                   <thead>
                     <tr>
                       <th>Hour (IST)</th>
-                      <th class="num">Sym n</th>
-                      <th class="num">Sym WR</th>
-                      <th class="num">Sym Net</th>
+                      <th class="num">Trades</th>
+                      <th class="num">Win Rate</th>
+                      <th class="num">Symbol Net</th>
                       <th class="num">Lane Net</th>
-                      <th>Verdict</th>
-                      <th class="num">Action</th>
+                      <th>Note</th>
                     </tr>
                   </thead>
                   <tbody id="lab-timings-tbody"></tbody>
@@ -647,8 +672,8 @@
             <section class="card">
               <div class="card-head">
                 <div>
-                  <h2>Shadow Exit Bake-Off (Sym vs Lane)</h2>
-                  <div class="card-desc">Paired live vs 4 exit variants · lane day-consistency gated</div>
+                  <h2>Exit Strategy Comparison</h2>
+                  <div class="card-desc">Live exits vs shadow exit variants on this symbol and its full lane</div>
                 </div>
               </div>
               <div class="tbl-wrap med-wrap">
@@ -656,27 +681,44 @@
                   <thead>
                     <tr>
                       <th>Variant</th>
-                      <th class="num">Sym Net</th>
-                      <th class="num">Sym Δ</th>
+                      <th class="num">Symbol Net</th>
+                      <th class="num">Symbol Δ</th>
                       <th class="num">Lane Δ</th>
-                      <th class="num">Day-Win</th>
-                      <th>Decision</th>
-                      <th class="num">Action</th>
+                      <th class="num">Winning Days</th>
+                      <th>Verdict</th>
                     </tr>
                   </thead>
                   <tbody id="lab-exits-tbody"></tbody>
                 </table>
               </div>
+              <details class="lab-legacy-drop hidden" id="lab-exits-legacy-wrap">
+                <summary id="lab-exits-legacy-summary">Retired / Legacy Exit Variants (0)</summary>
+                <div class="tbl-wrap med-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Variant</th>
+                        <th class="num">Symbol Net</th>
+                        <th class="num">Symbol Δ</th>
+                        <th class="num">Lane Δ</th>
+                        <th class="num">Winning Days</th>
+                        <th>Verdict</th>
+                      </tr>
+                    </thead>
+                    <tbody id="lab-exits-legacy-tbody"></tbody>
+                  </table>
+                </div>
+              </details>
             </section>
           </div>
 
           <section class="card">
             <div class="card-head">
               <div>
-                <h2>Auto-Diff Change Ledger &amp; Before-vs-After Monitor</h2>
-                <div class="card-desc">Automatically detects edits to trading_params.py via config_hash and tracks post-change performance</div>
+                <h2>Change History (Before vs After)</h2>
+                <div class="card-desc">Every live change is backed up automatically and tracked here so you can compare performance before vs after</div>
               </div>
-              <span class="pill" id="lab-ledger-pill">config_ledger.jsonl</span>
+              <span class="pill" id="lab-ledger-pill">0 Changes</span>
             </div>
             <div class="tbl-wrap med-wrap">
               <table>
@@ -684,10 +726,10 @@
                   <tr>
                     <th>Date · Hash</th>
                     <th>Checkpoint</th>
-                    <th>Detected Diff</th>
-                    <th>Before Edit</th>
-                    <th>After Edit (Epoch)</th>
-                    <th class="num">Epoch Net</th>
+                    <th>What Changed</th>
+                    <th>Before Change</th>
+                    <th>After Change</th>
+                    <th class="num">New Net</th>
                     <th>Status</th>
                   </tr>
                 </thead>

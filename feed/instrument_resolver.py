@@ -1,15 +1,18 @@
 """Upstox BOD JSON instrument resolver, per-exchange live holidays, DTE calculator, and
-NSE F&O ban/earnings loader (v4.7).
+NSE F&O ban/earnings loader (v4.9).
 """
 
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 import gzip
+import http.cookiejar
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+import re
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+import urllib.request
 
 from core.clock import IST, now_ist, today_ist
 from core import config as cfg
@@ -28,7 +31,13 @@ BOD_JSON_URL = (
     "https://assets.upstox.com/market-quote/instruments/exchange/complete.json.gz"
 )
 NSE_BAN_URL = "https://nsearchives.nseindia.com/content/fo/fo_secban.csv"
+NSE_HOME_URL = "https://www.nseindia.com"
+NSE_EVENT_CALENDAR_URL = "https://www.nseindia.com/api/event-calendar"
 UPSTOX_HOLIDAYS_URL = "https://api.upstox.com/v2/market/holidays"
+_EARNINGS_PURPOSE_RE = re.compile(
+    r"\b(financial\s+results?|quarterly\s+results?|audited\s+results?|unaudited\s+results?|earnings)\b",
+    re.IGNORECASE,
+)
 
 
 def trading_days_between(
@@ -98,6 +107,10 @@ class InstrumentResolver:
             "NSE_FO": set(),
             "MCX_FO": set(),
         }
+        self._session_windows_by_exchange: Dict[str, Dict[date, Tuple[int, int]]] = {
+            "NSE_FO": {},
+            "MCX_FO": {},
+        }
         self._holidays: Set[date] = set()
         self._load_holidays_upstox_first()
 
@@ -122,10 +135,36 @@ class InstrumentResolver:
         parsed = self._parse_iso_date_set(dates_iter)
         return set(parsed), set(parsed)
 
+    @staticmethod
+    def _parse_session_windows_payload(
+        loaded: Any,
+    ) -> Tuple[Dict[date, Tuple[int, int]], Dict[date, Tuple[int, int]]]:
+        nse_win: Dict[date, Tuple[int, int]] = {}
+        mcx_win: Dict[date, Tuple[int, int]] = {}
+        if not isinstance(loaded, dict):
+            return nse_win, mcx_win
+        raw_sw = loaded.get("session_windows")
+        if not isinstance(raw_sw, dict):
+            return nse_win, mcx_win
+        for ex_key, target in (("NSE_FO", nse_win), ("MCX_FO", mcx_win)):
+            entries = raw_sw.get(ex_key)
+            if not isinstance(entries, dict):
+                continue
+            for ds, win in entries.items():
+                if not isinstance(win, (list, tuple)) or len(win) != 2:
+                    continue
+                try:
+                    d_obj = date.fromisoformat(str(ds)[:10])
+                    s_hm, e_hm = int(win[0]), int(win[1])
+                    if 0 <= s_hm < e_hm <= 2359:
+                        target[d_obj] = (s_hm, e_hm)
+                except (TypeError, ValueError):
+                    continue
+        return nse_win, mcx_win
+
     def _load_holidays_upstox_first(self) -> Set[date]:
         """Reads local cache/upstox_holidays.json (supports both v4 per-exchange dict
-        and
-        legacy flat date list).
+        with partial session_windows and legacy flat date list).
         """
         candidates = [
             self.cache_dir / "upstox_holidays.json",
@@ -136,6 +175,10 @@ class InstrumentResolver:
             try:
                 loaded = json.loads(hol_file.read_text(encoding="utf-8"))
                 nse_set, mcx_set = self._parse_holiday_payload(loaded)
+                nse_win, mcx_win = self._parse_session_windows_payload(loaded)
+                if nse_win or mcx_win:
+                    self._session_windows_by_exchange["NSE_FO"] = nse_win
+                    self._session_windows_by_exchange["MCX_FO"] = mcx_win
                 if nse_set or mcx_set:
                     self._holidays_by_exchange["NSE_FO"] = nse_set
                     self._holidays_by_exchange["MCX_FO"] = mcx_set
@@ -144,6 +187,15 @@ class InstrumentResolver:
             except Exception as exc:
                 log.warning("Failed reading holiday cache %s: %s", hol_file, exc)
         return self._holidays
+
+    def session_window_for(self, day: date, exchange: str) -> Optional[Tuple[int, int]]:
+        """Returns (start_hhmm, end_hhmm) in IST if `day` has a partial/special session
+        window on `exchange` (e.g. MCX morning-only 09:00-17:00 on Jan 1), else None.
+        """
+        ex = str(exchange or "").upper()
+        if ex == "NSE_EQ":
+            ex = "NSE_FO"
+        return self._session_windows_by_exchange.get(ex, {}).get(day)
 
     def holidays_for(self, exchange: Optional[str] = None) -> Set[date]:
         """Return holiday set for a specific exchange ('NSE_FO' | 'MCX_FO'), or combined
@@ -194,9 +246,54 @@ class InstrumentResolver:
                 mcx_dates.add(ds)
         return nse_dates, mcx_dates
 
+    @staticmethod
+    def _extract_upstox_session_windows(
+        payload: Dict[str, Any],
+    ) -> Dict[str, Dict[str, List[int]]]:
+        """Extracts partial/special session windows from Upstox holiday `open_exchanges`
+        entries (e.g. MCX morning-only 09:00-17:00 or evening-only 17:00-23:55).
+        """
+        windows: Dict[str, Dict[str, List[int]]] = {"NSE_FO": {}, "MCX_FO": {}}
+        for item in payload.get("data", []):
+            if str(item.get("holiday_type", "")).upper() != "TRADING_HOLIDAY":
+                continue
+            ds = str(item.get("date", ""))[:10]
+            if not ds:
+                continue
+            for oe in item.get("open_exchanges") or []:
+                if not isinstance(oe, dict):
+                    continue
+                ex_raw = str(oe.get("exchange", "")).upper()
+                if ex_raw in ("NSE", "NFO"):
+                    ex_key = "NSE_FO"
+                elif ex_raw == "MCX":
+                    ex_key = "MCX_FO"
+                else:
+                    continue
+                raw_start = oe.get("start_time")
+                raw_end = oe.get("end_time")
+                if raw_start is None or raw_end is None:
+                    continue
+                try:
+                    s_val = float(raw_start)
+                    e_val = float(raw_end)
+                    s_dt = datetime.fromtimestamp(
+                        s_val / 1000.0 if s_val > 1e11 else s_val, IST
+                    )
+                    e_dt = datetime.fromtimestamp(
+                        e_val / 1000.0 if e_val > 1e11 else e_val, IST
+                    )
+                    s_hm = s_dt.hour * 100 + s_dt.minute
+                    e_hm = e_dt.hour * 100 + e_dt.minute
+                    if 0 <= s_hm < e_hm <= 2359:
+                        windows[ex_key][ds] = [s_hm, e_hm]
+                except (TypeError, ValueError, OSError):
+                    continue
+        return windows
+
     def refresh_holidays_from_upstox(self) -> int:
-        """Refreshes Upstox market holidays per exchange into local
-        cache/upstox_holidays.json (7-day TTL).
+        """Refreshes Upstox market holidays & partial session windows per exchange into
+        local cache/upstox_holidays.json (7-day TTL).
         """
         local_hol = self.cache_dir / "upstox_holidays.json"
         if local_hol.is_file():
@@ -204,7 +301,10 @@ class InstrumentResolver:
             try:
                 raw = json.loads(local_hol.read_text(encoding="utf-8"))
                 has_per_ex = (
-                    isinstance(raw, dict) and "NSE_FO" in raw and "MCX_FO" in raw
+                    isinstance(raw, dict)
+                    and "NSE_FO" in raw
+                    and "MCX_FO" in raw
+                    and "session_windows" in raw
                 )
             except Exception:
                 has_per_ex = False
@@ -221,11 +321,13 @@ class InstrumentResolver:
             with https_urlopen(req, timeout=15) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
             nse_dates, mcx_dates = self._extract_upstox_holidays(payload)
-            if nse_dates or mcx_dates:
+            sess_windows = self._extract_upstox_session_windows(payload)
+            if nse_dates or mcx_dates or sess_windows["NSE_FO"] or sess_windows["MCX_FO"]:
                 stored = {
                     "NSE_FO": sorted(nse_dates),
                     "MCX_FO": sorted(mcx_dates),
                     "dates": sorted(nse_dates | mcx_dates),
+                    "session_windows": sess_windows,
                 }
                 atomic_write_json(local_hol, stored, indent=2)
                 self._holidays_by_exchange["NSE_FO"] = {
@@ -234,14 +336,18 @@ class InstrumentResolver:
                 self._holidays_by_exchange["MCX_FO"] = {
                     date.fromisoformat(d) for d in mcx_dates
                 }
+                nse_win, mcx_win = self._parse_session_windows_payload(stored)
+                self._session_windows_by_exchange["NSE_FO"] = nse_win
+                self._session_windows_by_exchange["MCX_FO"] = mcx_win
                 self._holidays = (
                     self._holidays_by_exchange["NSE_FO"]
                     | self._holidays_by_exchange["MCX_FO"]
                 )
                 log.info(
-                    "Refreshed Upstox holidays (NSE=%d, MCX=%d) -> %s",
+                    "Refreshed Upstox holidays (NSE=%d, MCX=%d, partial_windows=%d) -> %s",
                     len(nse_dates),
                     len(mcx_dates),
+                    len(nse_win) + len(mcx_win),
                     local_hol.name,
                 )
         except Exception as exc:
@@ -501,16 +607,125 @@ class InstrumentResolver:
                     self._ban_set.add(parts[1])
 
         earn_file = self.cache_dir / "earnings_blackout.json"
+        sync_marker = self.cache_dir / f"nse_earnings_sync_{today.isoformat()}.ok"
+        if not sync_marker.is_file():
+            fetched = self._fetch_nse_earnings_dates(cfg.STOCK_UNIVERSE)
+            if fetched is not None:
+                merged = self._merge_earnings_dates(earn_file, fetched, today)
+                try:
+                    atomic_write_json(earn_file, merged)
+                    atomic_write_text(sync_marker, today.isoformat(), encoding="utf-8")
+                except Exception as exc:
+                    log.warning("Failed persisting earnings_blackout.json: %s", exc)
+
         self._earnings_blackout.clear()
         if earn_file.is_file():
             try:
                 raw = json.loads(earn_file.read_text(encoding="utf-8"))
                 for sym, dates_list in raw.items():
-                    self._earnings_blackout[sym.upper()] = [
-                        date.fromisoformat(d) for d in dates_list
-                    ]
+                    if not isinstance(dates_list, list):
+                        continue
+                    parsed_dates: List[date] = []
+                    for d in dates_list:
+                        try:
+                            parsed_dates.append(date.fromisoformat(str(d)[:10]))
+                        except ValueError:
+                            continue
+                    if parsed_dates:
+                        self._earnings_blackout[sym.upper()] = sorted(set(parsed_dates))
             except Exception as exc:
                 log.warning("Failed reading earnings_blackout.json: %s", exc)
+
+    @staticmethod
+    def _parse_nse_event_date(raw_dt: Any) -> Optional[date]:
+        s = str(raw_dt or "").strip()
+        if not s:
+            return None
+        for fmt in ("%d-%b-%Y", "%d-%B-%Y", "%Y-%m-%d", "%d/%m/%Y"):
+            try:
+                return datetime.strptime(s[:20], fmt).date()
+            except ValueError:
+                continue
+        return None
+
+    @classmethod
+    def _parse_nse_event_calendar(
+        cls, payload: Any, universe: Iterable[str]
+    ) -> Dict[str, List[str]]:
+        """Extracts financial-results dates for `universe` from NSE event-calendar JSON."""
+        want = {str(s).strip().upper() for s in universe if str(s).strip()}
+        rows = payload.get("data", []) if isinstance(payload, dict) else payload
+        if not isinstance(rows, list):
+            return {}
+        out: Dict[str, Set[str]] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            sym = str(row.get("symbol") or "").strip().upper()
+            if sym not in want:
+                continue
+            purpose = " ".join(
+                str(row.get(k) or "") for k in ("purpose", "bm_desc", "description")
+            )
+            if not _EARNINGS_PURPOSE_RE.search(purpose):
+                continue
+            dt = cls._parse_nse_event_date(row.get("date") or row.get("bm_date"))
+            if dt is not None:
+                out.setdefault(sym, set()).add(dt.isoformat())
+        return {sym: sorted(ds) for sym, ds in sorted(out.items())}
+
+    @classmethod
+    def _fetch_nse_earnings_dates(
+        cls, universe: Iterable[str]
+    ) -> Optional[Dict[str, List[str]]]:
+        """Fetches NSE public event-calendar with session cookie warm-up (best-effort)."""
+        headers = {
+            "User-Agent": cfg.HTTP_USER_AGENT,
+            "Accept": "application/json,text/plain,*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": f"{NSE_HOME_URL}/companies-listing/corporate-filings-event-calendar",
+        }
+        try:
+            jar = http.cookiejar.CookieJar()
+            opener = urllib.request.build_opener(
+                urllib.request.HTTPCookieProcessor(jar)
+            )
+            warm_req = https_request(NSE_HOME_URL, headers=headers)
+            with opener.open(warm_req, timeout=10):
+                pass
+            api_req = https_request(NSE_EVENT_CALENDAR_URL, headers=headers)
+            with opener.open(api_req, timeout=12) as resp:
+                raw_bytes = resp.read()
+            if raw_bytes[:2] == b"\x1f\x8b":
+                raw_bytes = gzip.decompress(raw_bytes)
+            payload = json.loads(raw_bytes.decode("utf-8", errors="ignore"))
+            return cls._parse_nse_event_calendar(payload, universe)
+        except Exception as exc:
+            log.warning("NSE event-calendar fetch failed (%s); keeping local cache", exc)
+            return None
+
+    @staticmethod
+    def _merge_earnings_dates(
+        earn_file: Path, fetched: Dict[str, List[str]], today: date
+    ) -> Dict[str, List[str]]:
+        cutoff = (today - timedelta(days=30)).isoformat()
+        merged: Dict[str, Set[str]] = {}
+        if earn_file.is_file():
+            try:
+                existing = json.loads(earn_file.read_text(encoding="utf-8"))
+                if isinstance(existing, dict):
+                    for sym, ds in existing.items():
+                        if isinstance(ds, list):
+                            kept = {str(d)[:10] for d in ds if str(d)[:10] >= cutoff}
+                            if kept:
+                                merged[str(sym).upper()] = kept
+            except Exception as exc:
+                log.debug("Ignoring unreadable prior earnings_blackout.json: %s", exc)
+        for sym, ds in fetched.items():
+            kept = {str(d)[:10] for d in ds if str(d)[:10] >= cutoff}
+            if kept:
+                merged.setdefault(sym.upper(), set()).update(kept)
+        return {sym: sorted(ds) for sym, ds in sorted(merged.items())}
 
     def is_in_fo_ban(self, symbol: str) -> bool:
         return symbol.upper() in self._ban_set

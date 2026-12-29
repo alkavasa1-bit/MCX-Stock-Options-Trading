@@ -1,5 +1,5 @@
 """Central lane slot, freeze-qty, fixed-lot sizing, and symmetric risk telemetry authority
-(v4.8 Paper Data-Collection Mode — zero per-day PnL locks, zero drawdown blocks, zero lot downgrades).
+(v4.9 Paper Data-Collection Mode — zero per-day PnL locks, zero drawdown blocks, zero lot downgrades).
 """
 
 from __future__ import annotations
@@ -41,10 +41,6 @@ class RiskManager:
 
     def set_prior_realized_pnl(self, pnl_inr: float) -> None:
         self._prior_realized_pnl_inr = float(pnl_inr or 0.0)
-
-    def rolling_capital_rs(self) -> float:
-        """Reference account capital (telemetry only; never shrinks on drawdown)."""
-        return round(max(0.0, float(cfg.ACCOUNT_CAPITAL_RS)), 2)
 
     def set_lane_paused(self, lane_key: str, paused: bool) -> None:
         lk = str(lane_key or "").upper()
@@ -270,7 +266,10 @@ class RiskManager:
             )["total"]
         )
         telem = getattr(signal, "entry_telemetry", None) or {}
-        raw_spread = telem.get("opt_spread_pts", telem.get("spread_pts", 0.0))
+        raw_spread = telem.get(
+            "entry_spread_pts",
+            telem.get("opt_spread_pts", telem.get("spread_pts", 0.0)),
+        )
         try:
             spread_pts = max(0.0, float(raw_spread or 0.0))
         except (TypeError, ValueError):

@@ -1,5 +1,5 @@
 """Dynamic SSOT Config Loader & Startup Validator for MCX & NSE Stock Options Desk
-(v4.7).
+(v4.8 Paper Data-Collection Mode).
 
 All editable trading parameters live strictly in root `trading_params.py`. This module
 dynamically exposes every constant from `trading_params.py` via `__getattr__` so adding
@@ -86,17 +86,10 @@ HTTP_USER_AGENT = (
 
 _VALID_SETUPS = frozenset(
     {
-        "ORB_5M",
-        "NR_SQUEEZE_BO",
-        "US_RANGE_BO",
+        "ORB_SQUEEZE_BO",
+        "ORB_PDHL_BO",
         "SWEEP_VWAP_TRAP",
-        "PDHL_5M",
-        "PDHL_15M",
-        "DONCHIAN_5M",
-        "DONCHIAN_15M",
         "EMA_PULLBACK",
-        "VWAP_RECLAIM_REV",
-        "FAILED_BO_REV",
     }
 )
 
@@ -116,7 +109,6 @@ class AssetProfile:
     adx_min: float
     adx_lunch_min: float
     breakout_lookback: int
-    max_trades_per_symbol_day: int
     min_body_ratio: float
     min_vol_ratio: float
     min_premium: float
@@ -134,13 +126,8 @@ class AssetProfile:
     rung2_floor_r: float
     rung3_target_r: float
     capital_rs: float
-    max_daily_loss_rs: float
     max_lots_cap: int
     max_concurrent: int
-    max_daily_trades: int
-    consec_loss_limit: int = 0
-    consec_loss_cooldown_min: int = 0
-    post_loss_cooldown_bars: int = 0
     min_opt_risk_pct: float = 0.08
     allowed_setups: Tuple[str, ...] = ()
     evaporating_bid_ratio: float = 0.40
@@ -148,7 +135,6 @@ class AssetProfile:
     rung03_arm_r: float = 0.30
     rung03_floor_r: float = -0.30
     post_rung2_trail_r: float = 0.35
-    post_rung2_trail_max_inr: float = 1000.0
 
 
 def _build_profiles(params_mod: Any = tp) -> Dict[str, AssetProfile]:
@@ -183,30 +169,6 @@ def filter_action(name: str, profile_key: str = "") -> str:
     return str(tp.FILTER_ACTION.get(name, "OFF")).upper()
 
 
-def compute_account_max_daily_loss_rs(
-    rolling_capital_rs: Optional[float] = None,
-) -> float:
-    """Computes dynamic account max daily loss as ACCOUNT_MAX_DAILY_LOSS_PCT of rolling
-    capital.
-
-    If ACCOUNT_MAX_DAILY_LOSS_RS was explicitly overridden (e.g. in tests or emergency
-    override) away from its derived base value, honors that explicit override.
-    """
-    base_cap = float(getattr(tp, "ACCOUNT_CAPITAL_RS", 150_000.0))
-    pct = float(getattr(tp, "ACCOUNT_MAX_DAILY_LOSS_PCT", 0.12))
-    derived_base = round(base_cap * pct, 2)
-    cur_rs = float(getattr(tp, "ACCOUNT_MAX_DAILY_LOSS_RS", derived_base))
-    # Also check module-level override on core.config (used by patch.object(cfg,
-    # "ACCOUNT_MAX_DAILY_LOSS_RS", ...))
-    mod_rs = globals().get("ACCOUNT_MAX_DAILY_LOSS_RS", cur_rs)
-    if abs(float(mod_rs) - derived_base) > 1e-2:
-        return round(max(0.0, float(mod_rs)), 2)
-    if abs(cur_rs - derived_base) > 1e-2:
-        return round(max(0.0, cur_rs), 2)
-    cap = base_cap if rolling_capital_rs is None else float(rolling_capital_rs)
-    return round(max(0.0, cap) * pct, 2)
-
-
 class ConfigValidationError(ValueError):
     """Raised when any configuration parameter violates safety or monotonicity
     invariants.
@@ -231,6 +193,10 @@ def _validate_global_params(
     variants: Dict[str, Dict[str, object]],
     check_env_exists: bool,
 ) -> None:
+    if not bool(getattr(pm, "PAPER_ONLY_MODE", False)):
+        raise ConfigValidationError(
+            "PAPER_ONLY_MODE must be True under PAPER_DATA_COLLECTION_POLICY"
+        )
     if port == 8500 or not (8501 <= port <= 8999):
         raise ConfigValidationError(
             f"DASHBOARD_PORT must be 8501..8999 (never 8500), got {port}"
@@ -256,21 +222,14 @@ def _validate_account_limits(pm: Any) -> None:
         raise ConfigValidationError(
             f"Invalid PROFIT_LOCK_CONFIRM_TICKS={pm.PROFIT_LOCK_CONFIRM_TICKS}"
         )
-    if pm.ACCOUNT_CAPITAL_RS <= 0.0 or pm.ACCOUNT_MAX_DAILY_LOSS_RS <= 0.0:
-        raise ConfigValidationError("Account capital and daily loss limit must be > 0")
-    acct_loss_pct = float(getattr(pm, "ACCOUNT_MAX_DAILY_LOSS_PCT", 0.12))
-    if not (0.0 < acct_loss_pct <= 1.0):
-        raise ConfigValidationError(
-            f"ACCOUNT_MAX_DAILY_LOSS_PCT must be in (0, 1], got {acct_loss_pct}"
-        )
+    if pm.ACCOUNT_CAPITAL_RS <= 0.0:
+        raise ConfigValidationError("Account reference capital must be > 0")
     _validate_entry_limits(pm)
 
 
 def _validate_entry_limits(pm: Any) -> None:
     if float(getattr(pm, "BAR_CLOSE_MAX_LATE_SEC", 45.0)) <= 0.0:
         raise ConfigValidationError("BAR_CLOSE_MAX_LATE_SEC must be > 0")
-    if float(pm.MIN_PRE_ENTRY_DRIFT_5M_ATR) < 0.0:
-        raise ConfigValidationError("MIN_PRE_ENTRY_DRIFT_5M_ATR must be >= 0")
     if float(pm.MAX_PRE_ENTRY_IV_SPIKE_5M_PCT) < 0.0:
         raise ConfigValidationError("MAX_PRE_ENTRY_IV_SPIKE_5M_PCT must be >= 0")
     if float(pm.MAX_ENTRY_VWAP_DIST_ATR) <= 0.0:
@@ -301,22 +260,10 @@ def _validate_profile_core(name: str, p: AssetProfile) -> None:
             raise ConfigValidationError(
                 f"{name}: invalid allowed_setups entry {setup_name!r}"
             )
-        if setup_name in ("PDHL_5M", "DONCHIAN_5M") and p.signal_timeframe_min != 5:
-            raise ConfigValidationError(
-                f"{name}: setup {setup_name!r} requires signal_timeframe_min=5, got {p.signal_timeframe_min}"
-            )
-        if setup_name in ("PDHL_15M", "DONCHIAN_15M") and p.signal_timeframe_min != 15:
-            raise ConfigValidationError(
-                f"{name}: setup {setup_name!r} requires signal_timeframe_min=15, got {p.signal_timeframe_min}"
-            )
     if p.ema_fast >= p.ema_slow:
         raise ConfigValidationError(f"{name}: ema_fast must be < ema_slow")
-    if p.max_daily_loss_rs <= 0.0:
-        raise ConfigValidationError(f"{name}: max_daily_loss_rs must be > 0")
-    if p.max_trades_per_symbol_day < 1 or p.max_lots_cap < 1:
-        raise ConfigValidationError(
-            f"{name}: max_trades_per_symbol_day and max_lots_cap must be >= 1"
-        )
+    if p.max_lots_cap < 1:
+        raise ConfigValidationError(f"{name}: max_lots_cap must be >= 1")
 
 
 def _validate_profile_exits(name: str, p: AssetProfile) -> None:
@@ -343,10 +290,6 @@ def _validate_profile_exits(name: str, p: AssetProfile) -> None:
         raise ConfigValidationError(
             f"{name}: invalid post_rung2_trail_r={p.post_rung2_trail_r}"
         )
-    if p.post_rung2_trail_max_inr < 0.0:
-        raise ConfigValidationError(
-            f"{name}: post_rung2_trail_max_inr must be >= 0"
-        )
 
 
 def _validate_profile_bounds(name: str, p: AssetProfile) -> None:
@@ -365,14 +308,6 @@ def _validate_profile_bounds(name: str, p: AssetProfile) -> None:
         raise ConfigValidationError(
             f"{name}: max_opt_ltt_age_sec must be > 0, got {p.max_opt_ltt_age_sec}"
         )
-    if p.post_loss_cooldown_bars < 0:
-        raise ConfigValidationError(
-            f"{name}: post_loss_cooldown_bars must be >= 0"
-        )
-    if p.consec_loss_limit < 0 or p.consec_loss_cooldown_min < 0:
-        raise ConfigValidationError(
-            f"{name}: consec_loss_limit and consec_loss_cooldown_min must be >= 0"
-        )
 
 
 def validate_config(
@@ -383,6 +318,9 @@ def validate_config(
     params_mod: Any = None,
 ) -> None:
     """Fail-fast startup and workbench validation for all configuration invariants."""
+    from core.provenance import assert_paper_only_mode
+
+    assert_paper_only_mode()
     pm = tp if params_mod is None else params_mod
     port = pm.DASHBOARD_PORT if dashboard_port is None else dashboard_port
     profs = (

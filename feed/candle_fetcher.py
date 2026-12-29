@@ -31,7 +31,7 @@ class _CandleRateLimiter:
     def __init__(
         self,
         *,
-        max_per_sec: int = 15,
+        max_per_sec: int = 8,
         max_per_30m: int = 1500,
     ) -> None:
         self._max_per_sec = max(1, int(max_per_sec))
@@ -67,7 +67,7 @@ class _CandleRateLimiter:
             time.sleep(sleep_for)
 
 
-_RATE_LIMITER = _CandleRateLimiter(max_per_sec=15, max_per_30m=1500)
+_RATE_LIMITER = _CandleRateLimiter(max_per_sec=8, max_per_30m=1500)
 
 
 def fetch_v3_candles(

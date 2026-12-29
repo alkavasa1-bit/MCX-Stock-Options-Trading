@@ -1,25 +1,35 @@
-"""Paper-only order state machine."""
+"""Paper-only order state machine with non-blocking latency + MPP slippage simulator
+and automatic trade provenance stamping.
+"""
 
 from __future__ import annotations
 
 from datetime import date, datetime
 import logging
 from pathlib import Path
-from typing import Callable, Dict, Optional
+import secrets
+from typing import Any, Callable, Dict, Optional
 import uuid
 
 from core import clock
 from core import config as cfg
 from core.io_utils import append_jsonl_locked
 from core import models as m
-from core.pricing import book_price, compute_order_charges, effective_quote_max_age
+from core.pricing import (
+    book_price_with_depth,
+    compute_order_charges,
+    effective_quote_max_age,
+    round_to_tick,
+)
+from core.provenance import assert_paper_only_mode, provenance_fields
 
 log = logging.getLogger("expansion.execution")
+_SYS_RNG = secrets.SystemRandom()
 
 
 class ExecutionEngine:
     """Owns the Order state machine. Strictly simulates fills in PAPER mode; zero live
-    broker calls.
+    broker calls and zero blocking sleep calls on the event loop.
     """
 
     def __init__(
@@ -29,6 +39,7 @@ class ExecutionEngine:
             Callable[[m.Contract, str, int, float], Optional[float]]
         ] = None,
     ) -> None:
+        assert_paper_only_mode()
         self.reports_dir = reports_dir or cfg.REPORTS_DIR
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         self._brokerage_fn = brokerage_fn
@@ -36,8 +47,7 @@ class ExecutionEngine:
 
     def prune_old_orders(self, keep_date: date) -> int:
         """Drops prior-day orders from memory during daily rollover so RAM stays bounded
-        in
-        24/7 mode.
+        in 24/7 mode.
         """
         stale_ids = []
         for oid, o in self.orders.items():
@@ -48,6 +58,31 @@ class ExecutionEngine:
             self.orders.pop(oid, None)
         return len(stale_ids)
 
+    @staticmethod
+    def _simulate_latency_and_mpp_slippage(
+        exchange: str,
+        order_side: m.OrderSide,
+        tick_size: float,
+        *,
+        is_exit: bool = False,
+        exit_reason: str = "",
+    ) -> tuple[int, float]:
+        """Non-blocking paper latency + MPP slippage model (never calls time.sleep)."""
+        lat_map = getattr(cfg, "PAPER_EXEC_LATENCY_MS", {})
+        lo_ms, hi_ms = lat_map.get(str(exchange or "").upper(), (60, 150))
+        lo_i = max(0, int(lo_ms))
+        hi_i = max(lo_i, int(hi_ms))
+        sim_latency_ms = _SYS_RNG.randint(lo_i, hi_i) if hi_i > lo_i else lo_i
+
+        if not is_exit and order_side == m.OrderSide.BUY:
+            slip_ticks = int(getattr(cfg, "PAPER_SLIPPAGE_TICKS_ENTRY", 1))
+        elif exit_reason == "EXIT_RUNG3_TARGET":
+            slip_ticks = int(getattr(cfg, "PAPER_SLIPPAGE_TICKS_EXIT_TARGET", 1))
+        else:
+            slip_ticks = int(getattr(cfg, "PAPER_SLIPPAGE_TICKS_EXIT_SL", 2))
+        mpp_slip_pts = max(0, slip_ticks) * max(0.01, float(tick_size))
+        return sim_latency_ms, mpp_slip_pts
+
     def _log_order(
         self,
         order: m.Order,
@@ -56,6 +91,11 @@ class ExecutionEngine:
         book_vwap_px: float = 0.0,
         slippage_pts: float = 0.0,
         slippage_inr: float = 0.0,
+        sim_latency_ms: int = 0,
+        mpp_slip_pts: float = 0.0,
+        thin_depth_fill: bool = False,
+        depth_coverage_pct: float = 100.0,
+        entry_params_snapshot: Optional[Dict[str, Any]] = None,
     ) -> None:
         ts = order.filled_ts or order.created_ts or clock.now_ist()
         fp = self.reports_dir / f"orders_{ts.date().isoformat()}.jsonl"
@@ -73,9 +113,14 @@ class ExecutionEngine:
             "avg_fill_price": order.avg_fill_price,
             "slippage_pts": round(slippage_pts, 4),
             "slippage_inr": round(slippage_inr, 2),
+            "sim_latency_ms": int(sim_latency_ms),
+            "mpp_slip_pts": round(mpp_slip_pts, 4),
+            "thin_depth_fill": bool(thin_depth_fill),
+            "depth_coverage_pct": round(float(depth_coverage_pct), 2),
             "charges_inr": order.charges_inr,
             "state": order.state.value,
             "ts": ts.isoformat(),
+            **provenance_fields(entry_params_snapshot=entry_params_snapshot),
         }
         append_jsonl_locked(fp, rec)
 
@@ -91,24 +136,54 @@ class ExecutionEngine:
         now: datetime,
         is_exit: bool = False,
         exit_reason: str = "",
+        *,
+        allow_thin_fill: bool = True,
+        opt_risk_pts: Optional[float] = None,
+        entry_params_snapshot: Optional[Dict[str, Any]] = None,
     ) -> m.FillEvent:
-        """Executes a realistic 5-depth paper fill against live Ask/Bid + configured
-        slippage ticks. Entries enforce strict MAX_FEED_AGE_SEC quote freshness.
+        """Executes a realistic 5-depth paper fill against live Ask/Bid + non-blocking
+        MPP slippage. Preserves full fixed lots on thin paper ask books (stamping
+        thin_depth_fill + depth_coverage_pct).
         """
+        assert_paper_only_mode()
         oid = f"PAPER_{uuid.uuid4().hex[:10].upper()}"
         tag = f"EXP_{symbol[:8]}_{now.strftime('%H%M%S')}"[:40]
         max_quote_age = effective_quote_max_age(quote, is_exit=is_exit)
-        raw_px = (
-            book_price(quote, contract, order_side, lots, is_exit=is_exit)
-            if quote.is_fresh(now, max_quote_age)
-            else None
+        if quote.is_fresh(now, max_quote_age):
+            raw_px, thin_depth_fill, depth_cov_pct = book_price_with_depth(
+                quote,
+                contract,
+                order_side,
+                lots,
+                is_exit=is_exit,
+                allow_thin_fill=bool(allow_thin_fill),
+                lane=lane.value,
+                opt_risk_pts=opt_risk_pts,
+            )
+        else:
+            raw_px, thin_depth_fill, depth_cov_pct = None, False, 0.0
+
+        sim_latency_ms, mpp_slip_pts = self._simulate_latency_and_mpp_slippage(
+            contract.exchange,
+            order_side,
+            contract.tick_size,
+            is_exit=is_exit,
+            exit_reason=exit_reason,
         )
         filled_lots = lots if raw_px is not None else 0
-        fill_px = (
-            round(max(contract.tick_size, raw_px), 4)
-            if raw_px is not None
-            else 0.0
-        )
+        if raw_px is not None:
+            adverse_px = (
+                raw_px + mpp_slip_pts
+                if order_side == m.OrderSide.BUY
+                else max(contract.tick_size, raw_px - mpp_slip_pts)
+            )
+            fill_px = round(
+                max(contract.tick_size, round_to_tick(adverse_px, contract.tick_size)),
+                4,
+            )
+        else:
+            fill_px = 0.0
+
         top_px = (
             float(quote.ask)
             if order_side == m.OrderSide.BUY
@@ -170,6 +245,11 @@ class ExecutionEngine:
             book_vwap_px=float(raw_px or 0.0),
             slippage_pts=slip_pts,
             slippage_inr=slip_inr,
+            sim_latency_ms=sim_latency_ms,
+            mpp_slip_pts=mpp_slip_pts,
+            thin_depth_fill=thin_depth_fill,
+            depth_coverage_pct=depth_cov_pct,
+            entry_params_snapshot=entry_params_snapshot,
         )
 
         return m.FillEvent(

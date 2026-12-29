@@ -56,10 +56,10 @@ def mcx_close_hhmm(now: Optional[datetime] = None) -> int:
 def is_exchange_market_open(
     exchange: str, now: Optional[datetime] = None, *, is_holiday: bool = False
 ) -> bool:
-    """Returns True when the specified exchange ('MCX_FO' or 'NSE_FO'/'NSE_EQ') is
+    """Returns True when the specified exchange ('MCX_FO', 'NSE_EQ', or 'NSE_FO') is
     within Dec 2026 regular trading hours in IST (and not a weekend/holiday).
-    SEBI CAS 2.0 (eff. Dec 7, 2026): NSE F&O trades 09:15-15:45 IST; MCX trades
-    09:00-23:30 IST (US summer) / 09:00-23:55 IST (US winter).
+    SEBI CAS 2.0 (eff. Dec 7, 2026): NSE_EQ cash closes at 15:30 IST (CAS 15:30-15:40),
+    NSE_FO trades 09:15-15:45 IST; MCX trades 09:00-23:30 IST (US summer) / 09:00-23:55 IST (US winter).
     """
     if is_holiday:
         return False
@@ -67,8 +67,11 @@ def is_exchange_market_open(
     if dt.weekday() >= 5:
         return False
     hm = hhmm(dt)
-    if str(exchange or "").upper() == "MCX_FO":
+    ex = str(exchange or "").upper()
+    if ex == "MCX_FO":
         return 900 <= hm <= mcx_close_hhmm(dt)
+    if ex == "NSE_EQ":
+        return 915 <= hm <= 1530
     return 915 <= hm <= 1545
 
 
@@ -107,8 +110,8 @@ def should_auto_shutdown(now: Optional[datetime] = None) -> bool:
 def effective_entry_window(profile: cfg.AssetProfile, now: datetime) -> Tuple[int, int]:
     """Return DST-aware (entry_start_hhmm, entry_end_hhmm) in IST.
 
-    NSE stocks stay fixed year-round. MCX energy lanes shift +30m/+60m in US winter
-    when configured for evening-only starts, and shift entry_end to winter cutoff.
+    NSE stocks stay fixed year-round. MCX energy lanes shift entry_end to winter cutoff
+    during US EST.
     """
     now = to_ist(now)
     start_hm = profile.entry_start_hhmm
@@ -117,12 +120,8 @@ def effective_entry_window(profile: cfg.AssetProfile, now: datetime) -> Tuple[in
         return start_hm, end_hm
     if not is_us_dst(now):
         if profile.lane == "MCX_CRUDE":
-            if start_hm >= 1700:
-                start_hm = cfg.MCX_WINTER_ENTRY_START_CRUDE
             end_hm = cfg.MCX_WINTER_ENTRY_END_CRUDE
         elif profile.lane == "MCX_NATGAS":
-            if start_hm >= 1700:
-                start_hm = cfg.MCX_WINTER_ENTRY_START_NATGAS
             end_hm = cfg.MCX_WINTER_ENTRY_END_NATGAS
     return start_hm, end_hm
 

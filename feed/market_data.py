@@ -293,6 +293,10 @@ class _MicroTracker:
         if ref_s is not None:
             self._prune_window(self._ofi_win, ref_s - 60.0)
             self._prune_window(self._tape_win, ref_s - 60.0)
+            self._prune_window(self._oi_win, ref_s - 300.0)
+            self._prune_window(self._iv_win, ref_s - 300.0)
+            self._prune_window(self._oi_win_15m, ref_s - 900.0)
+            self._prune_window(self._px_win_15m, ref_s - 900.0)
         ofi_60 = sum(v for _, v in self._ofi_win)
         tape_60 = sum(v for _, v in self._tape_win)
         anchor_t = (

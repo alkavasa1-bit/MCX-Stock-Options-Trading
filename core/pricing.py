@@ -91,32 +91,68 @@ def upstox_order_quantity(exchange: str, lots: int, lot_size: int) -> int:
     return int(lots) if exchange == "MCX_FO" else int(lots * lot_size)
 
 
-def book_price(
+def max_chase_pts(
+    ref_px: float,
+    tick_size: float,
+    *,
+    lane: str = "",
+    opt_risk_pts: Optional[float] = None,
+) -> float:
+    """Relative orderbook chase band in price points (replaces unit-blind MAX_CHASE_TICKS).
+
+    Scales proportionally to premium (1.5%-2.0% by lane) and is optionally capped by
+    MAX_CHASE_R_FRAC * opt_risk_pts when 1R is known, with a floor of 2 ticks.
+    """
+    t = max(0.01, float(tick_size))
+    px = max(0.0, float(ref_px))
+    pct_map = getattr(cfg, "MAX_CHASE_PREM_PCT_BY_LANE", {})
+    pct = float(pct_map.get(str(lane or "").upper(), 0.015))
+    cap_pts = max(2.0 * t, px * pct)
+    if opt_risk_pts is not None and float(opt_risk_pts) > 0.0:
+        r_frac = float(getattr(cfg, "MAX_CHASE_R_FRAC", 0.15))
+        cap_pts = min(cap_pts, max(2.0 * t, float(opt_risk_pts) * r_frac))
+    return round_to_tick(cap_pts, t)
+
+
+def book_price_with_depth(
     quote: m.Quote,
     contract: m.Contract,
     side: m.OrderSide,
     lots: int,
     *,
     is_exit: bool = False,
-) -> Optional[float]:
-    """Volume-weighted displayed price for a whole order, before slippage.
+    allow_thin_fill: bool = False,
+    lane: str = "",
+    opt_risk_pts: Optional[float] = None,
+) -> tuple[Optional[float], bool, float]:
+    """Volume-weighted displayed price plus thin-depth liquidity telemetry.
 
-    For entries (`is_exit=False`), enforces MAX_CHASE_TICKS and returns None if full
-    size is unavailable within the chase band. For exits (`is_exit=True`), walks all
-    displayed depth levels without the chase cap and fills any residual size at the
-    worst displayed level (or top quote) so stop/rung exits never stall on thin books.
+    Returns `(vwap_price, thin_depth_fill, depth_coverage_pct)`.
+    - For entries (`is_exit=False`), enforces relative `max_chase_pts()`.
+    - When `allow_thin_fill=True` (fixed-lot paper data-collection policy), if visible
+      depth within the chase band is thinner than `lots`, fills the shortfall at the
+      worst valid level seen (or top quote) and returns `thin_depth_fill=True` with
+      honest `depth_coverage_pct` (0..100).
+    - For exits (`is_exit=True`), walks all displayed depth levels without the chase cap
+      and fills any residual size at the worst displayed level (or top quote).
     """
     buying = side == m.OrderSide.BUY
     if quote.instrument_key != contract.instrument_key or (
         quote.ask > 0 and quote.bid > quote.ask
     ):
-        return None
+        return None, False, 0.0
     levels = quote.ask_depth if buying else quote.bid_depth
     quantity = upstox_order_quantity(contract.exchange, lots, contract.lot_size)
     remaining = quantity
+    covered = 0
     value = 0.0
     ref_px = quote.ask if buying else quote.bid
     last_px = 0.0
+    chase_pts = (
+        max_chase_pts(ref_px, contract.tick_size, lane=lane, opt_risk_pts=opt_risk_pts)
+        if ref_px > 0
+        else 0.0
+    )
     for level in levels[:5]:
         if level.price <= 0 or level.qty <= 0:
             continue
@@ -131,31 +167,53 @@ def book_price(
             break
         if ref_px <= 0:
             ref_px = level.price
+            chase_pts = max_chase_pts(
+                ref_px, contract.tick_size, lane=lane, opt_risk_pts=opt_risk_pts
+            )
         if not is_exit:
-            if (
-                buying
-                and ref_px > 0
-                and level.price > ref_px + cfg.MAX_CHASE_TICKS * contract.tick_size
-            ):
+            if buying and ref_px > 0 and level.price > ref_px + chase_pts + 1e-9:
                 break
-            if (
-                (not buying)
-                and ref_px > 0
-                and level.price < ref_px - cfg.MAX_CHASE_TICKS * contract.tick_size
-            ):
+            if (not buying) and ref_px > 0 and level.price < ref_px - chase_pts - 1e-9:
                 break
         last_px = level.price
         taken = min(remaining, level.qty)
         value += taken * level.price
+        covered += taken
         remaining -= taken
         if not remaining:
-            return value / quantity
-    if is_exit:
+            return value / quantity, False, 100.0
+    if is_exit or allow_thin_fill:
         fallback_px = last_px if last_px > 0 else ref_px
         if fallback_px > 0:
             value += remaining * fallback_px
-            return value / quantity
-    return None
+            cov_pct = round((covered / quantity) * 100.0, 2) if quantity > 0 else 0.0
+            return value / quantity, True, cov_pct
+    return None, False, round((covered / quantity) * 100.0, 2) if quantity > 0 else 0.0
+
+
+def book_price(
+    quote: m.Quote,
+    contract: m.Contract,
+    side: m.OrderSide,
+    lots: int,
+    *,
+    is_exit: bool = False,
+    allow_thin_fill: bool = False,
+    lane: str = "",
+    opt_risk_pts: Optional[float] = None,
+) -> Optional[float]:
+    """Volume-weighted displayed price for a whole order, before slippage."""
+    px, _, _ = book_price_with_depth(
+        quote,
+        contract,
+        side,
+        lots,
+        is_exit=is_exit,
+        allow_thin_fill=allow_thin_fill,
+        lane=lane,
+        opt_risk_pts=opt_risk_pts,
+    )
+    return px
 
 
 def effective_quote_max_age(quote: m.Quote, *, is_exit: bool = True) -> float:

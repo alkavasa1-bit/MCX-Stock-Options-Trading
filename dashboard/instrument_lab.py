@@ -29,11 +29,11 @@ from core import config as cfg
 from core.io_utils import append_jsonl_locked
 from dashboard.analytics import FILTER_DISPLAY
 from dashboard.forensics import (
-    SHADOW_VARIANT_KEYS,
     _aggregate_group,
     _build_shadow_bakeoff,
     _hour_bucket_for_ts,
     _normalize_trades,
+    _resolve_variant_keys,
     _sf,
     _sign,
     fmt_inr,
@@ -98,12 +98,24 @@ def _build_canonical_config_snapshot() -> Dict[str, Any]:
             "entry_start_hhmm": int(prof.entry_start_hhmm),
             "entry_end_hhmm": int(prof.entry_end_hhmm),
             "sl_atr_mult": round(float(prof.sl_atr_mult), 3),
+            "min_opt_risk_pct": round(float(prof.min_opt_risk_pct), 4),
+            "max_opt_risk_pct": round(float(prof.max_opt_risk_pct), 4),
             "rung03_arm_r": round(float(prof.rung03_arm_r), 3),
+            "rung03_floor_r": round(float(prof.rung03_floor_r), 3),
             "rung1_arm_r": round(float(prof.rung1_arm_r), 3),
+            "rung1_floor_r": round(float(prof.rung1_floor_r), 3),
             "rung2_arm_r": round(float(prof.rung2_arm_r), 3),
+            "rung2_floor_r": round(float(prof.rung2_floor_r), 3),
             "rung3_target_r": round(float(prof.rung3_target_r), 3),
             "post_rung2_trail_r": round(float(prof.post_rung2_trail_r), 3),
-            "post_rung2_trail_max_inr": round(float(prof.post_rung2_trail_max_inr), 1),
+            "evaporating_bid_ratio": round(float(prof.evaporating_bid_ratio), 3),
+            "min_vol_ratio": round(float(prof.min_vol_ratio), 3),
+            "adx_min": round(float(prof.adx_min), 2),
+            "adx_lunch_min": round(float(prof.adx_lunch_min), 2),
+            "max_rel_spread": round(float(prof.max_rel_spread), 4),
+            "max_abs_spread": round(float(prof.max_abs_spread), 4),
+            "max_opt_ltt_age_sec": round(float(prof.max_opt_ltt_age_sec), 1),
+            "delta_bounds": [round(float(x), 3) for x in prof.delta_bounds],
             "filters": _profile_filters_map(prof_key),
         }
 
@@ -188,12 +200,24 @@ def _diff_snapshots(
             "entry_start_hhmm",
             "entry_end_hhmm",
             "sl_atr_mult",
+            "min_opt_risk_pct",
+            "max_opt_risk_pct",
             "rung03_arm_r",
+            "rung03_floor_r",
             "rung1_arm_r",
+            "rung1_floor_r",
             "rung2_arm_r",
+            "rung2_floor_r",
             "rung3_target_r",
             "post_rung2_trail_r",
-            "post_rung2_trail_max_inr",
+            "evaporating_bid_ratio",
+            "min_vol_ratio",
+            "adx_min",
+            "adx_lunch_min",
+            "max_rel_spread",
+            "max_abs_spread",
+            "max_opt_ltt_age_sec",
+            "delta_bounds",
         ):
             if pp.get(k) != cp.get(k):
                 diffs.append(
@@ -287,8 +311,9 @@ def _clean_filter_key(tag: str) -> str:
 
 
 def _ghost_dedup_key(g: Dict[str, Any]) -> str:
+    ev_ts = str(g.get("bar_ts") or "") or str(g.get("entry_ts") or "")[:16]
     return (
-        f"{g.get('symbol') or ''}|{g.get('entry_ts') or ''}|"
+        f"{g.get('symbol') or ''}|{ev_ts}|"
         f"{g.get('setup_reason') or ''}|{g.get('trading_symbol') or ''}"
     )
 
@@ -721,7 +746,10 @@ def build_instrument_lab_payload(
     raw_shadows = read_jsonl_fn(rdir / "shadow_trades.jsonl")
     raw_ghosts = read_jsonl_fn(rdir / "shadow_ghosts.jsonl")
     shadow_by_id = {str(s.get("trade_id") or ""): s for s in raw_shadows if s.get("trade_id")}
-    all_norm = _normalize_trades(raw_trades, shadow_by_id, "LIVE")
+    variant_keys = _resolve_variant_keys(raw_shadows)
+    all_norm = _normalize_trades(
+        raw_trades, shadow_by_id, "LIVE", variant_keys=variant_keys
+    )
 
     instruments = _all_instruments()
     valid_syms = {s for s, _, _ in instruments}
@@ -808,7 +836,7 @@ def build_instrument_lab_payload(
         "sl_atr_mult": round(float(prof.sl_atr_mult), 2),
         "ladder_s": (
             f"R0.3({prof.rung03_arm_r:.2f}R) → R1({prof.rung1_arm_r:.2f}R) → "
-            f"R2({prof.rung2_arm_r:.2f}R)+Trail(₹{int(prof.post_rung2_trail_max_inr):,}) → R3({prof.rung3_target_r:.1f}R)"
+            f"R2({prof.rung2_arm_r:.2f}R)+Trail({prof.post_rung2_trail_r:.2f}R) → R3({prof.rung3_target_r:.1f}R)"
         ),
         "active_setups": active_setups,
         "blocked_setups": blocked_setups,
@@ -950,8 +978,11 @@ def build_instrument_lab_payload(
         )
 
     # Shadow Exit Comparison (Symbol + Lane)
-    sym_bakeoff = _build_shadow_bakeoff(sym_all)
-    lane_bakeoff_map = {b["variant"]: b for b in _build_shadow_bakeoff(lane_all)}
+    sym_bakeoff = _build_shadow_bakeoff(sym_all, variant_keys=variant_keys)
+    lane_bakeoff_map = {
+        b["variant"]: b
+        for b in _build_shadow_bakeoff(lane_all, variant_keys=variant_keys)
+    }
     exit_rows: List[Dict[str, Any]] = []
     for sb in sym_bakeoff:
         lb = lane_bakeoff_map.get(sb["variant"]) or {}

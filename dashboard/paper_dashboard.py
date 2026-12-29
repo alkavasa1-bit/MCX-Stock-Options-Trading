@@ -355,8 +355,6 @@ def _build_live_view(
     base_cap = float(cfg.ACCOUNT_CAPITAL_RS)
     start_cap = base_cap + prior_pnl
     cur_cap = start_cap + today_net
-    max_loss = cfg.compute_account_max_daily_loss_rs(start_cap)
-    loss_rem = max(0.0, max_loss - abs(min(0.0, today_net)))
     today_gb = 0.0
     for t in today_trades:
         one_r = _sf(t.get("initial_opt_risk_pts")) * int(t.get("lots") or 0) * int(t.get("lot_size") or 0)
@@ -391,9 +389,10 @@ def _build_live_view(
         "wl_s": f"{today_wins}W · {today_losses}L · WR {fmt_pct(today_wr, 0)}",
         "open_count": len(open_pos),
         "open_risk_s": fmt_inr(open_risk, signed=False),
-        "open_risk_warn": open_risk > max_loss * 0.6,
-        "loss_rem_s": fmt_inr(loss_rem, signed=False),
-        "max_loss_s": fmt_inr(max_loss, signed=False),
+        "open_risk_warn": False,
+        "loss_rem_s": "DATA COLLECTION — NO DAILY LOCKS",
+        "max_loss_s": "NO LOCK",
+        "policy_mode": "DATA COLLECTION — NO DAILY LOCKS",
         "session_val": session_val,
         "session_tone": session_tone,
         "token_ttl_s": _fmt_ttl(int(st.get("token_expiry_sec") or 0)),
@@ -468,7 +467,7 @@ def _build_live_view(
                 "label": label,
                 "pnl_s": fmt_inr(dpnl),
                 "pnl_sign": _sign(dpnl),
-                "trades_s": f"{int(ls.get('trades_today') or 0)}/{int(ls.get('max_daily_trades') or 0)}",
+                "trades_s": f"{int(ls.get('trades_today') or 0)} trades",
                 "open_cnt": int(ls.get("open_count") or 0),
                 "paused": paused,
                 "status": "PAUSED" if paused else (locked_rsn or "ACTIVE"),
@@ -546,16 +545,7 @@ def _build_live_view(
                 "text": "Upstox access token has expired — refresh token and restart daemon.",
             }
         )
-    loss_used = abs(min(0.0, today_net))
-    if max_loss > 0 and loss_used >= max_loss * 0.60:
-        pct_used = min(100.0, (loss_used / max_loss) * 100.0)
-        attention.append(
-            {
-                "tag": "DAILY RISK",
-                "tone": "neg" if pct_used >= 85.0 else "warn",
-                "text": f"{pct_used:.0f}% of daily loss limit consumed ({fmt_inr(-loss_used)} / {fmt_inr(max_loss, False)}).",
-            }
-        )
+
     for p in open_pos:
         mfe_v = _sf(p.get("mfe_r"))
         ms = p.get("milestones") if isinstance(p.get("milestones"), dict) else {}
@@ -666,6 +656,7 @@ def _route_index(ctx: _DashboardCtx):
         csrf_token=ctx.csrf_token,
         strategy_version=cfg.STRATEGY_VERSION,
         checkpoint=cfg.STRATEGY_CHECKPOINT,
+        shadow_variants=list(cfg.SHADOW_VARIANTS.keys()),
     )
     return Response(
         html,

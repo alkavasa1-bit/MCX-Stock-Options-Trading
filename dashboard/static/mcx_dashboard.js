@@ -150,7 +150,7 @@
     setText("lv-free", sm.free_cash_s || "—");
     setText("lv-risk", sm.open_risk_s || "₹0", "kpi-val " + (sm.open_risk_warn ? "neg" : ""));
     setText("lv-risk-pill", `${sm.open_count || 0} Open`, "pill " + (sm.open_count ? "amber" : ""));
-    setText("lv-loss-rem", `Daily room ${sm.loss_rem_s || "—"}`);
+    setText("lv-loss-rem", sm.policy_mode || sm.loss_rem_s || "DATA COLLECTION — NO DAILY LOCKS");
     setText("lv-sess", sm.session_val || "—", "kpi-val " + (sm.session_tone === "pos" ? "pos" : sm.session_tone === "neg" ? "neg" : "amb"));
     setText("lv-sess-pill", sm.session_val || "—", "pill " + tonePill(sm.session_tone));
     setText("lv-ttl", `Token ${sm.token_ttl_s || "—"}`);
@@ -392,6 +392,18 @@
         symList.map((s) => `<option value="${esc(s.symbol)}">${esc(s.label)}</option>`).join("");
     }
     symSel.value = f.symbol || "ALL";
+
+    // Sync Variant dropdown options (SSOT active + legacy keys from API)
+    const varSel = $("f-variant");
+    const varOpts = f.variants || ["LIVE"];
+    const varSig = varOpts.join("|");
+    if (varSel.__optsSig !== varSig && document.activeElement !== varSel) {
+      varSel.__optsSig = varSig;
+      varSel.innerHTML = varOpts
+        .map((v) => `<option value="${esc(v)}">${v === "LIVE" ? "LIVE Exits" : esc(v)}</option>`)
+        .join("");
+    }
+    varSel.value = f.variant || "LIVE";
 
     // Sync Checkpoint dropdown options
     const cpSel = $("f-checkpoint");

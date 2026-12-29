@@ -64,15 +64,9 @@ def compute_max_dd_pcts(
     daily_loss_cap_rs: Optional[float] = None,
     equity_rs: Optional[float] = None,
 ) -> Dict[str, float]:
-    """Splits drawdown percentages cleanly into daily-loss-cap vs account-equity
-    denominators.
-    """
-    cap = (
-        float(cfg.compute_account_max_daily_loss_rs())
-        if daily_loss_cap_rs is None
-        else float(daily_loss_cap_rs)
-    )
+    """Computes drawdown percentage against account equity (paper data-collection mode has no daily loss cap)."""
     eq = float(cfg.ACCOUNT_CAPITAL_RS) if equity_rs is None else float(equity_rs)
+    cap = eq if daily_loss_cap_rs is None else float(daily_loss_cap_rs)
     dd = max(0.0, float(max_dd_inr))
     return {
         "max_dd_pct_of_cap": round((dd / max(1.0, cap)) * 100.0, 2),
@@ -355,14 +349,11 @@ _LANE_DISPLAY = {
 }
 
 FILTER_DISPLAY: Dict[str, str] = {
-    "EVAPORATING_BID": "Thin Bid Book",
-    "OPT_BELOW_ATP": "Below Avg Price",
-    "LOW_PRE_ENTRY_DRIFT": "Low 5m Drift",
+    "EVAPORATING_BID": "Thin Bid Book (5-Tick Flow)",
     "EXHAUSTION_EXTENDED": "Extended / Exhausted",
     "IV_SPIKE_PRE5M": "Pre-Entry IV Spike",
     "COUNTER_NIFTY_WEAK_RS": "Counter-NIFTY Weak RS",
     "SPRD_TIGHT_SHADOW": "Tight Spread (1.0%)",
-    "OI_SHORT_COVERING": "Short-Covering OI Regime",
     "MCX_BOOK_FLOW_DEAD_BAND": "MCX Balanced Book Band",
     "MCX_OI_QUADRANT_HOSTILE": "MCX Hostile OI Quadrant",
 }
@@ -370,7 +361,13 @@ FILTER_DISPLAY: Dict[str, str] = {
 _VARIANT_LABELS = {
     "V0_BASELINE": "Current Active Exit",
     "V1_CLASSIC_3RUNG": "No Negative Shields (R0.3/R0.5 Off)",
-    "V2_INR_GEAR1_TRAIL": "Gear 1 Runner Trail (min 0.35R / ₹1,000, R3 3.5R)",
+    "V2_R_GEAR1_TRAIL": "Pure R-Trail 0.35R (R3 3.5R)",
+    "V3_R_TIGHT_TRAIL": "Tight Pure R-Trail 0.25R (R3 3.5R)",
+    "V4_MID_BE_055": "Live + Mid BE Shield (+0.55R → +0.05R)",
+    "V5_MID_LOCK_115": "Live + Mid Lock (+1.15R → +0.60R)",
+    "V6_MID_COMBO": "Live + Mid BE (0.55R) + Lock (1.15R)",
+    "V7_STRUCTURAL_R": "Unclamped Structural R-Ladder (Live SL)",
+    "V2_INR_GEAR1_TRAIL": "Gear 1 Pure R-Trail (0.35R → 0.25R at ≥2.5R MFE, R3 3.5R)",
     "V3_INR_GEAR2_STEP500": "Gear 2 Big-Winner Step (₹500 Ratchet ≥ ₹5k & 2R, R3 3.5R)",
 }
 
@@ -484,20 +481,16 @@ def generate_daily_quant_brief(
             f"- **Session Risk & Capture:** Peak intraday net "
             f"**{_fmt_inr_signed(peak_net)}**, max drawdown "
             f"**₹{float(ov['max_dd_inr']):,.0f}** "
-            f"({ov['max_dd_pct_of_cap']:.1f}% of daily cap), avg MFE capture "
+            f"({ov['max_dd_pct_of_equity']:.1f}% of equity), avg MFE capture "
             f"**{ov['avg_capture_pct']:.1f}%**, total net giveback "
             f"**₹{float(ov['total_giveback_inr']):,.0f}**."
         )
 
     if decisions:
         queued = sum(1 for d in decisions if d.get("status") == "SIGNAL_QUEUED")
-        drift_blk = sum(
-            1 for d in decisions if d.get("reason_code") == "LOW_PRE_ENTRY_DRIFT"
-        )
         lines.append(
             f"- **Decision Funnel:** **{len(decisions)}** bar evaluations → "
-            f"**{queued}** queued signals → **{n_day}** closed trades"
-            f" (low-drift blocks: {drift_blk})."
+            f"**{queued}** queued signals → **{n_day}** closed trades."
         )
 
     if n_day > 0:

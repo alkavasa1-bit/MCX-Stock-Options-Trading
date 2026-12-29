@@ -1,5 +1,5 @@
-"""Isolated Asyncio Supervisor for MCX Energy & NSE Top-10 Single-Stock Options (v4.7
-Paper + 3-Pillar Shadow Lab).
+"""Isolated Asyncio Supervisor for MCX Energy & NSE Single-Stock Options (v4.8
+Paper Data Collection — Fixed Lots, No Daily PnL Locks, Automatic Provenance).
 """
 
 from __future__ import annotations
@@ -43,9 +43,15 @@ from dashboard.analytics import (
 from dashboard.paper_dashboard import create_app
 from core.pricing import (
     book_price,
+    book_price_with_depth,
     compute_order_charges,
     effective_quote_max_age,
     upstox_order_quantity,
+)
+from core.provenance import (
+    assert_paper_only_mode,
+    provenance_fields,
+    write_session_manifest,
 )
 from execution import exits
 from execution.execution_engine import ExecutionEngine
@@ -247,6 +253,7 @@ class ExpansionDaemon:
     """
 
     def __init__(self, *, check_env_exists: bool = True) -> None:
+        assert_paper_only_mode()
         cfg.validate_config(check_env_exists=check_env_exists)
         cfg.CACHE_DIR.mkdir(parents=True, exist_ok=True)
         cfg.REPORTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -259,6 +266,7 @@ class ExpansionDaemon:
         self.broker_api = UpstoxBrokerAPI()
         self._brokerage_cache: Dict[Tuple[str, str, int, float], float] = {}
         self._brokerage_forbidden: bool = False
+        self._brokerage_backoff_until_mono: float = 0.0
         self.execution = ExecutionEngine(brokerage_fn=self._get_brokerage_charges)
         self.positions = PositionManager()
         self.shadow = ShadowEvaluator()
@@ -288,6 +296,7 @@ class ExpansionDaemon:
         ] = {}  # trade_id/shadow_id -> last 5m bucket evaluated
         self._bootstrap_day: Optional[str] = None
         self._bootstrap_needs_retry: bool = False
+        self._bootstrap_preopen_waiting: bool = False
         self._bootstrap_last_attempt_mono: float = 0.0
         self._bootstrap_retry_count: int = 0
         self._seeded_candle_cache_day: Optional[str] = None
@@ -320,7 +329,16 @@ class ExpansionDaemon:
             on_alert=self._emit_feed_alert,
             priority_keys_fn=self._priority_instrument_keys,
             on_market_info=self._on_ws_market_info,
+            on_keys_dropped=self._on_ws_keys_dropped,
         )
+
+    def _on_ws_keys_dropped(self, dropped_keys: List[str]) -> None:
+        """Keeps daemon._subscribed_keys synced when WS sheds keys at MAX_WS_SUBSCRIPTIONS."""
+        if not dropped_keys:
+            return
+        with self._state_lock:
+            for k in dropped_keys:
+                self._subscribed_keys.discard(k)
 
     @staticmethod
     def _emit_feed_alert(title: str, msg: str, lvl: str) -> None:
@@ -497,8 +515,7 @@ class ExpansionDaemon:
         payload = {
             "date": day,
             "generated_at": dt.isoformat(),
-            "strategy_version": cfg.STRATEGY_VERSION,
-            "checkpoint": cfg.STRATEGY_CHECKPOINT,
+            **provenance_fields(),
             "performance": get_performance_summary(trades=closed),
             "shadow_ghosts": summarize_shadow_ghosts(cfg.REPORTS_DIR, exit_day=day),
         }
@@ -529,12 +546,8 @@ class ExpansionDaemon:
         ws_statuses = self._ws_exchange_statuses()
         with self._state_lock:
             cur = dict(self._broker_market_telemetry)
-            cur_status = dict(cur.get("status") or {"NSE": None, "MCX": None})
-            for exch in ("NSE", "MCX"):
-                if ws_statuses[exch] is not None:
-                    cur_status[exch] = ws_statuses[exch]
             cur["date"] = frame_ts.date().isoformat()
-            cur["status"] = cur_status
+            cur["status"] = dict(ws_statuses)
             cur["ws_segment_status"] = dict(segment_status)
             cur["last_checked_ts"] = frame_ts.isoformat()
             self._broker_market_telemetry = cur
@@ -607,19 +620,33 @@ class ExpansionDaemon:
         """
         if self._brokerage_forbidden or lots <= 0 or price <= 0:
             return None
+        now_m = time.monotonic()
+        if now_m < self._brokerage_backoff_until_mono:
+            return None
         qty = upstox_order_quantity(contract.exchange, int(lots), int(contract.lot_size))
         cache_key = (contract.instrument_key, side.upper(), qty, round(float(price), 2))
         cached = self._brokerage_cache.get(cache_key)
         if cached is not None:
             return cached
         try:
-            resp = self.broker_api.get_brokerage(
-                instrument_token=contract.instrument_key,
-                quantity=qty,
-                product="I",
-                transaction_type=side.upper(),
-                price=float(price),
-            )
+            try:
+                resp = self.broker_api.get_brokerage(
+                    instrument_token=contract.instrument_key,
+                    quantity=qty,
+                    product="I",
+                    transaction_type=side.upper(),
+                    price=float(price),
+                    max_attempts=1,
+                    timeout_sec=2.0,
+                )
+            except TypeError:
+                resp = self.broker_api.get_brokerage(
+                    instrument_token=contract.instrument_key,
+                    quantity=qty,
+                    product="I",
+                    transaction_type=side.upper(),
+                    price=float(price),
+                )
             data = resp.get("data", {}) if isinstance(resp, dict) else {}
             charges = data.get("charges", {}) if isinstance(data, dict) else {}
             total = charges.get("total") if isinstance(charges, dict) else None
@@ -635,8 +662,9 @@ class ExpansionDaemon:
                 "Upstox /v2/charges/brokerage returned HTTP 403; disabling live brokerage lookups for session"
             )
         except Exception as exc:
+            self._brokerage_backoff_until_mono = now_m + 60.0
             log.debug(
-                "Upstox brokerage lookup failed for %s: %s",
+                "Upstox brokerage lookup failed for %s (60s backoff): %s",
                 contract.instrument_key,
                 exc,
             )
@@ -678,12 +706,6 @@ class ExpansionDaemon:
             return "EIA blackout", 3
         if prof.exchange == "NSE_FO" and self.resolver.is_in_fo_ban(sym):
             return "F&O ban", 3
-        if prof.max_trades_per_symbol_day > 0 and sym_trades_today >= prof.max_trades_per_symbol_day:
-            return f"Daily cap ({sym_trades_today}/{prof.max_trades_per_symbol_day})", 3
-        cd_until = self.risk._symbol_cooldown_until.get(sym)
-        if cd_until is not None and now_ist < cd_until:
-            rem_min = max(1, int(((cd_until - now_ist).total_seconds() + 59) // 60))
-            return f"Cooldown ({rem_min}m)", 3
         if snap.bars_count < 15 or snap.atr14 <= 0:
             return "Warming up", 4
         max_vwap_atr = float(getattr(cfg, "MAX_ENTRY_VWAP_DIST_ATR", 2.25))
@@ -1150,7 +1172,6 @@ class ExpansionDaemon:
                     "has_open_pos": bool(open_pos is not None),
                     "open_pos_side": open_pos_side,
                     "trades_today": sym_trades_today,
-                    "max_trades_day": int(prof.max_trades_per_symbol_day),
                     "gate_proximity": gate_prox,
                     "status_priority": status_priority,
                     "is_armed": bool(gate_prox.startswith("Ready")),
@@ -1423,7 +1444,7 @@ class ExpansionDaemon:
         fetch_specs: List[tuple[str, str, str, int]],
     ) -> Dict[tuple[str, str, str, int], List[m.Bar]]:
         candle_cache: Dict[tuple[str, str, str, int], List[m.Bar]] = {}
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
             fut_map = {
                 pool.submit(_fetch_v3_candles, *spec): spec for spec in fetch_specs
             }
@@ -1548,7 +1569,6 @@ class ExpansionDaemon:
             self.md.ensure_series(pos.contract.instrument_key, 5)
             if pos.entry_ts.date() < today:
                 pos.pending_exit_reason = pos.pending_exit_reason or "EXIT_EOD"
-                self.risk.set_recovery_lane_paused(pos.lane.value, True)
                 self.positions.persist_open_positions()
         for shadow in self.shadow_lab.open_shadows.values():
             sub_keys.append(shadow.contract.instrument_key)
@@ -1586,22 +1606,6 @@ class ExpansionDaemon:
             mcx_entries,
             fetch_specs,
         ) = self._collect_bootstrap_targets(today, nse_open, mcx_open)
-        if self._seeded_candle_cache_day != today_iso:
-            self._seeded_candle_cache = {}
-            self._seeded_candle_cache_day = today_iso
-            self._bootstrap_retry_count = 0
-        missing_specs = [
-            spec for spec in fetch_specs if not self._seeded_candle_cache.get(spec)
-        ]
-        if missing_specs:
-            fresh_cache = self._fetch_candle_cache(missing_specs)
-            for spec, bars in fresh_cache.items():
-                if bars:
-                    self._seeded_candle_cache[spec] = bars
-        candle_cache = {
-            spec: self._seeded_candle_cache.get(spec, []) for spec in fetch_specs
-        }
-
         hm = clock.hhmm(now_ist)
 
         def _spec_exchange_open(spec: tuple[str, str, str, int]) -> bool:
@@ -1609,6 +1613,24 @@ class ExpansionDaemon:
             if ikey.startswith("MCX_"):
                 return hm >= 900
             return hm >= 915
+
+        if self._seeded_candle_cache_day != today_iso:
+            self._seeded_candle_cache = {}
+            self._seeded_candle_cache_day = today_iso
+            self._bootstrap_retry_count = 0
+        missing_specs = [
+            spec for spec in fetch_specs if not self._seeded_candle_cache.get(spec)
+        ]
+        fresh_cache: Dict[tuple[str, str, str, int], List[m.Bar]] = {}
+        if missing_specs:
+            fresh_cache = self._fetch_candle_cache(missing_specs)
+            for spec, bars in fresh_cache.items():
+                if bars and (spec[1] == "days" or _spec_exchange_open(spec)):
+                    self._seeded_candle_cache[spec] = bars
+        candle_cache = {
+            spec: (fresh_cache.get(spec) or self._seeded_candle_cache.get(spec, []))
+            for spec in fetch_specs
+        }
 
         required_specs = [spec for spec in fetch_specs if _spec_exchange_open(spec)]
         seeded_series = sum(1 for bars in candle_cache.values() if bars)
@@ -1635,9 +1657,15 @@ class ExpansionDaemon:
             if bootstrap_complete:
                 self._bootstrap_day = today_iso
                 self._bootstrap_needs_retry = False
+                self._bootstrap_preopen_waiting = False
+                self._bootstrap_retry_count = 0
+            elif not all_exchanges_ready:
+                self._bootstrap_needs_retry = True
+                self._bootstrap_preopen_waiting = True
                 self._bootstrap_retry_count = 0
             else:
                 self._bootstrap_needs_retry = True
+                self._bootstrap_preopen_waiting = False
                 self._bootstrap_retry_count += 1
             self._underlying_map = new_underlying_map
             self._symbol_to_ukey = new_symbol_to_ukey
@@ -1770,11 +1798,6 @@ class ExpansionDaemon:
         )
         self._last_5m_eval_bucket.pop(trade_id, None)
         self.risk.record_closed_trade(closed, profile)
-        if not any(
-            p.lane == closed.lane and p.entry_ts.date() < now.date()
-            for p in self.positions.open_positions.values()
-        ):
-            self.risk.set_recovery_lane_paused(closed.lane.value, False)
         self.shadow.evaluate_closed_trade(closed, track_open=True)
         if self._dashboard_notify is not None:
             try:
@@ -2149,40 +2172,31 @@ class ExpansionDaemon:
                 )
             )
             return False
+        # Paper data-collection policy: preserve exact fixed lots, never downgrade or
+        # abort on thin depth; fill shortfall at worst valid ask level and stamp telemetry.
         eff_lots = max(1, int(lots))
         opt_max_age = effective_quote_max_age(q, is_exit=False)
+        thin_depth_fill = False
+        depth_coverage_pct = 100.0
         if q.is_fresh(now, opt_max_age):
-            while (
-                eff_lots > 1
-                and book_price(q, sig.contract, m.OrderSide.BUY, eff_lots) is None
-            ):
-                eff_lots -= 1
-        if eff_lots < lots:
-            eff_units = eff_lots * sig.contract.lot_size
-            eff_risk_rs = sig.opt_risk_pts * eff_units
-            est_px = q.ask if q.ask > 0 else sig.signal_ask
-            eff_rt_chg = (
-                compute_order_charges(prof.exchange, "BUY", eff_units, est_px)["total"]
-                + compute_order_charges(prof.exchange, "SELL", eff_units, est_px)["total"]
+            _, thin_depth_fill, depth_coverage_pct = book_price_with_depth(
+                q,
+                sig.contract,
+                m.OrderSide.BUY,
+                eff_lots,
+                is_exit=False,
+                allow_thin_fill=True,
+                lane=sig.lane.value,
+                opt_risk_pts=sig.opt_risk_pts,
             )
-            if eff_risk_rs > 0 and eff_rt_chg > 0.20 * eff_risk_rs:
-                self.strategy._emit(
-                    m.DecisionEvent(
-                        now,
-                        sig.lane,
-                        sig.symbol,
-                        sig.bar_ts,
-                        m.DecisionStatus.INVALIDATED_PRE_EXEC,
-                        "DOWNSIZE_FEE_DRAG",
-                        detail=(
-                            f"{sig.contract.trading_symbol} {lots}->{eff_lots} " 
-                            f"risk={eff_risk_rs:.0f} chg={eff_rt_chg:.0f}"
-                        ),
-                        signal_id=sig.signal_id,
-                        shadow_tags=sig.shadow_tags,
-                    )
-                )
-                return False
+        entry_snap: Optional[Dict[str, Any]] = None
+        if isinstance(sig.entry_telemetry, dict):
+            snap_raw = sig.entry_telemetry.get("entry_params_snapshot")
+            if isinstance(snap_raw, dict):
+                entry_snap = dict(snap_raw)
+                entry_snap["thin_depth_fill"] = bool(thin_depth_fill)
+                entry_snap["depth_coverage_pct"] = round(float(depth_coverage_pct), 2)
+                sig.entry_telemetry["entry_params_snapshot"] = entry_snap
         fill = self.execution.submit_paper_order(
             lane=sig.lane,
             profile=prof,
@@ -2192,6 +2206,9 @@ class ExpansionDaemon:
             lots=eff_lots,
             quote=q,
             now=now,
+            allow_thin_fill=True,
+            opt_risk_pts=sig.opt_risk_pts,
+            entry_params_snapshot=entry_snap,
         )
         if not fill.filled_lots:
             self.strategy._emit(
@@ -2211,9 +2228,11 @@ class ExpansionDaemon:
                 )
             )
             return False
-        extra_tel: Dict[str, Any] = {"fill_mode": fill_mode}
-        if eff_lots < lots:
-            extra_tel["downsized_from_lots"] = int(lots)
+        extra_tel: Dict[str, Any] = {
+            "fill_mode": fill_mode,
+            "thin_depth_fill": bool(thin_depth_fill),
+            "depth_coverage_pct": round(float(depth_coverage_pct), 2),
+        }
         self.positions.open_position(sig, fill, extra_telemetry=extra_tel)
         self.md.ensure_series(sig.contract.instrument_key, 5)
         if sig.contract.instrument_key not in self._subscribed_keys:
@@ -2314,6 +2333,13 @@ class ExpansionDaemon:
                             getattr(self, "dropped_stale_ticks", 0) + 1
                         )
                         continue
+                    # Drop NSE_EQ ticks during 15:30-15:45 CAS while keeping NSE_FO
+                    # open for option exits and 5m bars until 15:45.
+                    if (
+                        quote.instrument_key.startswith("NSE_EQ|")
+                        and not clock.is_exchange_market_open("NSE_EQ", now)
+                    ):
+                        continue
                     closed_bars = self.md.on_tick(quote)
                     self._manage_open_positions_on_tick(quote, now)
                     self._manage_shadow_positions_on_tick(quote, now)
@@ -2354,13 +2380,17 @@ class ExpansionDaemon:
             and not should_auto_shutdown(now)
         )
         if need_bootstrap and self._bootstrap_needs_retry:
-            # Exponential backoff: 30s -> 60s -> 120s -> 240s -> 300s cap
-            exp_idx = max(0, min(self._bootstrap_retry_count - 1, 4))
-            retry_cooldown = min(300.0, 30.0 * (2**exp_idx))
-            if not self.feed.connected or hm < 900:
-                retry_cooldown = max(60.0, retry_cooldown)
-            if (time.monotonic() - self._bootstrap_last_attempt_mono) < retry_cooldown:
-                return
+            if self._bootstrap_preopen_waiting and hm >= 915:
+                self._bootstrap_preopen_waiting = False
+                self._bootstrap_retry_count = 0
+            else:
+                # Exponential backoff: 30s -> 60s -> 120s -> 240s -> 300s cap
+                exp_idx = max(0, min(self._bootstrap_retry_count - 1, 4))
+                retry_cooldown = min(300.0, 30.0 * (2**exp_idx))
+                if not self.feed.connected or hm < 900:
+                    retry_cooldown = max(60.0, retry_cooldown)
+                if (time.monotonic() - self._bootstrap_last_attempt_mono) < retry_cooldown:
+                    return
         if not need_bootstrap:
             return
         try:
@@ -2369,6 +2399,10 @@ class ExpansionDaemon:
             log.warning("Holiday refresh warning: %s", exc)
         if not is_trading_day(now, self.resolver):
             return
+        try:
+            write_session_manifest(cfg.REPORTS_DIR, now=now)
+        except Exception as exc:
+            log.warning("Rollover session manifest warning: %s", exc)
         try:
             backfilled = ensure_latest_quant_brief(
                 cfg.REPORTS_DIR, today_iso=today_iso, now=now
@@ -2404,7 +2438,11 @@ class ExpansionDaemon:
         for tid, pos in list(self.positions.open_positions.items()):
             rsn = pos.pending_exit_reason or self.positions.check_clock_exit(tid, now)
             if rsn:
-                self._execute_exit(tid, rsn, now)
+                expired_prior = (
+                    pos.entry_ts.date() < now.date()
+                    and pos.contract.expiry < now.date()
+                )
+                self._execute_exit(tid, rsn, now, force_mark=expired_prior)
         self.shadow_lab.check_clock_exits(self.md, now)
         self.shadow.check_clock_exits(self.md, now)
 
@@ -2594,6 +2632,10 @@ class ExpansionDaemon:
         with self._state_lock:
             self.positions.load_open_positions()
             self._restore_risk_from_trades_ledger(now.date().isoformat())
+        try:
+            write_session_manifest(cfg.REPORTS_DIR, now=now)
+        except Exception as exc:
+            log.warning("Startup session manifest warning: %s", exc)
         try:
             backfilled = ensure_latest_quant_brief(
                 cfg.REPORTS_DIR, today_iso=now.date().isoformat(), now=now

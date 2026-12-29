@@ -7,11 +7,13 @@ market data. Zero live order, margin, or funds endpoints.
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import logging
 import os
+import threading
 import time
-from typing import Any, Callable, Dict, Iterable, Optional
+from typing import Any, Callable, Deque, Dict, Iterable, Optional
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -47,6 +49,30 @@ class BrokerForbiddenError(RuntimeError):
         super().__init__(message)
         self.status_code = int(status_code)
 
+
+class _RestRateLimiter:
+    """Shared thread-safe token bucket capping broker REST calls at <= 8 req/sec."""
+
+    def __init__(self, *, max_per_sec: int = 8) -> None:
+        self._max_per_sec = max(1, int(max_per_sec))
+        self._lock = threading.Lock()
+        self._ts: Deque[float] = deque()
+
+    def acquire(self, sleep_fn: Callable[[float], None] = time.sleep) -> None:
+        while True:
+            sleep_for = 0.0
+            with self._lock:
+                now = time.monotonic()
+                while self._ts and (now - self._ts[0]) >= 1.0:
+                    self._ts.popleft()
+                if len(self._ts) < self._max_per_sec:
+                    self._ts.append(now)
+                    return
+                sleep_for = max(0.02, 1.0 - (now - self._ts[0]))
+            sleep_fn(sleep_for)
+
+
+_BROKER_REST_LIMITER = _RestRateLimiter(max_per_sec=8)
 
 
 def retry_live_zero_fallback(
@@ -127,7 +153,9 @@ class UpstoxBrokerAPI:
         *,
         method: str = "GET",
         payload: Optional[Dict[str, Any]] = None,
+        timeout_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
+        _BROKER_REST_LIMITER.acquire(sleep_fn=self._sleep_fn)
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         req = https_request(
             url,
@@ -135,10 +163,11 @@ class UpstoxBrokerAPI:
             headers=self._headers(json_body=payload is not None),
             method=method,
         )
+        eff_timeout = self._timeout_sec if timeout_sec is None else float(timeout_sec)
         try:
             if self._http_opener is not None:
-                return self._http_opener(req, self._timeout_sec)
-            with https_urlopen(req, timeout=self._timeout_sec) as resp:
+                return self._http_opener(req, eff_timeout)
+            with https_urlopen(req, timeout=eff_timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             try:
@@ -159,6 +188,8 @@ class UpstoxBrokerAPI:
         product: str = "I",
         transaction_type: str = "BUY",
         price: float,
+        max_attempts: Optional[int] = None,
+        timeout_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Queries GET /v2/charges/brokerage for official Upstox brokerage & statutory
         charges with strict 2-second zero-fallback retry.
@@ -183,11 +214,12 @@ class UpstoxBrokerAPI:
                 "price": round(float(price), 4),
             },
         )
+        attempts = self._max_retries if max_attempts is None else int(max_attempts)
 
         return retry_live_zero_fallback(
-            lambda: self._request_json(url, method="GET"),
+            lambda: self._request_json(url, method="GET", timeout_sec=timeout_sec),
             retry_delay_sec=self._retry_delay_sec,
-            max_attempts=self._max_retries,
+            max_attempts=attempts,
             sleep_fn=self._sleep_fn,
         )
 
@@ -209,7 +241,13 @@ class UpstoxBrokerAPI:
         )
         return self._request_json(self._build_url(path), method="GET")
 
-    def get_option_greek(self, instrument_keys: Iterable[str]) -> Dict[str, Any]:
+    def get_option_greek(
+        self,
+        instrument_keys: Iterable[str],
+        *,
+        max_attempts: Optional[int] = None,
+        timeout_sec: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """Queries GET /v3/market-quote/option-greek with strict 2-second zero-fallback
         retry.
         """
@@ -217,9 +255,10 @@ class UpstoxBrokerAPI:
         if not keys:
             raise ValueError("instrument_keys must be non-empty")
         url = self._build_url(PATH_V3_OPTION_GREEK, {"instrument_key": ",".join(keys)})
+        attempts = self._max_retries if max_attempts is None else int(max_attempts)
         return retry_live_zero_fallback(
-            lambda: self._request_json(url, method="GET"),
+            lambda: self._request_json(url, method="GET", timeout_sec=timeout_sec),
             retry_delay_sec=self._retry_delay_sec,
-            max_attempts=self._max_retries,
+            max_attempts=attempts,
             sleep_fn=self._sleep_fn,
         )

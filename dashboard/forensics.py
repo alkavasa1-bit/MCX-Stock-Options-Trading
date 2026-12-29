@@ -21,12 +21,30 @@ from core import config as cfg
 from dashboard.analytics import FILTER_DISPLAY, compute_trade_giveback
 
 SAMPLE_GATE = 30
-SHADOW_VARIANT_KEYS = (
-    "V0_BASELINE",
-    "V1_CLASSIC_3RUNG",
-    "V2_INR_GEAR1_TRAIL",
-    "V3_INR_GEAR2_STEP500",
-)
+SHADOW_VARIANT_KEYS: Tuple[str, ...] = tuple(cfg.SHADOW_VARIANTS.keys())
+
+
+def _resolve_variant_keys(
+    shadow_rows: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[str, ...]:
+    """Returns active SSOT variants from trading_params plus any legacy variant keys
+    present in loaded shadow_trades.jsonl so historical regimes remain inspectable.
+    """
+    ordered: List[str] = list(cfg.SHADOW_VARIANTS.keys())
+    seen = set(ordered)
+    if shadow_rows:
+        legacy: List[str] = []
+        for s in shadow_rows:
+            vmap = s.get("variants")
+            if not isinstance(vmap, dict):
+                continue
+            for vk in vmap.keys():
+                k = str(vk).strip()
+                if k and k not in seen:
+                    seen.add(k)
+                    legacy.append(k)
+        ordered.extend(sorted(legacy))
+    return tuple(ordered)
 _INVALID_SHADOW_EXIT_REASONS = frozenset(
     {"MARK_AT_BASE_EXIT", "NO_TICK_TRAIL", "TRACKING_POST_EXIT", ""}
 )
@@ -393,7 +411,9 @@ def _normalize_trades(
     raw_trades: List[Dict[str, Any]],
     shadow_by_id: Dict[str, Dict[str, Any]],
     variant: str,
+    variant_keys: Optional[Tuple[str, ...]] = None,
 ) -> List[Dict[str, Any]]:
+    eff_vkeys = variant_keys if variant_keys is not None else _resolve_variant_keys()
     norm: List[Dict[str, Any]] = []
     for t in raw_trades:
         tid = str(t.get("trade_id") or "")
@@ -428,7 +448,7 @@ def _normalize_trades(
             exit_reason = actual_exit_reason
 
         best_sh_net: Optional[float] = None
-        for vk in SHADOW_VARIANT_KEYS:
+        for vk in eff_vkeys:
             vd = variants.get(vk)
             if not isinstance(vd, dict) or not _is_valid_shadow_variant(vd):
                 continue
@@ -606,10 +626,14 @@ def _build_heatmap(
     }
 
 
-def _build_shadow_bakeoff(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """5-row paired side-by-side comparison: LIVE vs 4 shadow exit variants."""
+def _build_shadow_bakeoff(
+    rows: List[Dict[str, Any]],
+    variant_keys: Optional[Tuple[str, ...]] = None,
+) -> List[Dict[str, Any]]:
+    """Paired side-by-side comparison: LIVE vs active (and any legacy) shadow exit variants."""
     if not rows:
         return []
+    eff_vkeys = variant_keys if variant_keys is not None else _resolve_variant_keys()
 
     def _stats_for_series(
         pairs: List[Tuple[str, float, float, float]]
@@ -670,7 +694,7 @@ def _build_shadow_bakeoff(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         }
     )
 
-    for vk in SHADOW_VARIANT_KEYS:
+    for vk in eff_vkeys:
         pairs: List[Tuple[str, float, float, float]] = []
         day_v: Dict[str, float] = defaultdict(float)
         day_l: Dict[str, float] = defaultdict(float)
@@ -1250,11 +1274,12 @@ def build_forensics_payload(
     shadow_by_id = {
         str(s.get("trade_id") or ""): s for s in raw_shadows if s.get("trade_id")
     }
+    variant_keys = _resolve_variant_keys(raw_shadows)
     scope_u = (scope or "all").strip().lower()
     lane_u = (lane or "ALL").strip().upper()
     sym_u = (symbol or "ALL").strip().upper()
     variant_u = (variant or "LIVE").strip().upper()
-    if variant_u != "LIVE" and variant_u not in SHADOW_VARIANT_KEYS:
+    if variant_u != "LIVE" and variant_u not in variant_keys:
         variant_u = "LIVE"
     cp_sel = (checkpoint or "ALL").strip()
     bucket_u = "30m" if (bucket or "").strip().lower() in ("30m", "hourly", "hour") else "session"
@@ -1274,7 +1299,9 @@ def build_forensics_payload(
     elif scope_u == "7d":
         scope_dates = ((today - timedelta(days=6)).isoformat(), today_iso)
 
-    all_norm = _normalize_trades(raw_trades, shadow_by_id, variant_u)
+    all_norm = _normalize_trades(
+        raw_trades, shadow_by_id, variant_u, variant_keys=variant_keys
+    )
 
     # Scope + Lane pool drives available instruments
     lane_pool = [
@@ -1387,7 +1414,7 @@ def build_forensics_payload(
 
     # Shadow exit variant totals & 5-row bake-off on active filtered trades
     shadow_variant_totals: Dict[str, float] = {}
-    for vk in SHADOW_VARIANT_KEYS:
+    for vk in variant_keys:
         vals = []
         for r in filtered:
             variants_map = r["_variants"]
@@ -1400,7 +1427,7 @@ def build_forensics_payload(
         if vals:
             shadow_variant_totals[vk] = sum(vals)
 
-    shadow_bakeoff = _build_shadow_bakeoff(filtered)
+    shadow_bakeoff = _build_shadow_bakeoff(filtered, variant_keys=variant_keys)
 
     n = overall["n"]
     avg_chg = overall["charges"] / n if n else 0.0
@@ -1552,7 +1579,7 @@ def build_forensics_payload(
         "checkpoint": cp_sel,
         "bucket": bucket_u,
         "checkpoints": checkpoints_list,
-        "variants": ["LIVE", *SHADOW_VARIANT_KEYS],
+        "variants": ["LIVE", *variant_keys],
         "total_trades": n,
         "baseline_trades": len(baseline_rows),
         "active_checkpoint": cfg.STRATEGY_CHECKPOINT,

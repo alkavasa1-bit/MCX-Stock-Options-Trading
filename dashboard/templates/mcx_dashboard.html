@@ -241,10 +241,9 @@
           </select>
           <select id="f-variant" class="f-select" title="Execution / Shadow Exit Variant">
             <option value="LIVE">LIVE Exits</option>
-            <option value="V0_BASELINE">V0 Baseline</option>
-            <option value="V1_CLASSIC_3RUNG">V1 Classic 3-Rung</option>
-            <option value="V2_INR_GEAR1_TRAIL">V2 Gear1 Trail</option>
-            <option value="V3_INR_GEAR2_STEP500">V3 Gear2 Step500</option>
+            {% for vk in shadow_variants %}
+            <option value="{{ vk }}">{{ vk }}</option>
+            {% endfor %}
           </select>
           <select id="f-checkpoint" class="f-select" title="Filter by Checkpoint Regime">
             <option value="ALL">All Checkpoints</option>

@@ -16,6 +16,7 @@ from core import config as cfg
 from core.io_utils import append_jsonl_locked, atomic_write_json, read_jsonl
 from core import models as m
 from core.pricing import compute_opt_risk_pts, compute_order_charges, round_to_tick
+from core.provenance import provenance_fields
 from execution import exits
 
 log = logging.getLogger("expansion.position_manager")
@@ -245,12 +246,18 @@ class PositionManager:
         ):
             prof = cfg.PROFILES[sig.profile_key]
             u_sl_dist = abs(sig.underlying_price - sig.underlying_sl)
+            orig_struct_pts = float(telem.get("structural_risk_pts") or 0.0)
+            struct_u_sl_dist = (
+                orig_struct_pts / sig.delta_used
+                if orig_struct_pts > 0.0
+                else u_sl_dist
+            )
             eff_opt_risk_pts = compute_opt_risk_pts(
                 prof,
                 sig.contract.tick_size,
                 fill.fill_price,
                 sig.delta_used,
-                u_sl_dist,
+                struct_u_sl_dist,
             )
             min_opt_pct = float(
                 getattr(prof, "min_opt_risk_pct", cfg.MIN_OPT_RISK_PCT)
@@ -259,7 +266,11 @@ class PositionManager:
                 4.0 * sig.contract.tick_size, min_opt_pct * fill.fill_price
             )
             max_opt_risk = prof.max_opt_risk_pct * fill.fill_price
-            raw_struct = sig.delta_used * u_sl_dist
+            raw_struct = (
+                orig_struct_pts
+                if orig_struct_pts > 0.0
+                else (sig.delta_used * u_sl_dist)
+            )
             clamp_mode = (
                 "FLOOR"
                 if raw_struct < min_opt_risk
@@ -543,8 +554,8 @@ class PositionManager:
         holding_trend: bool = False,
         u_ofi_z: Optional[float] = None,
     ) -> Optional[str]:
-        """Advances 5m bar-held counter and evaluates MCX shadow exit diagnostics."""
-        del holding_trend, u_ofi_z
+        """Advances 5m bar-held counter, evaluates MCX shadow diagnostics, and fires live EXIT_DEAD_TRADE."""
+        del u_ofi_z
         pos = self.open_positions.get(trade_id)
         if pos is None:
             return None
@@ -556,6 +567,19 @@ class PositionManager:
             exits.evaluate_mcx_shadow_exits(
                 pos, live_bid, now or clock.now_ist(), live_iv=live_iv
             )
+
+        dead_max_bars = int(getattr(cfg, "DEAD_TRADE_MAX_BARS", 6))
+        stag_bars = int(getattr(cfg, "STAGNATION_BARS_SINCE_PEAK", 4))
+        dead_max_peak_r = float(getattr(cfg, "DEAD_TRADE_MAX_PEAK_R", 0.35))
+        if (
+            not exits.is_profit_locked(pos)
+            and not holding_trend
+            and pos.bars_held >= dead_max_bars
+            and pos.bars_since_peak >= stag_bars
+            and pos.mfe_r < dead_max_peak_r
+        ):
+            self.persist_open_positions()
+            return "EXIT_DEAD_TRADE"
 
         self.persist_open_positions()
         return None
@@ -607,6 +631,7 @@ class PositionManager:
         if pos.opt_risk_pts > 0 and exit_fill.fill_price > 0:
             fill_r = (exit_fill.fill_price - pos.entry_fill) / pos.opt_risk_pts
             pos.mae_r = min(pos.mae_r, fill_r)
+            pos.mfe_r = max(pos.mfe_r, fill_r)
 
         telem = dict(pos.entry_telemetry)
         if exit_top5_bid_qty is not None and int(exit_top5_bid_qty) > 0:
@@ -689,10 +714,13 @@ class PositionManager:
                         "actual_net_r": net_r,
                         "mfe_r": round(pos.mfe_r, 4),
                         "rules": cf_summary,
-                        "strategy_version": cfg.STRATEGY_VERSION,
-                        "checkpoint": cfg.STRATEGY_CHECKPOINT,
+                        **provenance_fields(),
                     },
                 )
+
+        if exit_fill.exit_reason == "EXIT_RUNG3_TARGET":
+            pos.active_rung = max(pos.active_rung, 3)
+            pos.exit_stage = "RUNG_3"
 
         closed = m.ClosedTrade(
             trade_id=pos.trade_id,
@@ -832,7 +860,8 @@ class PositionManager:
             "setup_reason": t.setup_reason,
             "shadow_tags": list(t.shadow_tags),
             "entry_telemetry": dict(t.entry_telemetry),
-            "strategy_version": cfg.STRATEGY_VERSION,
-            "checkpoint": cfg.STRATEGY_CHECKPOINT,
+            **provenance_fields(
+                entry_params_snapshot=t.entry_telemetry.get("entry_params_snapshot")
+            ),
         }
         append_jsonl_locked(self._trades_file, rec)

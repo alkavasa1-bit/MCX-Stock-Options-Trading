@@ -30,6 +30,7 @@ from core.pricing import (
     round_to_tick,
     shadow_entry_price,
 )
+from core.provenance import provenance_fields
 from execution import exits
 from feed.market_data import MarketDataStore
 
@@ -79,6 +80,8 @@ class ShadowPosition:
     detail: str = ""
     pending_exit_reason: str = ""
     last_5m_eval_bucket_iso: str = ""
+    bar_ts_iso: str = ""
+    setup_reason: str = ""
 
     @property
     def tick_size(self) -> float:
@@ -132,6 +135,8 @@ class ShadowStrategyLab:
                 rec.pop("ofi_shield_armed", None)
                 rec.setdefault("bars_since_peak", 0)
                 rec.setdefault("last_5m_eval_bucket_iso", "")
+                rec.setdefault("bar_ts_iso", "")
+                rec.setdefault("setup_reason", "")
                 sp = ShadowPosition(**rec)
                 self.open_shadows[sp.shadow_id] = sp
             except Exception as exc:
@@ -201,6 +206,8 @@ class ShadowStrategyLab:
         now: datetime,
         detail: str = "",
         fallback_delta: Optional[float] = None,
+        bar_ts: Optional[datetime] = None,
+        setup_reason: str = "",
     ) -> Optional[ShadowPosition]:
         self._roll_day(now.date())
         profile = cfg.PROFILES[profile_key]
@@ -262,6 +269,8 @@ class ShadowStrategyLab:
             entry_iv=float(quote.iv) if quote.iv else None,
             entry_vega=float(quote.vega) if quote.vega is not None else None,
             detail=detail,
+            bar_ts_iso=bar_ts.isoformat() if bar_ts is not None else "",
+            setup_reason=str(setup_reason or ""),
         )
         self.open_shadows[sid] = pos
         self._daily_counts[(tag, symbol)] = self._daily_counts.get((tag, symbol), 0) + 1
@@ -282,6 +291,7 @@ class ShadowStrategyLab:
         now: datetime,
         *,
         fallback_delta: Optional[float] = None,
+        setup_reason: str = "",
     ) -> Optional[ShadowPosition]:
         """Pillar B: Tracks a live-tick Ghost trade whenever a primary setup is blocked
         by a LIVE filter or risk gate.
@@ -305,6 +315,8 @@ class ShadowStrategyLab:
             now=now,
             detail=f"Blocked by {filter_reason}",
             fallback_delta=fallback_delta,
+            bar_ts=bar_ts,
+            setup_reason=setup_reason,
         )
         if pos is not None:
             self._seen_signals.add(dedupe_key)
@@ -349,6 +361,8 @@ class ShadowStrategyLab:
             "opt_risk_pts": pos.opt_risk_pts,
             "exit_reason": exit_reason,
             "exit_stage": pos.exit_stage,
+            "setup_reason": pos.setup_reason,
+            "bar_ts": pos.bar_ts_iso,
             "gross_pnl_inr": gross,
             "charges_inr": total_chg,
             "net_pnl_inr": net,
@@ -357,8 +371,7 @@ class ShadowStrategyLab:
             "mae_r": round(pos.mae_r, 4),
             "bars_held": pos.bars_held,
             "detail": pos.detail,
-            "strategy_version": cfg.STRATEGY_VERSION,
-            "checkpoint": cfg.STRATEGY_CHECKPOINT,
+            **provenance_fields(),
         }
         if exit_mark_source:
             rec["exit_mark_source"] = exit_mark_source
@@ -508,6 +521,9 @@ class ShadowStrategyLab:
             target_bid=live_bid,
         )
         if floor_exit is not None:
+            if floor_exit == "EXIT_RUNG3_TARGET":
+                pos.active_rung = max(pos.active_rung, 3)
+                pos.exit_stage = "RUNG_3"
             return self._close_shadow(sid, live_bid, floor_exit, now)
 
         stop_exit = self._check_shadow_stop_breach(
@@ -624,10 +640,13 @@ class ShadowStrategyLab:
         holding_trend: bool = False,
         u_ofi_z: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
-        del now, live_iv, holding_trend, u_ofi_z
+        del live_iv, u_ofi_z
         closed_recs: List[Dict[str, Any]] = []
         if live_bid < 0:
             return closed_recs
+        dead_max_bars = int(getattr(cfg, "DEAD_TRADE_MAX_BARS", 6))
+        stag_bars = int(getattr(cfg, "STAGNATION_BARS_SINCE_PEAK", 4))
+        dead_max_peak_r = float(getattr(cfg, "DEAD_TRADE_MAX_PEAK_R", 0.35))
         for sid, pos in list(self.open_shadows.items()):
             if shadow_id is not None and sid != shadow_id:
                 continue
@@ -635,6 +654,18 @@ class ShadowStrategyLab:
                 continue
             pos.bars_held += 1
             pos.bars_since_peak += 1
+            if (
+                live_bid > 0
+                and not exits.is_profit_locked(pos)
+                and not holding_trend
+                and pos.bars_held >= dead_max_bars
+                and pos.bars_since_peak >= stag_bars
+                and pos.mfe_r < dead_max_peak_r
+            ):
+                closed_recs.append(
+                    self._close_shadow(sid, live_bid, "EXIT_DEAD_TRADE", now)
+                )
+                continue
             if sid in self.open_shadows:
                 self.persist_state()
         return closed_recs

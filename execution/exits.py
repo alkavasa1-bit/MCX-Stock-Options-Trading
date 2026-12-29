@@ -224,33 +224,21 @@ def evaluate_classic_three_rung(
                 new_sl = cand1
             new_rung = 1
 
-    # Rung 2: Runner lock + optional INR-capped continuous Gear-1 trail
+    # Rung 2: Runner lock + pure R-multiple Gear-1 trail (0.35R, stepping to 0.25R at >= 2.5R MFE)
     if mfe_r >= profile.rung2_arm_r:
         lock2 = max(be_buf_pts, profile.rung2_floor_r * opt_risk_pts)
         if peak_bid >= entry_fill + lock2 + tick_size:
             cand2 = round_to_tick(entry_fill + lock2, tick_size)
             if trail_r > 0.0:
-                trail_dist = trail_r * opt_risk_pts
-                trail_max_inr = float(
-                    getattr(profile, "post_rung2_trail_max_inr", 0.0) or 0.0
-                )
-                if trail_max_inr > 0.0 and units > 0:
-                    trail_dist = min(trail_dist, trail_max_inr / float(units))
+                tight_mfe = float(getattr(cfg, "POST_RUNG2_TRAIL_TIGHT_MFE_R", 2.50))
+                tight_r = float(getattr(cfg, "POST_RUNG2_TRAIL_TIGHT_R", 0.25))
+                eff_trail_r = min(trail_r, tight_r) if mfe_r >= tight_mfe else trail_r
+                trail_dist = eff_trail_r * opt_risk_pts
                 trail_cand = round_to_tick(peak_bid - trail_dist, tick_size)
                 cand2 = max(cand2, trail_cand)
             if cand2 > new_sl:
                 new_sl = cand2
             new_rung = max(new_rung, 2)
-
-    # Rung 3: Optional 1-tick full-size executable target
-    r3_target = float(getattr(profile, "rung3_target_r", 0.0) or 0.0)
-    if r3_target > 0.0:
-        tgt_check = live_bid if target_bid is None else float(target_bid)
-        rung3_px = round_down_to_tick(
-            entry_fill + r3_target * opt_risk_pts, tick_size
-        )
-        if tgt_check > 0.0 and tgt_check >= rung3_px:
-            return "RUNG_3", new_sl, 3, "EXIT_RUNG3_TARGET"
 
     if new_rung >= 2:
         stage = "RUNG_2"
@@ -260,6 +248,19 @@ def evaluate_classic_three_rung(
         stage = "RUNG_03"
     else:
         stage = "OPEN_RISK"
+
+    # Rung 3: Optional 1-tick full-size executable target (do not promote active_rung
+    # to 3 until the closing fill completes, so an unfilled touch never mislabels a
+    # subsequent R2 floor stop as EXIT_RUNG3_FLOOR).
+    r3_target = float(getattr(profile, "rung3_target_r", 0.0) or 0.0)
+    if r3_target > 0.0:
+        tgt_check = live_bid if target_bid is None else float(target_bid)
+        rung3_px = round_down_to_tick(
+            entry_fill + r3_target * opt_risk_pts, tick_size
+        )
+        if tgt_check > 0.0 and tgt_check >= rung3_px:
+            return stage, new_sl, new_rung, "EXIT_RUNG3_TARGET"
+
     return stage, new_sl, new_rung, None
 
 

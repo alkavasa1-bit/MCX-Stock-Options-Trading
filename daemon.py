@@ -748,7 +748,7 @@ class ExpansionDaemon:
         min_vol = float(getattr(prof, "min_vol_ratio", 0.60))
         if snap.vol_ratio < min_vol:
             return f"Low vol ({snap.vol_ratio:.2f}x)", 2
-        if snap.adx14 < prof.adx_min:
+        if prof.adx_min > 0 and snap.adx14 < prof.adx_min:
             return f"Low trend ({snap.adx14:.0f}/{prof.adx_min:.0f})", 2
         if snap.ema_fast > snap.ema_slow and ltp > snap.vwap:
             return "Ready (bullish)", 1

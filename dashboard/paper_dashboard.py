@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 import hmac
 import json
 import logging
@@ -46,6 +46,7 @@ from dashboard.instrument_lab import (
 from execution import exits
 from execution.position_manager import load_open_positions_from_disk
 from execution.risk_manager import restore_risk_manager
+from shadow.phase3_evaluator import run_phase3_evaluation
 
 DASH_DIR = Path(__file__).resolve().parent
 PKG_DIR = cfg.PKG_DIR
@@ -765,6 +766,251 @@ def _route_api_forensics(ctx: _DashboardCtx):
     return jsonify(_sanitize_json(payload))
 
 
+def _phase3_verdict_tone(verdict: str) -> str:
+    v = str(verdict or "").upper()
+    if v == "PASS_PROMOTE":
+        return "pos"
+    if v == "KILL":
+        return "neg"
+    if v == "HOLD_MARGINAL":
+        return "warn"
+    return "neu"
+
+
+def _format_phase3_gate_row(key: str, ev: Dict[str, Any]) -> Dict[str, Any]:
+    parts = str(key).split("|", 1)
+    head = parts[0] if parts else str(key)
+    setup = parts[1] if len(parts) > 1 else ""
+    n = int(ev.get("n") or 0)
+    min_n = int(ev.get("min_n") or 0)
+    wins = int(ev.get("wins") or 0)
+    losses = max(0, n - wins)
+    net_inr = _sf(ev.get("net_pnl_inr"))
+    slip15_inr = _sf(ev.get("slippage_1_5x_net_inr"))
+    slip15_r = _sf(ev.get("slippage_1_5x_mean_r"))
+    ex_top2 = _sf(ev.get("ex_top2_net_inr"))
+    boot = ev.get("bootstrap") if isinstance(ev.get("bootstrap"), dict) else {}
+    h1_r = _sf(ev.get("h1_mean_r"))
+    h2_r = _sf(ev.get("h2_mean_r"))
+    verdict = str(ev.get("verdict") or "HOLD_INSUFFICIENT_SAMPLE")
+    reasons = ev.get("kill_reasons") or []
+    return {
+        "group": str(key),
+        "head": head.replace("_", " "),
+        "setup": setup,
+        "n": n,
+        "progress_s": f"{n}/{min_n}",
+        "wl_s": f"{n} ({wins}W·{losses}L)",
+        "wr_s": fmt_pct(_sf(ev.get("win_rate_pct")), 1) if n > 0 else "—",
+        "net_s": fmt_inr(net_inr) if n > 0 else "—",
+        "net_sign": _sign(net_inr),
+        "slip15_net_s": fmt_inr(slip15_inr) if n > 0 else "—",
+        "slip15_sign": _sign(slip15_inr),
+        "slip15_r_s": fmt_r(slip15_r) if n > 0 else "—",
+        "fee_drag_s": fmt_pct(_sf(ev.get("fee_drag_pct")), 1) if n > 0 else "—",
+        "top1_s": fmt_pct(_sf(ev.get("top1_share_pct")), 1) if n > 0 else "—",
+        "ex_top2_s": fmt_inr(ex_top2) if n > 0 else "—",
+        "ex_top2_sign": _sign(ex_top2),
+        "half_split_s": f"{h1_r:+.2f}R / {h2_r:+.2f}R" if n >= 2 else "—",
+        "half_split_ok": bool(ev.get("half_split_pass")),
+        "prob_pos_s": fmt_pct(_sf(boot.get("prob_pos_pct")), 0) if n > 0 else "—",
+        "verdict": verdict,
+        "verdict_tone": _phase3_verdict_tone(verdict),
+        "reasons_s": ", ".join(str(r) for r in reasons) if reasons else "—",
+    }
+
+
+def _load_open_micro_shadows(rdir: Path) -> List[Dict[str, Any]]:
+    path = rdir / "open_shadow_micro.json"
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        log.debug("Failed to read open_shadow_micro.json: %s", exc)
+        return []
+    positions = raw.get("positions") if isinstance(raw, dict) else []
+    if not isinstance(positions, list):
+        return []
+    rows: List[Dict[str, Any]] = []
+    for p in positions:
+        if not isinstance(p, dict):
+            continue
+        c = p.get("contract") if isinstance(p.get("contract"), dict) else {}
+        lots = max(1, int(p.get("lots") or 1))
+        lot_size = max(1, int(c.get("lot_size") or 1))
+        units = lots * lot_size
+        entry_fill = _sf(p.get("entry_fill"))
+        live_bid = _sf(p.get("last_live_bid"), entry_fill)
+        entry_chg = _sf(p.get("entry_charges_inr"))
+        opt_risk = _sf(p.get("opt_risk_pts"))
+        net_unr = round((live_bid - entry_fill) * units - entry_chg, 2)
+        one_r = opt_risk * units
+        unr_r = round(net_unr / one_r, 2) if one_r > 0 else 0.0
+        rows.append(
+            {
+                "shadow_id": str(p.get("shadow_id") or ""),
+                "symbol": str(p.get("symbol") or ""),
+                "contract": str(c.get("trading_symbol") or p.get("symbol") or ""),
+                "lane": str(p.get("lane") or "").replace("_", " "),
+                "setup": str(p.get("setup_reason") or p.get("tag") or ""),
+                "side": str(c.get("side") or ""),
+                "lots_s": f"{lots}×{lot_size}",
+                "entry_time": _fmt_hhmm(str(p.get("entry_ts") or "")),
+                "entry_s": f"{entry_fill:.2f}",
+                "bid_s": f"{live_bid:.2f}",
+                "sl_s": f"{_sf(p.get('current_opt_sl')):.2f}",
+                "stage": str(p.get("exit_stage") or "OPEN_RISK"),
+                "mfe_s": f"+{_sf(p.get('mfe_r')):.2f}R",
+                "mae_s": f"{_sf(p.get('mae_r')):+.2f}R",
+                "net_unr_val": net_unr,
+                "pnl_s": fmt_inr(net_unr),
+                "r_s": fmt_r(unr_r),
+                "sign": _sign(net_unr),
+            }
+        )
+    return rows
+
+
+def _build_v5_micro_shadow_payload(rdir: Path, scope: str = "all") -> Dict[str, Any]:
+    """Read-only Dumb-Glass payload for V5.1 MicroEngine Shadow Trades & Phase 3 Gates."""
+    sc = str(scope or "all").strip().lower()
+    now_ist = clock.now_ist()
+    since: Optional[str] = None
+    if sc == "today":
+        since = now_ist.date().isoformat()
+    elif sc == "7d":
+        since = (now_ist.date() - timedelta(days=6)).isoformat()
+    else:
+        sc = "all"
+
+    rep = run_phase3_evaluation(
+        rdir,
+        since=since,
+        compare_baseline=True,
+        replay_ticks=False,
+        write_ledger=False,
+    )
+    open_rows = _load_open_micro_shadows(rdir)
+    open_unr_total = round(sum(_sf(r.get("net_unr_val")) for r in open_rows), 2)
+    for r in open_rows:
+        r.pop("net_unr_val", None)
+
+    verdict_order = {
+        "PASS_PROMOTE": 0,
+        "HOLD_MARGINAL": 1,
+        "HOLD_INSUFFICIENT_SAMPLE": 2,
+        "KILL": 3,
+    }
+    lane_gates = [
+        _format_phase3_gate_row(k, v)
+        for k, v in (rep.get("lane_cartridge_gates") or {}).items()
+        if isinstance(v, dict)
+    ]
+    lane_gates.sort(key=lambda r: (verdict_order.get(r["verdict"], 9), -int(r["n"]), r["group"]))
+
+    symbol_vetoes = [
+        _format_phase3_gate_row(k, v)
+        for k, v in (rep.get("symbol_cartridge_veto") or {}).items()
+        if isinstance(v, dict)
+    ]
+    symbol_vetoes.sort(key=lambda r: (verdict_order.get(r["verdict"], 9), -int(r["n"]), r["group"]))
+
+    raw_closed = _read_jsonl_all(rdir / "shadow_micro_trades.jsonl")
+    if since:
+        raw_closed = [
+            r for r in raw_closed
+            if str(r.get("exit_ts") or r.get("entry_ts") or "")[:10] >= since
+        ]
+    raw_closed.sort(key=lambda r: str(r.get("exit_ts") or r.get("entry_ts") or ""), reverse=True)
+    recent_closed: List[Dict[str, Any]] = []
+    for t in raw_closed[:25]:
+        net_p = _sf(t.get("net_pnl_inr"))
+        recent_closed.append(
+            {
+                "shadow_id": str(t.get("shadow_id") or ""),
+                "date_s": str(t.get("exit_ts") or t.get("entry_ts") or "")[:10],
+                "time_s": f"{_fmt_hhmm(str(t.get('entry_ts') or ''))}→{_fmt_hhmm(str(t.get('exit_ts') or ''))}",
+                "symbol": str(t.get("symbol") or ""),
+                "contract": str(t.get("trading_symbol") or t.get("symbol") or ""),
+                "lane": str(t.get("lane") or "").replace("_", " "),
+                "setup": str(t.get("setup_reason") or t.get("tag") or ""),
+                "exit_reason": str(t.get("exit_reason") or ""),
+                "mfe_s": f"+{_sf(t.get('mfe_r')):.2f}R",
+                "chg_s": fmt_inr(_sf(t.get("charges_inr")), signed=False),
+                "net_s": fmt_inr(net_p),
+                "r_s": fmt_r(_sf(t.get("net_r"))),
+                "sign": _sign(net_p),
+            }
+        )
+
+    bc = rep.get("baseline_comparison") if isinstance(rep.get("baseline_comparison"), dict) else {}
+    micro_all = bc.get("micro_all") if isinstance(bc.get("micro_all"), dict) else {}
+    base_all = bc.get("baseline_all") if isinstance(bc.get("baseline_all"), dict) else {}
+
+    m_n = int(micro_all.get("n") or 0)
+    m_wins = int(micro_all.get("wins") or 0)
+    m_losses = max(0, m_n - m_wins)
+    m_net = _sf(micro_all.get("net_pnl_inr"))
+    m_boot = micro_all.get("bootstrap") if isinstance(micro_all.get("bootstrap"), dict) else {}
+    m_mean_r = _sf(m_boot.get("mean_r"))
+    m_fee = _sf(micro_all.get("fee_drag_pct"))
+
+    b_n = int(base_all.get("n") or 0)
+    b_net = _sf(base_all.get("net_pnl_inr"))
+    b_boot = base_all.get("bootstrap") if isinstance(base_all.get("bootstrap"), dict) else {}
+    b_mean_r = _sf(b_boot.get("mean_r"))
+
+    pass_cnt = sum(1 for r in lane_gates if r["verdict"] == "PASS_PROMOTE")
+    kill_cnt = sum(1 for r in lane_gates if r["verdict"] == "KILL")
+    if pass_cnt > 0:
+        ov_label, ov_tone = f"{pass_cnt} LANE READY", "pos"
+    elif kill_cnt > 0:
+        ov_label, ov_tone = f"{kill_cnt} KILL TRIGGERED", "neg"
+    else:
+        ov_label, ov_tone = "COLLECTING SAMPLE", "warn"
+
+    return {
+        "ok": True,
+        "summary": {
+            "scope": sc,
+            "since": since or "ALL",
+            "generated_at": str(rep.get("generated_at") or now_ist.isoformat()),
+            "open_count": len(open_rows),
+            "open_unr_s": fmt_inr(open_unr_total),
+            "open_unr_sign": _sign(open_unr_total),
+            "closed_count": m_n,
+            "micro_wl_s": f"{m_n} ({m_wins}W·{m_losses}L)",
+            "micro_wr_s": fmt_pct(_sf(micro_all.get("win_rate_pct")), 1) if m_n > 0 else "—",
+            "micro_net_s": fmt_inr(m_net) if m_n > 0 else "₹0",
+            "micro_net_sign": _sign(m_net),
+            "micro_mean_r_s": fmt_r(m_mean_r) if m_n > 0 else "—",
+            "micro_fee_drag_s": fmt_pct(m_fee, 1) if m_n > 0 else "—",
+            "base_n": b_n,
+            "base_net_s": fmt_inr(b_net) if b_n > 0 else "₹0",
+            "base_net_sign": _sign(b_net),
+            "base_mean_r_s": fmt_r(b_mean_r) if b_n > 0 else "—",
+            "pass_lanes": pass_cnt,
+            "kill_lanes": kill_cnt,
+            "total_lanes": len(lane_gates),
+            "verdict_label": ov_label,
+            "verdict_tone": ov_tone,
+        },
+        "open_positions": open_rows,
+        "lane_gates": lane_gates,
+        "symbol_vetoes": symbol_vetoes,
+        "recent_closed": recent_closed,
+    }
+
+
+def _route_api_v5_micro_shadow(ctx: _DashboardCtx):
+    payload = _build_v5_micro_shadow_payload(
+        ctx.rdir,
+        scope=request.args.get("scope", "all"),
+    )
+    return jsonify(_sanitize_json(payload))
+
+
 def _route_api_instrument_lab(ctx: _DashboardCtx):
     payload = build_instrument_lab_payload(
         _read_jsonl_all,
@@ -978,6 +1224,7 @@ def create_app(
         ("/api/state", "api_state", _route_api_state),
         ("/api/stream", "api_stream", _route_api_stream),
         ("/api/forensics", "api_forensics", _route_api_forensics),
+        ("/api/v5_micro_shadow", "api_v5_micro_shadow", _route_api_v5_micro_shadow),
         ("/api/instrument_lab", "api_instrument_lab", _route_api_instrument_lab),
         ("/api/logs", "api_logs", _route_api_logs),
     ):

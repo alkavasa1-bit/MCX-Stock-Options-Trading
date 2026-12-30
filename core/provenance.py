@@ -183,6 +183,9 @@ def active_params_payload() -> Dict[str, Any]:
             getattr(tp, "MAX_ENTRY_OPT_DRIFT_5M_R", 0.35)
         ),
         "MAX_ENTRY_ER_13": float(getattr(tp, "MAX_ENTRY_ER_13", 0.40)),
+        "MAX_ENTRY_ADX_EXHAUSTED": float(
+            getattr(tp, "MAX_ENTRY_ADX_EXHAUSTED", 25.0)
+        ),
         "MIN_ENTRY_OPT_OFI_Z": float(getattr(tp, "MIN_ENTRY_OPT_OFI_Z", 0.0)),
         "MAX_ENTRY_BODY_RATIO_SHADOW": float(
             getattr(tp, "MAX_ENTRY_BODY_RATIO_SHADOW", 0.72)

@@ -87,7 +87,10 @@
       p.classList.toggle("active", p.id === `tab-${activeTab}`)
     );
     history.replaceState(null, "", `#${activeTab}`);
-    if (activeTab === "forensics") loadForensics();
+    if (activeTab === "forensics") {
+      loadForensics();
+      if (activeSub === "v5micro") loadV5MicroShadow();
+    }
     if (activeTab === "lab") loadInstrumentLab(labSymbol);
   }
 
@@ -632,6 +635,140 @@
     );
   }
 
+  /* ---- SUB-VIEW 5: V5 MICRO SHADOW ---- */
+  async function loadV5MicroShadow() {
+    const params = new URLSearchParams({ scope: fScope });
+    const res = await fetch(`/api/v5_micro_shadow?${params.toString()}`, { cache: "no-store" });
+    if (!res.ok) return;
+    const data = await res.json();
+    renderV5MicroShadow(data);
+  }
+
+  function renderGateTableRows(rows, emptyMsg) {
+    if (!rows || !rows.length) {
+      return `<tr><td colspan="10" class="empty">${esc(emptyMsg)}</td></tr>`;
+    }
+    return rows.map((r) =>
+      `<tr>` +
+      `<td><strong>${esc(r.head)}</strong><span class="sub-txt">${esc(r.setup)}</span></td>` +
+      `<td class="num"><strong>${esc(r.progress_s)}</strong></td>` +
+      `<td class="num">${esc(r.wl_s)} <span class="sub-txt">${esc(r.wr_s)}</span></td>` +
+      `<td class="num ${signCls(r.net_sign)}"><strong>${esc(r.net_s)}</strong></td>` +
+      `<td class="num ${signCls(r.slip15_sign)}"><strong>${esc(r.slip15_net_s)}</strong> <span class="sub-txt">${esc(r.slip15_r_s)}</span></td>` +
+      `<td class="num amb">${esc(r.fee_drag_s)}</td>` +
+      `<td class="num">${esc(r.top1_s)} · <span class="${signCls(r.ex_top2_sign)}">${esc(r.ex_top2_s)}</span></td>` +
+      `<td class="num ${r.half_split_ok ? "pos" : "muted"}">${esc(r.half_split_s)}</td>` +
+      `<td class="num">${esc(r.prob_pos_s)}</td>` +
+      `<td><span class="pill ${tonePill(r.verdict_tone)}">${esc(r.verdict)}</span>` +
+      (r.reasons_s && r.reasons_s !== "—" ? `<span class="sub-txt neg">${esc(r.reasons_s)}</span>` : "") +
+      `</td>` +
+      `</tr>`
+    ).join("");
+  }
+
+  function renderV5MicroShadow(data) {
+    if (!data || !data.ok) return;
+    const sm = data.summary || {};
+    setText("v5m-open-pill", `${sm.open_count || 0} Open`, "pill " + (sm.open_count ? "amber" : ""));
+    setText("v5m-closed-pill", `${sm.closed_count || 0} Closed`, "pill");
+    setText("v5m-verdict-pill", sm.verdict_label || "COLLECTING SAMPLE", "pill " + tonePill(sm.verdict_tone));
+
+    const cards = [
+      {
+        label: "Micro Shadow Net P&L",
+        value: sm.micro_net_s || "₹0",
+        sign: sm.micro_net_sign || 0,
+        pill: sm.micro_wr_s || "—",
+        pill_tone: sm.micro_net_sign > 0 ? "pos" : (sm.micro_net_sign < 0 ? "neg" : "neu"),
+        sub: `${sm.micro_wl_s || "0 (0W·0L)"} · Mean ${sm.micro_mean_r_s || "—"}`,
+      },
+      {
+        label: "Open Micro Shadows",
+        value: sm.open_unr_s || "₹0",
+        sign: sm.open_unr_sign || 0,
+        pill: `${sm.open_count || 0} Live`,
+        pill_tone: sm.open_count ? "warn" : "neu",
+        sub: "Mark-to-bid unrealized net P&L",
+      },
+      {
+        label: "V4.9 Primary Baseline",
+        value: sm.base_net_s || "₹0",
+        sign: sm.base_net_sign || 0,
+        pill: `${sm.base_n || 0} Trades`,
+        pill_tone: "neu",
+        sub: `Same scope (${sm.since || "ALL"}) · Mean ${sm.base_mean_r_s || "—"}`,
+      },
+      {
+        label: "Phase 3 Gate Progress",
+        value: `${sm.pass_lanes || 0} Pass · ${sm.kill_lanes || 0} Kill`,
+        sign: 0,
+        pill: `${sm.total_lanes || 0} Lanes`,
+        pill_tone: sm.verdict_tone || "neu",
+        sub: `Micro Fee Drag ${sm.micro_fee_drag_s || "—"} (cap ≤ 25%)`,
+      },
+    ];
+    patchHtml(
+      $("v5m-summary-strip"),
+      cards.map((c, idx) =>
+        `<div class="wf-box ${idx === 0 ? "primary" : ""}">` +
+        `<div class="kpi-top"><span class="k">${esc(c.label)}</span>` +
+        `<span class="pill ${tonePill(c.pill_tone)}">${esc(c.pill)}</span></div>` +
+        `<div class="v ${signCls(c.sign)}">${esc(c.value)}</div>` +
+        `<div class="s">${esc(c.sub)}</div>` +
+        `</div>`
+      ).join("")
+    );
+
+    const openRows = data.open_positions || [];
+    patchHtml(
+      $("v5m-open-tbody"),
+      openRows.length === 0
+        ? `<tr><td colspan="10" class="empty">No open micro shadow positions</td></tr>`
+        : openRows.map((p) =>
+            `<tr class="${p.sign >= 0 ? "live-row live-pos" : "live-row live-neg"}">` +
+            `<td><strong>${esc(p.contract)}</strong><span class="sub-txt">${esc(p.entry_time)}</span></td>` +
+            `<td class="muted">${esc(p.lane)}</td>` +
+            `<td>${esc(p.setup)}</td>` +
+            `<td class="num">${esc(p.lots_s)}</td>` +
+            `<td class="num">${esc(p.entry_s)}</td>` +
+            `<td class="num">${esc(p.bid_s)}</td>` +
+            `<td class="num">${esc(p.sl_s)}</td>` +
+            `<td><span class="pill">${esc(p.stage)}</span></td>` +
+            `<td class="num"><span class="pos">${esc(p.mfe_s)}</span> / <span class="muted">${esc(p.mae_s)}</span></td>` +
+            `<td class="num ${signCls(p.sign)}"><strong>${esc(p.pnl_s)}</strong> <span class="sub-txt">${esc(p.r_s)}</span></td>` +
+            `</tr>`
+          ).join("")
+    );
+
+    patchHtml(
+      $("v5m-lanes-tbody"),
+      renderGateTableRows(data.lane_gates, "No closed micro shadow trades yet")
+    );
+    patchHtml(
+      $("v5m-symbols-tbody"),
+      renderGateTableRows(data.symbol_vetoes, "No symbol micro shadow trades yet")
+    );
+
+    const closedRows = data.recent_closed || [];
+    patchHtml(
+      $("v5m-closed-tbody"),
+      closedRows.length === 0
+        ? `<tr><td colspan="8" class="empty">No closed micro shadow trades in scope</td></tr>`
+        : closedRows.map((t) =>
+            `<tr>` +
+            `<td class="muted">${esc(t.date_s)} <span class="sub-txt">${esc(t.time_s)}</span></td>` +
+            `<td><strong>${esc(t.contract)}</strong></td>` +
+            `<td class="muted">${esc(t.lane)}</td>` +
+            `<td>${esc(t.setup)}</td>` +
+            `<td class="muted">${esc(t.exit_reason)}</td>` +
+            `<td class="num pos">${esc(t.mfe_s)}</td>` +
+            `<td class="num amb">${esc(t.chg_s)}</td>` +
+            `<td class="num ${signCls(t.sign)}"><strong>${esc(t.net_s)}</strong> <span class="sub-txt">${esc(t.r_s)}</span></td>` +
+            `</tr>`
+          ).join("")
+    );
+  }
+
   /* ---- MODALS ---- */
   function openModal(title, html) {
     $("modal-title").textContent = title;
@@ -1089,6 +1226,7 @@
       activeSub = subBtn.dataset.sub;
       document.querySelectorAll("#f-subtabs .tab-btn").forEach((b) => b.classList.toggle("active", b === subBtn));
       document.querySelectorAll(".sub-pane").forEach((p) => p.classList.toggle("active", p.id === `sub-${activeSub}`));
+      if (activeSub === "v5micro") loadV5MicroShadow();
       return;
     }
 
@@ -1097,6 +1235,7 @@
       fScope = scBtn.dataset.scope;
       document.querySelectorAll("#f-scope-seg .tab-btn").forEach((b) => b.classList.toggle("active", b === scBtn));
       loadForensics();
+      if (activeSub === "v5micro") loadV5MicroShadow();
       return;
     }
 
@@ -1336,7 +1475,10 @@
     loadForensics();
   });
 
-  $("f-refresh").addEventListener("click", loadForensics);
+  $("f-refresh").addEventListener("click", () => {
+    loadForensics();
+    if (activeSub === "v5micro") loadV5MicroShadow();
+  });
   $("f-copy-brief").addEventListener("click", copyDecisionBrief);
   $("btn-logs").addEventListener("click", openLogsModal);
   $("modal-close").addEventListener("click", closeModal);

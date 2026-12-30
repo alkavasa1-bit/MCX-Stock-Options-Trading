@@ -230,6 +230,81 @@ class TestPhase3Math(unittest.TestCase):
             self.assertEqual(rep["baseline_comparison"]["baseline_all"]["n"], 1)
             self.assertEqual(rep["baseline_comparison"]["micro_all"]["n"], 1)
 
+    def test_dashboard_v5_micro_shadow_endpoint_empty_and_populated(self) -> None:
+        from dashboard.paper_dashboard import create_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rdir = Path(tmp)
+            app = create_app(lambda: {}, reports_dir=rdir)
+            client = app.test_client()
+
+            # Empty directory: clean 200 with zero rows and zero ledger side-effects
+            r_empty = client.get("/api/v5_micro_shadow?scope=all")
+            self.assertEqual(r_empty.status_code, 200)
+            d_empty = r_empty.get_json()
+            self.assertTrue(d_empty["ok"])
+            self.assertEqual(d_empty["summary"]["open_count"], 0)
+            self.assertEqual(d_empty["summary"]["closed_count"], 0)
+            self.assertEqual(d_empty["lane_gates"], [])
+            self.assertFalse((rdir / "trial_ledger.jsonl").exists())
+
+            # Populated open_shadow_micro.json + shadow_micro_trades.jsonl + trades.jsonl
+            (rdir / "open_shadow_micro.json").write_text(
+                json.dumps(
+                    {
+                        "day": "2027-01-06",
+                        "counts": [],
+                        "seen": [],
+                        "positions": [
+                            {
+                                "shadow_id": "SHD_OPEN_1",
+                                "symbol": "CRUDEOIL",
+                                "lane": "MCX_CRUDE",
+                                "setup_reason": "MICRO_LEVEL_IGNITION",
+                                "entry_ts": _ist(2027, 1, 6, 16, 15).isoformat(),
+                                "entry_fill": 100.0,
+                                "last_live_bid": 106.0,
+                                "current_opt_sl": 92.0,
+                                "entry_charges_inr": 60.0,
+                                "opt_risk_pts": 10.0,
+                                "exit_stage": "OPEN_RISK",
+                                "mfe_r": 0.6,
+                                "mae_r": -0.1,
+                                "lots": 1,
+                                "contract": {
+                                    "trading_symbol": "CRUDEOIL 6000 CE",
+                                    "side": "CE",
+                                    "lot_size": 100,
+                                },
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (rdir / "shadow_micro_trades.jsonl").write_text(
+                json.dumps(_make_shadow_rec(0, net_r=0.8, gross_pnl=880.0, charges=80.0)) + "\n",
+                encoding="utf-8",
+            )
+            (rdir / "trades.jsonl").write_text(
+                json.dumps(_make_shadow_rec(1, net_r=-0.3, gross_pnl=-220.0, charges=80.0)) + "\n",
+                encoding="utf-8",
+            )
+            r_pop = client.get("/api/v5_micro_shadow?scope=all")
+            self.assertEqual(r_pop.status_code, 200)
+            d_pop = r_pop.get_json()
+            self.assertEqual(d_pop["summary"]["open_count"], 1)
+            self.assertEqual(d_pop["summary"]["closed_count"], 1)
+            self.assertEqual(d_pop["summary"]["base_n"], 1)
+            self.assertEqual(len(d_pop["open_positions"]), 1)
+            self.assertEqual(d_pop["open_positions"][0]["contract"], "CRUDEOIL 6000 CE")
+            self.assertEqual(len(d_pop["lane_gates"]), 1)
+            self.assertEqual(d_pop["lane_gates"][0]["progress_s"], "1/60")
+            self.assertEqual(len(d_pop["symbol_vetoes"]), 1)
+            self.assertEqual(d_pop["symbol_vetoes"][0]["progress_s"], "1/20")
+            self.assertEqual(len(d_pop["recent_closed"]), 1)
+            self.assertFalse((rdir / "trial_ledger.jsonl").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

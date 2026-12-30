@@ -154,6 +154,7 @@ def _build_canonical_config_snapshot() -> Dict[str, Any]:
         "strategy_checkpoint": str(getattr(cfg, "STRATEGY_CHECKPOINT", "")),
         "global_caps": {
             "max_entry_er_13": round(float(getattr(cfg, "MAX_ENTRY_ER_13", 0.40)), 3),
+            "max_entry_adx_exhausted": round(float(getattr(cfg, "MAX_ENTRY_ADX_EXHAUSTED", 25.0)), 1),
             "max_entry_opt_drift_5m_r": round(float(getattr(cfg, "MAX_ENTRY_OPT_DRIFT_5M_R", 0.35)), 3),
         },
         "profiles": profiles_cfg,

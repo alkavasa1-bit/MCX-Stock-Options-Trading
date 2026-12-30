@@ -631,7 +631,7 @@ class StrategyEngine:
         """MCX NatGas 1-hour swing liquidity sweep + long-wick trap reversal."""
         if not underlying_key or snap.vwap <= 0 or snap.atr14 <= 0:
             return None
-        if snap.er_13 < 0.22 and snap.adx14 < 12.0:
+        if profile.adx_min > 0 and snap.er_13 < 0.22 and snap.adx14 < 12.0:
             return None
         sw_h, sw_l, _ = self.md.recent_bars_stats(
             underlying_key,
@@ -748,7 +748,7 @@ class StrategyEngine:
             )
             if orb_side is not None:
                 return orb_side
-            if snap.adx14 < adx_min:
+            if adx_min > 0 and snap.adx14 < adx_min:
                 return None
             return self._detect_pdhl(bar, ref_prev, snap)
         if setup_name == "SWEEP_VWAP_TRAP":
@@ -758,7 +758,7 @@ class StrategyEngine:
                 profile, underlying_key, bar, ref_prev, snap
             )
         if setup_name == "EMA_PULLBACK":
-            if snap.adx14 < adx_min:
+            if adx_min > 0 and snap.adx14 < adx_min:
                 return None
             return self._detect_ema_pullback(bar, ref_prev, snap)
         return None
@@ -805,6 +805,7 @@ class StrategyEngine:
                 matches.append((side, setup_name))
             elif (
                 setup_name == "ORB_PDHL_BO"
+                and adx_min > 0
                 and snap.adx14 < adx_min
                 and self._detect_pdhl(bar, ref_prev, snap) is not None
             ):
@@ -1972,6 +1973,45 @@ class StrategyEngine:
                 None,
             )
 
+        max_entry_adx = float(getattr(cfg, "MAX_ENTRY_ADX_EXHAUSTED", 25.0))
+        adx_exhausted = float(snap.adx14) >= max_entry_adx
+        if self._apply_filter(
+            "ADX_EXHAUSTED",
+            profile_key,
+            adx_exhausted,
+            chosen_shadow_tags,
+        ):
+            self._maybe_spawn_ghost(
+                "ADX_EXHAUSTED",
+                profile_key,
+                symbol,
+                side,
+                bar,
+                snap,
+                now,
+                contract=chosen_contract,
+                quote=chosen_quote,
+                fallback_delta=delta_used,
+                setup_reason=setup_reason,
+            )
+            return (
+                self._emit(
+                    m.DecisionEvent(
+                        now,
+                        lane,
+                        symbol,
+                        bar.ts,
+                        m.DecisionStatus.REJECTED_ELIGIBILITY,
+                        "ADX_EXHAUSTED",
+                        detail=f"adx14={snap.adx14:.2f}>={max_entry_adx:.1f}",
+                        signal_id=sig_id,
+                        shadow_tags=tuple(chosen_shadow_tags),
+                    )
+                ),
+                None,
+                None,
+            )
+
         min_opt_ofi = float(getattr(cfg, "MIN_ENTRY_OPT_OFI_Z", 0.0))
         opt_ofi_val = entry_telemetry.get("opt_ofi_z")
         ofi_hostile = opt_ofi_val is not None and float(opt_ofi_val) < min_opt_ofi
@@ -2230,8 +2270,12 @@ class StrategyEngine:
             )
 
         # Enriched non-blocking shadow tags for data collection
-        if snap.adx14 < 15.0:
+        if 0.0 < snap.adx14 < 15.0:
             chosen_shadow_tags.append("LOW_ADX_12_15")
+        if snap.adx14 >= 20.0:
+            chosen_shadow_tags.append("ADX_HIGH_20")
+        if snap.adx14 >= max_entry_adx and float(snap.er_13) >= max_er_13:
+            chosen_shadow_tags.append("ADX_ER_EXHAUSTED")
         dte_val = entry_telemetry.get("dte_days")
         if dte_val is not None and int(dte_val) <= 5:
             chosen_shadow_tags.append("EXPIRY_WEEK_DTE")

@@ -352,6 +352,7 @@ FILTER_DISPLAY: Dict[str, str] = {
     "EVAPORATING_BID": "Thin Bid Book (5-Tick Flow)",
     "EXHAUSTION_EXTENDED": "Extended / Exhausted (5m Drift ≥0.50R)",
     "ER13_EXHAUSTED": "ER(13) Exhausted (≥0.40)",
+    "ADX_EXHAUSTED": "Late-Cycle ADX Exhausted (≥25)",
     "OI_QUADRANT_HOSTILE": "Hostile OI Quadrant (MCX + NSE)",
     "NO_1M_IGNITION": "EMA Pullback Missing 1m Ignition",
     "OPT_OFI_HOSTILE": "Negative Option OFI (<0.0)",

@@ -220,6 +220,7 @@
             <button class="tab-btn" data-sub="setups" type="button">Setups &amp; Symbols</button>
             <button class="tab-btn" data-sub="leaks" type="button">Leaks &amp; Exits</button>
             <button class="tab-btn" data-sub="regimes" type="button">Versions &amp; Micro</button>
+            <button class="tab-btn" data-sub="v5micro" type="button">V5 Micro Shadow</button>
           </div>
           <span class="pill" id="f-meta-pill">ALL · 0 trades</span>
         </div>
@@ -494,6 +495,133 @@
             </div>
           </div>
           <div class="f-bucket-grid" id="f-micro-grid"></div>
+        </section>
+      </div>
+
+      <!-- SUB-VIEW 5: V5 MICRO SHADOW -->
+      <div id="sub-v5micro" class="sub-pane">
+        <section class="f-wf-strip" id="v5m-summary-strip"></section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Open Micro Shadow Positions</h2>
+              <div class="card-desc">Live parallel MicroEngine shadow book from open_shadow_micro.json (read-only)</div>
+            </div>
+            <span class="pill" id="v5m-open-pill">0 Open</span>
+          </div>
+          <div class="tbl-wrap med-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Contract</th>
+                  <th>Lane</th>
+                  <th>Setup</th>
+                  <th class="num">Lots</th>
+                  <th class="num">Entry</th>
+                  <th class="num">Bid</th>
+                  <th class="num">SL</th>
+                  <th>Stage</th>
+                  <th class="num">MFE / MAE</th>
+                  <th class="num">Net P&amp;L</th>
+                </tr>
+              </thead>
+              <tbody id="v5m-open-tbody">
+                <tr><td colspan="10" class="empty">No open micro shadow positions</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Phase 3 Promotion Gates (Lane × Cartridge · Min 60)</h2>
+              <div class="card-desc">Read-only kill matrix: 1.5× slippage net, fee drag ≤ 25%, ex-top2 &gt; 0, half-split stability &amp; bootstrap P(+)</div>
+            </div>
+            <span class="pill" id="v5m-verdict-pill">COLLECTING SAMPLE</span>
+          </div>
+          <div class="tbl-wrap med-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Lane · Setup</th>
+                  <th class="num">Sample</th>
+                  <th class="num">W·L · WR</th>
+                  <th class="num">Net P&amp;L</th>
+                  <th class="num">1.5× Slip Net (R)</th>
+                  <th class="num">Fee Drag</th>
+                  <th class="num">Top-1 · Ex-Top2</th>
+                  <th class="num">H1 / H2</th>
+                  <th class="num">Boot P(+)</th>
+                  <th>Verdict · Kill Reasons</th>
+                </tr>
+              </thead>
+              <tbody id="v5m-lanes-tbody">
+                <tr><td colspan="10" class="empty">No closed micro shadow trades yet</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Symbol × Cartridge Veto Monitor (Min 20)</h2>
+              <div class="card-desc">Per-instrument kill checks across shadow_micro_trades.jsonl</div>
+            </div>
+            <span class="pill amber">SYMBOL VETO</span>
+          </div>
+          <div class="tbl-wrap med-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Symbol · Setup</th>
+                  <th class="num">Sample</th>
+                  <th class="num">W·L · WR</th>
+                  <th class="num">Net P&amp;L</th>
+                  <th class="num">1.5× Slip Net (R)</th>
+                  <th class="num">Fee Drag</th>
+                  <th class="num">Top-1 · Ex-Top2</th>
+                  <th class="num">H1 / H2</th>
+                  <th class="num">Boot P(+)</th>
+                  <th>Verdict · Kill Reasons</th>
+                </tr>
+              </thead>
+              <tbody id="v5m-symbols-tbody">
+                <tr><td colspan="10" class="empty">No symbol micro shadow trades yet</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Recent Closed Micro Shadow Trades (Last 25)</h2>
+              <div class="card-desc">Direct stream from shadow_micro_trades.jsonl (scoped by All Days / 7d / Today)</div>
+            </div>
+            <span class="pill" id="v5m-closed-pill">0 Closed</span>
+          </div>
+          <div class="tbl-wrap med-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Date · Time</th>
+                  <th>Contract</th>
+                  <th>Lane</th>
+                  <th>Setup</th>
+                  <th>Exit Reason</th>
+                  <th class="num">MFE</th>
+                  <th class="num">Charges</th>
+                  <th class="num">Net P&amp;L</th>
+                </tr>
+              </thead>
+              <tbody id="v5m-closed-tbody">
+                <tr><td colspan="8" class="empty">No closed micro shadow trades in scope</td></tr>
+              </tbody>
+            </table>
+          </div>
         </section>
       </div>
     </section>

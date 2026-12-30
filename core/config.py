@@ -328,6 +328,11 @@ def _validate_entry_limits(pm: Any) -> None:
     max_er = float(getattr(pm, "MAX_ENTRY_ER_13", 0.40))
     if not (0.0 < max_er <= 1.0):
         raise ConfigValidationError(f"MAX_ENTRY_ER_13 must be in (0, 1.0], got {max_er}")
+    max_adx = float(getattr(pm, "MAX_ENTRY_ADX_EXHAUSTED", 25.0))
+    if not (0.0 < max_adx <= 100.0):
+        raise ConfigValidationError(
+            f"MAX_ENTRY_ADX_EXHAUSTED must be in (0, 100.0], got {max_adx}"
+        )
     ema_max_body = float(getattr(pm, "EMA_PULLBACK_MAX_BODY_RATIO", 0.55))
     if not (0.25 < ema_max_body <= 1.0):
         raise ConfigValidationError(

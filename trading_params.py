@@ -19,7 +19,7 @@ from typing import Dict, Tuple
 # 1. DESK RUNTIME, PAPER-ONLY LOCK, AUTO-SCHEDULE & FEED RESILIENCE
 # =============================================================================
 STRATEGY_VERSION = "v4.9"
-STRATEGY_CHECKPOINT = "cp_20261230_v49_drop_vwap_lock"
+STRATEGY_CHECKPOINT = "cp_20261230_v49_fix_adx"
 PAPER_ONLY_MODE = True
 PAPER_DATA_COLLECTION_POLICY = "FIXED_LOTS_NO_PNL_LOCKS_NO_LOT_DOWNGRADE"
 
@@ -220,6 +220,8 @@ MAX_PRE_ENTRY_IV_SPIKE_5M_PCT = 1.5
 MAX_ENTRY_VWAP_DIST_ATR = 2.25
 MAX_ENTRY_OPT_DRIFT_5M_R = 0.50
 MAX_ENTRY_ER_13 = 0.40
+# Late-cycle ADX exhaustion shadow cap; profile adx_min=0.0 disables lagging low-ADX floor
+MAX_ENTRY_ADX_EXHAUSTED = 25.0
 MIN_ENTRY_OPT_OFI_Z = 0.0
 MAX_ENTRY_BODY_RATIO_SHADOW = 0.50
 EMA_PULLBACK_MAX_BODY_RATIO = 0.55
@@ -240,6 +242,7 @@ FILTER_ACTION: Dict[str, str] = {
     "EVAPORATING_BID":         "LIVE",
     "EXHAUSTION_EXTENDED":     "SHADOW",
     "ER13_EXHAUSTED":          "SHADOW",
+    "ADX_EXHAUSTED":           "SHADOW",
     "OI_QUADRANT_HOSTILE":     "SHADOW",
     "NO_1M_IGNITION":          "LIVE",
     "OPT_OFI_HOSTILE":         "SHADOW",
@@ -256,6 +259,7 @@ FILTER_ACTION_BY_PROFILE: Dict[str, Dict[str, str]] = {
         "EVAPORATING_BID": "LIVE",
         "EXHAUSTION_EXTENDED": "SHADOW",
         "ER13_EXHAUSTED": "SHADOW",
+        "ADX_EXHAUSTED": "SHADOW",
         "OI_QUADRANT_HOSTILE": "SHADOW",
         "NO_1M_IGNITION": "LIVE",
         "OPT_OFI_HOSTILE": "SHADOW",
@@ -268,6 +272,7 @@ FILTER_ACTION_BY_PROFILE: Dict[str, Dict[str, str]] = {
         "EVAPORATING_BID": "LIVE",
         "EXHAUSTION_EXTENDED": "SHADOW",
         "ER13_EXHAUSTED": "SHADOW",
+        "ADX_EXHAUSTED": "SHADOW",
         "OI_QUADRANT_HOSTILE": "SHADOW",
         "NO_1M_IGNITION": "LIVE",
         "OPT_OFI_HOSTILE": "SHADOW",
@@ -280,6 +285,7 @@ FILTER_ACTION_BY_PROFILE: Dict[str, Dict[str, str]] = {
         "EVAPORATING_BID": "LIVE",
         "EXHAUSTION_EXTENDED": "SHADOW",
         "ER13_EXHAUSTED": "SHADOW",
+        "ADX_EXHAUSTED": "SHADOW",
         "OI_QUADRANT_HOSTILE": "SHADOW",
         "NO_1M_IGNITION": "LIVE",
         "OPT_OFI_HOSTILE": "SHADOW",
@@ -307,8 +313,8 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "evaporating_bid_ratio": 0.35,
         "ema_fast": 9,
         "ema_slow": 21,
-        "adx_min": 10.0,
-        "adx_lunch_min": 12.0,
+        "adx_min": 0.0,
+        "adx_lunch_min": 0.0,
         "breakout_lookback": 6,
         "min_body_ratio": 0.25,
         "min_vol_ratio": 0.60,
@@ -349,8 +355,8 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "evaporating_bid_ratio": 0.35,
         "ema_fast": 9,
         "ema_slow": 21,
-        "adx_min": 10.0,
-        "adx_lunch_min": 12.0,
+        "adx_min": 0.0,
+        "adx_lunch_min": 0.0,
         "breakout_lookback": 6,
         "min_body_ratio": 0.25,
         "min_vol_ratio": 0.60,
@@ -391,8 +397,8 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "evaporating_bid_ratio": 0.40,
         "ema_fast": 9,
         "ema_slow": 21,
-        "adx_min": 10.0,
-        "adx_lunch_min": 12.0,
+        "adx_min": 0.0,
+        "adx_lunch_min": 0.0,
         "breakout_lookback": 6,
         "min_body_ratio": 0.25,
         "min_vol_ratio": 0.60,

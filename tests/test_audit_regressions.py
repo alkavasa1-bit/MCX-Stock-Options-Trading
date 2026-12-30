@@ -503,6 +503,67 @@ class TestDeskUpgrades(unittest.TestCase):
         w_empty = clock.effective_entry_window(prof, _ist(2027, 1, 15, 10, 0), symbol="")
         self.assertEqual(w_none, w_empty)
 
+    def test_adx_floor_disabled_and_exhaustion_shadow_parity(self) -> None:
+        from dashboard.analytics import FILTER_DISPLAY
+        from strategy.strategy_engine import StrategyEngine
+
+        cfg.validate_config(check_env_exists=False)
+        for pkey, prof in cfg.PROFILES.items():
+            self.assertEqual(prof.adx_min, 0.0, pkey)
+            self.assertEqual(prof.adx_lunch_min, 0.0, pkey)
+            self.assertEqual(cfg.filter_action("ADX_EXHAUSTED", pkey), "SHADOW", pkey)
+        self.assertIn("ADX_EXHAUSTED", FILTER_DISPLAY)
+        self.assertEqual(cfg.MAX_ENTRY_ADX_EXHAUSTED, 25.0)
+
+        bad_params = SimpleNamespace(
+            **{k: getattr(tp, k) for k in dir(tp) if k.isupper()},
+        )
+        bad_params.MAX_ENTRY_ADX_EXHAUSTED = 0.0
+        with self.assertRaises(cfg.ConfigValidationError):
+            cfg.validate_config(check_env_exists=False, params_mod=bad_params)
+
+        # Low ADX must not block EMA_PULLBACK, ORB_PDHL_BO, or SWEEP_VWAP_TRAP
+        t0 = _ist(2027, 1, 15, 10, 0)
+        nse_prof = cfg.PROFILES["NSE_STOCK"]
+        ref_prev = m.Bar("NSE_EQ|TEST", 5, t0 - timedelta(minutes=5), 100.0, 101.0, 99.0, 99.8, 1000)
+        pb_bar = m.Bar("NSE_EQ|TEST", 5, t0, 100.0, 100.7, 99.7, 100.5, 1500)
+        snap_low_adx = SimpleNamespace(
+            vwap=99.8,
+            atr14=2.0,
+            ema_fast=100.0,
+            ema_slow=99.5,
+            pdh=100.0,
+            pdl=98.0,
+            adx14=4.0,
+            er_13=0.15,
+            vol_ratio=1.5,
+        )
+        dummy_md = SimpleNamespace(
+            session_time_range=lambda *a, **kw: (0.0, 0.0, 0),
+            recent_bars_stats=lambda *a, **kw: (102.0, 99.9, 1.0),
+        )
+        eng = StrategyEngine.__new__(StrategyEngine)
+        eng.md = cast(Any, dummy_md)
+        self.assertEqual(
+            eng._eval_single_setup("EMA_PULLBACK", nse_prof, pb_bar, ref_prev, cast(Any, snap_low_adx), 0.0),
+            m.Side.CE,
+        )
+        pdhl_bar = m.Bar("NSE_EQ|TEST", 5, t0, 99.9, 101.2, 99.8, 100.9, 1500)
+        self.assertEqual(
+            eng._eval_single_setup("ORB_PDHL_BO", nse_prof, pdhl_bar, ref_prev, cast(Any, snap_low_adx), 0.0, underlying_key="NSE_EQ|TEST"),
+            m.Side.CE,
+        )
+        sweep_bar = m.Bar("NSE_EQ|TEST", 5, t0, 100.0, 100.6, 98.8, 100.5, 1500)
+        self.assertEqual(
+            eng._eval_single_setup("SWEEP_VWAP_TRAP", nse_prof, sweep_bar, ref_prev, cast(Any, snap_low_adx), 0.0, underlying_key="NSE_EQ|TEST"),
+            m.Side.CE,
+        )
+
+        # ADX_EXHAUSTED is SHADOW (tags without blocking)
+        tags: list[str] = []
+        self.assertFalse(eng._apply_filter("ADX_EXHAUSTED", "NSE_STOCK", True, tags))
+        self.assertEqual(tags, ["ADX_EXHAUSTED"])
+
 
 if __name__ == "__main__":
     unittest.main()

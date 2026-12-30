@@ -14,6 +14,7 @@ import hashlib
 from itertools import combinations
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import random
@@ -390,11 +391,16 @@ def _bootstrap_expectancy(
 
     Returns 5th/50th/95th percentile mean and % of bootstrap draws strictly > 0.
     """
-    n = len(values)
+    vals = [
+        float(x)
+        for x in values
+        if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))
+    ]
+    n = len(vals)
     if n == 0:
         return {"n": 0, "p05": 0.0, "p50": 0.0, "p95": 0.0, "prob_pos_pct": 0.0}
     if n == 1:
-        v = float(values[0])
+        v = vals[0]
         return {
             "n": 1,
             "p05": round(v, 4),
@@ -404,7 +410,6 @@ def _bootstrap_expectancy(
         }
     rng = random.Random(seed)
     inv_n = 1.0 / n
-    vals = [float(x) for x in values]
     draws = max(1, int(n_boot))
     means: List[float] = []
     pos_cnt = 0
@@ -1375,7 +1380,13 @@ def apply_instrument_lab_action(
                 if sym not in prof_by_sym:
                     return {"ok": False, "error": f"Unknown instrument: {sym}"}
                 prof = cfg.PROFILES[prof_by_sym[sym]]
-                lots = int(data.get("lots"))
+                raw_lots = data.get("lots")
+                if raw_lots is None or isinstance(raw_lots, bool):
+                    return {"ok": False, "error": f"Invalid lots value for {sym}: must be an integer."}
+                try:
+                    lots = int(raw_lots)
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": f"Invalid lots value for {sym}: {raw_lots!r}"}
                 max_cap = int(prof.max_lots_cap)
                 if lots < 1 or lots > max_cap:
                     return {

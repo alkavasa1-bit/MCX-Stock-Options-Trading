@@ -126,7 +126,7 @@ def should_auto_shutdown(now: Optional[datetime] = None) -> bool:
 
 
 def effective_entry_window(
-    profile: cfg.AssetProfile, now: datetime, symbol: str = ""
+    profile: cfg.AssetProfile, now: datetime, symbol: Optional[str] = None
 ) -> Tuple[int, int]:
     """Return DST-aware (entry_start_hhmm, entry_end_hhmm) in IST.
 

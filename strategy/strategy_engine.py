@@ -2002,7 +2002,7 @@ class StrategyEngine:
                         bar.ts,
                         m.DecisionStatus.REJECTED_ELIGIBILITY,
                         "OPT_OFI_HOSTILE",
-                        detail=f"opt_ofi_z={float(opt_ofi_val):.3f}<{min_opt_ofi:.2f}",
+                        detail=f"opt_ofi_z={float(opt_ofi_val) if opt_ofi_val is not None else 0.0:.3f}<{min_opt_ofi:.2f}",
                         signal_id=sig_id,
                         shadow_tags=tuple(chosen_shadow_tags),
                     )
@@ -2050,18 +2050,11 @@ class StrategyEngine:
                 None,
             )
 
-        max_vwap_atr = float(cfg.MAX_ENTRY_VWAP_DIST_ATR)
         max_opt_drift_r = float(cfg.MAX_ENTRY_OPT_DRIFT_5M_R)
         u_vwap_dist = entry_telemetry.get("u_vwap_dist_atr")
         u_range_pos = entry_telemetry.get("u_day_range_pos")
         opt_drift_r = entry_telemetry.get("opt_drift_5m_r")
         entry_telemetry["opt_history_ready_5m"] = opt_drift_r is not None
-        is_mcx = profile.exchange == "MCX_FO"
-        vwap_extended = (
-            (not is_mcx)
-            and u_vwap_dist is not None
-            and float(u_vwap_dist) >= max_vwap_atr
-        )
         drift_extreme = (
             (opt_drift_r is not None and float(opt_drift_r) >= max_opt_drift_r)
             or (
@@ -2073,7 +2066,7 @@ class StrategyEngine:
         if self._apply_filter(
             "EXHAUSTION_EXTENDED",
             profile_key,
-            bool(vwap_extended or drift_extreme),
+            bool(drift_extreme),
             chosen_shadow_tags,
         ):
             self._maybe_spawn_ghost(
@@ -2144,7 +2137,7 @@ class StrategyEngine:
                         bar.ts,
                         m.DecisionStatus.REJECTED_ELIGIBILITY,
                         "NO_1M_IGNITION",
-                        detail=f"opt_drift_1m_pct={float(opt_drift_1m):+.2f}%<=0",
+                        detail=f"opt_drift_1m_pct={float(opt_drift_1m) if opt_drift_1m is not None else 0.0:+.2f}%<=0",
                         signal_id=sig_id,
                         shadow_tags=tuple(chosen_shadow_tags),
                     )

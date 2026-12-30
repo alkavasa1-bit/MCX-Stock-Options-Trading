@@ -15,7 +15,7 @@ import shlex
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 from flask import Flask, Response, jsonify, render_template, request
 
@@ -1006,8 +1006,9 @@ def create_app(
     ):
         app.add_url_rule(path, endpoint=ep, view_func=lambda _f=fn: _f(ctx), methods=["POST"])
 
-    setattr(app, "notify_live_update", ctx.notify_update)
-    setattr(app, "dashboard_ctx", ctx)
+    app_any = cast(Any, app)
+    app_any.notify_live_update = ctx.notify_update
+    app_any.dashboard_ctx = ctx
     return app
 
 

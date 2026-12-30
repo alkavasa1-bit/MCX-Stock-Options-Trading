@@ -193,10 +193,12 @@ class UpstoxV3FeedClient:
             if sock is None:
                 return
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            if hasattr(socket, "TCP_KEEPALIVE"):
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 30)
-            elif hasattr(socket, "TCP_KEEPIDLE"):
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30)
+            keepalive_opt = getattr(socket, "TCP_KEEPALIVE", None)
+            keepidle_opt = getattr(socket, "TCP_KEEPIDLE", None)
+            if keepalive_opt is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, keepalive_opt, 30)
+            elif keepidle_opt is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, keepidle_opt, 30)
             if hasattr(socket, "TCP_KEEPINTVL"):
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
             if hasattr(socket, "TCP_KEEPCNT"):
@@ -717,7 +719,7 @@ class UpstoxV3FeedClient:
             self._last_token_alert_mono = now_m
             token_key = (
                 "UPSTOX_ANALYTICS_TOKEN"
-                if self.token_type == "ANALYTICS"
+                if self.token_type == "ANALYTICS"  # noqa: S105
                 else "UPSTOX_ACCESS_TOKEN"
             )
             self._emit_alert(

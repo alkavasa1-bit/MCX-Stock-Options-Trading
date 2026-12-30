@@ -563,7 +563,8 @@ class InstrumentResolver:
 
         if records is None:
             with gzip.open(today_file, "rt", encoding="utf-8") as fh:
-                records = json.load(fh)
+                loaded = json.load(fh)
+            records = loaded if isinstance(loaded, list) else []
         return self.load_records(records)
 
     def refresh_ban_and_earnings(self, today: Optional[date] = None) -> None:
@@ -643,7 +644,7 @@ class InstrumentResolver:
             return None
         for fmt in ("%d-%b-%Y", "%d-%B-%Y", "%Y-%m-%d", "%d/%m/%Y"):
             try:
-                return datetime.strptime(s[:20], fmt).date()
+                return datetime.strptime(s[:20], fmt).replace(tzinfo=IST).date()
             except ValueError:
                 continue
         return None

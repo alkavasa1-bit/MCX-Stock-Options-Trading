@@ -72,8 +72,6 @@ class _PendingExitVariant:
     last_5m_eval_bucket_iso: str = ""
     exit_stage: str = "OPEN_RISK"
     mfe_r: float = 0.0
-    gear1_active: bool = False
-    gear2_active: bool = False
 
     @property
     def current_opt_sl(self) -> float:
@@ -202,7 +200,6 @@ class _PendingExitVariant:
             profile = replace(profile, **scalar_ovs)
         prev_b, conf_pk = self._update_confirmed_peak(bid)
         eval_bid = conf_pk if conf_pk > 0 else self.peak
-        prev_sl = self.cur_sl
         stage, self.cur_sl, self.active_rung, r3_exit = exits.evaluate_classic_three_rung(
             self.entry_fill,
             self.peak,
@@ -216,9 +213,6 @@ class _PendingExitVariant:
             target_bid=bid,
             units=self.units,
         )
-        if self.cur_sl > prev_sl:
-            self.gear1_active = False
-            self.gear2_active = False
         self.exit_stage = stage
 
         bw_step_inr = float(self.vspec.get("big_winner_step_inr", 0.0) or 0.0)
@@ -245,8 +239,6 @@ class _PendingExitVariant:
                 )
                 if g2_sl > self.cur_sl:
                     self.cur_sl = g2_sl
-                    self.gear2_active = True
-                    self.gear1_active = False
 
         if r3_exit is not None:
             exit_px = self._apply_exit_slippage(bid, r3_exit)
@@ -730,9 +722,13 @@ class ShadowEvaluator:
             )
             if q is not None and q.is_fresh(now, q_max_age) and q.bid > 0:
                 sized = self._sized_exit_bid(pv, q, now)
-                live_bid = sized if sized is not None else q.bid
+                live_bid = float(sized) if sized is not None else float(q.bid)
             else:
-                live_bid = pv.last_live if (pv.last_live or 0.0) > 0 else 0.0
+                live_bid = (
+                    float(pv.last_live)
+                    if (pv.last_live is not None and pv.last_live > 0)
+                    else 0.0
+                )
             holding_trend, u_ofi_z = False, None
             if trend_ctx_fn is not None and pv.side in ("CE", "PE"):
                 holding_trend, u_ofi_z = trend_ctx_fn(

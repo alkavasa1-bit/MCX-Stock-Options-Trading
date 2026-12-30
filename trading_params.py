@@ -19,7 +19,7 @@ from typing import Dict, Tuple
 # 1. DESK RUNTIME, PAPER-ONLY LOCK, AUTO-SCHEDULE & FEED RESILIENCE
 # =============================================================================
 STRATEGY_VERSION = "v4.9"
-STRATEGY_CHECKPOINT = "cp_20261229_v49_full_overhaul"
+STRATEGY_CHECKPOINT = "cp_20261230_v49_drop_vwap_lock"
 PAPER_ONLY_MODE = True
 PAPER_DATA_COLLECTION_POLICY = "FIXED_LOTS_NO_PNL_LOCKS_NO_LOT_DOWNGRADE"
 
@@ -214,7 +214,7 @@ EVAP_BID_MIN_TICKS = 5
 MAX_PRE_ENTRY_IV_SPIKE_5M_PCT = 1.5
 # Exhaustion, Entry-Logic & Microstructure Caps
 MAX_ENTRY_VWAP_DIST_ATR = 2.25
-MAX_ENTRY_OPT_DRIFT_5M_R = 0.35
+MAX_ENTRY_OPT_DRIFT_5M_R = 0.50
 MAX_ENTRY_ER_13 = 0.40
 MIN_ENTRY_OPT_OFI_Z = 0.0
 MAX_ENTRY_BODY_RATIO_SHADOW = 0.50
@@ -234,9 +234,9 @@ MCX_SHADOW_FLOW_OFI_Z = -1.50
 
 FILTER_ACTION: Dict[str, str] = {
     "EVAPORATING_BID":         "LIVE",
-    "EXHAUSTION_EXTENDED":     "LIVE",
-    "ER13_EXHAUSTED":          "LIVE",
-    "OI_QUADRANT_HOSTILE":     "LIVE",
+    "EXHAUSTION_EXTENDED":     "SHADOW",
+    "ER13_EXHAUSTED":          "SHADOW",
+    "OI_QUADRANT_HOSTILE":     "SHADOW",
     "NO_1M_IGNITION":          "LIVE",
     "OPT_OFI_HOSTILE":         "SHADOW",
     "CLIMAX_BODY_BAR":         "SHADOW",
@@ -249,9 +249,9 @@ FILTER_ACTION: Dict[str, str] = {
 FILTER_ACTION_BY_PROFILE: Dict[str, Dict[str, str]] = {
     "CRUDEOIL": {
         "EVAPORATING_BID": "LIVE",
-        "EXHAUSTION_EXTENDED": "LIVE",
-        "ER13_EXHAUSTED": "LIVE",
-        "OI_QUADRANT_HOSTILE": "LIVE",
+        "EXHAUSTION_EXTENDED": "SHADOW",
+        "ER13_EXHAUSTED": "SHADOW",
+        "OI_QUADRANT_HOSTILE": "SHADOW",
         "NO_1M_IGNITION": "LIVE",
         "OPT_OFI_HOSTILE": "SHADOW",
         "CLIMAX_BODY_BAR": "SHADOW",
@@ -260,9 +260,9 @@ FILTER_ACTION_BY_PROFILE: Dict[str, Dict[str, str]] = {
     },
     "NATGASMINI": {
         "EVAPORATING_BID": "LIVE",
-        "EXHAUSTION_EXTENDED": "LIVE",
-        "ER13_EXHAUSTED": "LIVE",
-        "OI_QUADRANT_HOSTILE": "LIVE",
+        "EXHAUSTION_EXTENDED": "SHADOW",
+        "ER13_EXHAUSTED": "SHADOW",
+        "OI_QUADRANT_HOSTILE": "SHADOW",
         "NO_1M_IGNITION": "LIVE",
         "OPT_OFI_HOSTILE": "SHADOW",
         "CLIMAX_BODY_BAR": "SHADOW",
@@ -271,9 +271,9 @@ FILTER_ACTION_BY_PROFILE: Dict[str, Dict[str, str]] = {
     },
     "NSE_STOCK": {
         "EVAPORATING_BID": "LIVE",
-        "EXHAUSTION_EXTENDED": "LIVE",
-        "ER13_EXHAUSTED": "LIVE",
-        "OI_QUADRANT_HOSTILE": "LIVE",
+        "EXHAUSTION_EXTENDED": "SHADOW",
+        "ER13_EXHAUSTED": "SHADOW",
+        "OI_QUADRANT_HOSTILE": "SHADOW",
         "NO_1M_IGNITION": "LIVE",
         "OPT_OFI_HOSTILE": "SHADOW",
         "CLIMAX_BODY_BAR": "SHADOW",

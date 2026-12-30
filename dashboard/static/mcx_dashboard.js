@@ -3,6 +3,7 @@
   "use strict";
 
   const CSRF = document.body.dataset.csrf || "";
+  const PAGE_BOOT = Number(document.body.dataset.boot || 0);
   let activeTab = location.hash === "#forensics" ? "forensics" : (location.hash === "#lab" ? "lab" : "live");
   let activeSub = "overview";
   let fScope = "all";
@@ -57,6 +58,21 @@
       data = {};
     }
     if (!res.ok || data.ok === false) {
+      if (res.status === 403 && String(data.error || "").includes("X-Titanium-Token")) {
+        try {
+          const hr = await fetch("/health", { cache: "no-store" });
+          if (hr.ok) {
+            const hd = await hr.json();
+            const liveBoot = Number(hd && hd.boot_ts ? hd.boot_ts : 0);
+            if (PAGE_BOOT > 0 && liveBoot > PAGE_BOOT + 0.05) {
+              location.reload();
+              throw new Error("Daemon restarted — reloading dashboard to refresh token.");
+            }
+          }
+        } catch (reloadErr) {
+          if (String(reloadErr && reloadErr.message || "").includes("Daemon restarted")) throw reloadErr;
+        }
+      }
       throw new Error(data.error || `Request failed (HTTP ${res.status})`);
     }
     return data;
@@ -78,6 +94,12 @@
   /* ---- TAB 1: LIVE DESK ---- */
   function renderLive(st) {
     if (isRestarting) return;
+    const liveBoot = Number(st && st.boot_ts ? st.boot_ts : 0);
+    if (PAGE_BOOT > 0 && liveBoot > PAGE_BOOT + 0.05) {
+      isRestarting = true;
+      location.reload();
+      return;
+    }
     const lv = st.live_view || {};
     const sm = lv.summary || {};
 

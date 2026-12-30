@@ -25,18 +25,6 @@ def _floor_bar_ts(ts: datetime, tf_min: int) -> datetime:
     return ts.replace(minute=minute, second=0, microsecond=0)
 
 
-@dataclass(frozen=True)
-class OrderbookFlow:
-    has_depth: bool = False
-    top3_bid_qty: int = 0
-    top3_ask_qty: int = 0
-    top5_bid_qty: int = 0
-    top5_ask_qty: int = 0
-    top3_flow_ratio: float = 1.0
-    total_flow_ratio: float = 1.0
-    is_evaporating_bid: bool = False
-
-
 
 def classify_oi_regime(
     price_delta: Optional[float], oi_delta: Optional[int]
@@ -395,7 +383,6 @@ class _BarSeries:
     sess_date: Optional[date] = None
     sess_pv: float = 0.0
     sess_vol: float = 0.0
-    sess_bar_count: int = 0
     prev_vwap: float = 0.0
     ema_fast: float = 0.0
     ema_slow: float = 0.0
@@ -432,7 +419,6 @@ class _BarSeries:
             self.sess_date = bdate
             self.sess_pv = 0.0
             self.sess_vol = 0.0
-            self.sess_bar_count = 0
             self.prev_vwap = 0.0
             self.prev_closed_atp = 0.0
         else:
@@ -443,7 +429,6 @@ class _BarSeries:
         vol = max(0.0, float(bar.volume))
         self.sess_pv += tp * vol
         self.sess_vol += vol
-        self.sess_bar_count += 1
 
         if not self.bars:
             self.ema_fast = bar.close

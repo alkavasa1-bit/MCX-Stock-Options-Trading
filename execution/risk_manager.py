@@ -37,10 +37,6 @@ class RiskManager:
         self._lane_charges_inr: Dict[str, float] = {}
         self._symbol_trades_today: Dict[str, int] = {}
         self._manual_lane_paused: Set[str] = set()
-        self._prior_realized_pnl_inr: float = 0.0
-
-    def set_prior_realized_pnl(self, pnl_inr: float) -> None:
-        self._prior_realized_pnl_inr = float(pnl_inr or 0.0)
 
     def set_lane_paused(self, lane_key: str, paused: bool) -> None:
         lk = str(lane_key or "").upper()
@@ -55,8 +51,6 @@ class RiskManager:
     def reset_for_day(self, trading_day: date) -> None:
         if self._day == trading_day:
             return
-        if self._day is not None:
-            self._prior_realized_pnl_inr += sum(self._lane_pnl.values())
         self._day = trading_day
         self._lane_pnl.clear()
         self._lane_booked_high.clear()
@@ -297,13 +291,12 @@ def restore_risk_manager(
 ) -> Tuple[RiskManager, int]:
     """Shared deterministic RiskManager restoration from closed-trade records.
 
-    Deduplicates by trade_id, restores prior realized PnL, and replays today's closed trades.
+    Deduplicates by trade_id and replays today's closed trades.
     """
     risk = RiskManager()
     for lk in prev_paused or ():
         risk.set_lane_paused(lk, True)
     replayed = 0
-    prior_pnl = 0.0
     seen_trade_ids: Set[str] = set()
     for rec in trades:
         try:
@@ -312,10 +305,6 @@ def restore_risk_manager(
                 continue
             if tid:
                 seen_trade_ids.add(tid)
-            exit_day = str(rec.get("exit_ts") or rec.get("entry_ts") or "")[:10]
-            if len(exit_day) == 10 and exit_day < today_iso:
-                prior_pnl += float(rec.get("net_pnl_inr", 0.0) or 0.0)
-                continue
             if not str(rec.get("exit_ts", "")).startswith(today_iso):
                 continue
             ct = m.ClosedTrade.from_record(rec)
@@ -324,5 +313,4 @@ def restore_risk_manager(
         except Exception as exc:
             if on_error is not None:
                 on_error(exc)
-    risk.set_prior_realized_pnl(prior_pnl)
     return risk, replayed

@@ -21,7 +21,6 @@ from core import config as cfg
 from dashboard.analytics import FILTER_DISPLAY, compute_trade_giveback
 
 SAMPLE_GATE = 30
-SHADOW_VARIANT_KEYS: Tuple[str, ...] = tuple(cfg.SHADOW_VARIANTS.keys())
 
 
 def _resolve_variant_keys(

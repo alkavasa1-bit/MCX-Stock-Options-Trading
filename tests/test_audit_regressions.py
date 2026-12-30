@@ -6,9 +6,12 @@ Zero network calls, zero live broker calls, zero mutations to live runtime data.
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+import math
 from pathlib import Path
+import shutil
 import tempfile
 from types import SimpleNamespace
+from typing import Any, cast
 import unittest
 
 import trading_params as tp
@@ -96,6 +99,7 @@ class TestP0AuditFixes(unittest.TestCase):
                 "MCX_FO", _ist(2027, 1, 1, 18, 0), session_window=win
             )
         )
+        assert win is not None
         self.assertEqual(clock._add_hhmm_minutes(win[1], -15), 1645)
 
         # NSE_EQ excludes 15:30:00–15:30:59 CAS ticks
@@ -211,7 +215,7 @@ class TestP1AndP2AuditFixes(unittest.TestCase):
             cur_sl = entry - risk
             active_rung = 0
             prev_sl = cur_sl
-            for step in range(0, 4001):
+            for step in range(4001):
                 mfe_r = step * 0.001
                 peak = entry + mfe_r * risk
                 _stage, new_sl, new_rung, _exit_rsn = evaluate_classic_three_rung(
@@ -423,7 +427,7 @@ class TestDeskUpgrades(unittest.TestCase):
         import daemon
 
         stub = daemon.ExpansionDaemon.__new__(daemon.ExpansionDaemon)
-        stub.resolver = SimpleNamespace(
+        cast(Any, stub).resolver = SimpleNamespace(
             is_in_fo_ban=lambda sym: False,
             is_in_earnings_blackout=lambda sym, d: sym == "INFY",
         )
@@ -431,7 +435,7 @@ class TestDeskUpgrades(unittest.TestCase):
         lbl, prio = stub._compute_gate_proximity(
             cfg.PROFILES["NSE_STOCK"],
             "INFY",
-            snap,
+            cast(Any, snap),
             1500.0,
             _ist(2027, 1, 15, 10, 30),
             market_closed=False,
@@ -454,6 +458,48 @@ class TestDeskUpgrades(unittest.TestCase):
         bn = _bootstrap_expectancy(noisy, n_boot=2000, seed=42)
         self.assertLess(bn["p05"], 0.0)
         self.assertLess(bn["prob_pos_pct"], 80.0)
+
+    def test_bootstrap_expectancy_filters_nonfinite_values(self) -> None:
+        from dashboard.instrument_lab import _bootstrap_expectancy
+
+        res_all_nan = _bootstrap_expectancy([float("nan"), float("inf"), float("-inf")])
+        self.assertEqual(res_all_nan, {"n": 0, "p05": 0.0, "p50": 0.0, "p95": 0.0, "prob_pos_pct": 0.0})
+
+        res_mixed = _bootstrap_expectancy([1.0, float("nan"), 2.0, float("inf")], n_boot=500, seed=7)
+        self.assertEqual(res_mixed["n"], 2)
+        self.assertTrue(math.isfinite(res_mixed["p05"]))
+        self.assertTrue(math.isfinite(res_mixed["p50"]))
+        self.assertTrue(math.isfinite(res_mixed["p95"]))
+
+    def test_instrument_lab_set_lots_rejects_missing_or_invalid_lots(self) -> None:
+        from dashboard.instrument_lab import apply_instrument_lab_action
+
+        repo_tp = Path(__file__).resolve().parent.parent / "trading_params.py"
+        with tempfile.TemporaryDirectory() as td:
+            tp_copy = Path(td) / "trading_params.py"
+            shutil.copy2(repo_tp, tp_copy)
+            cp_dir = Path(td) / "cp"
+            for bad_payload in (
+                {"symbol": "CRUDEOIL"},
+                {"symbol": "CRUDEOIL", "lots": None},
+                {"symbol": "CRUDEOIL", "lots": True},
+                {"symbol": "CRUDEOIL", "lots": "abc"},
+            ):
+                res = apply_instrument_lab_action(
+                    "set_lots",
+                    bad_payload,
+                    params_path=tp_copy,
+                    checkpoints_dir=cp_dir,
+                    reload_live=False,
+                )
+                self.assertFalse(res["ok"])
+                self.assertIn("Invalid lots value", res["error"])
+
+    def test_effective_entry_window_accepts_none_symbol(self) -> None:
+        prof = next(iter(cfg.PROFILES.values()))
+        w_none = clock.effective_entry_window(prof, _ist(2027, 1, 15, 10, 0), symbol=None)
+        w_empty = clock.effective_entry_window(prof, _ist(2027, 1, 15, 10, 0), symbol="")
+        self.assertEqual(w_none, w_empty)
 
 
 if __name__ == "__main__":

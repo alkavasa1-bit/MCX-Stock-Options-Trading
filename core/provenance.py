@@ -176,9 +176,6 @@ def active_params_payload() -> Dict[str, Any]:
         "PROFILE_CONFIGS": {
             k: dict(v) for k, v in getattr(tp, "PROFILE_CONFIGS", {}).items()
         },
-        "MAX_ENTRY_VWAP_DIST_ATR": float(
-            getattr(tp, "MAX_ENTRY_VWAP_DIST_ATR", 2.0)
-        ),
         "MAX_ENTRY_OPT_DRIFT_5M_R": float(
             getattr(tp, "MAX_ENTRY_OPT_DRIFT_5M_R", 0.35)
         ),
@@ -208,21 +205,28 @@ def active_params_payload() -> Dict[str, Any]:
         "MAX_CHASE_R_FRAC": float(getattr(tp, "MAX_CHASE_R_FRAC", 0.15)),
         "MAX_FEE_DRAG_PCT_1R": float(getattr(tp, "MAX_FEE_DRAG_PCT_1R", 12.0)),
         "OFI_PROFIT_LOCK_ARM_R": float(getattr(tp, "OFI_PROFIT_LOCK_ARM_R", 0.90)),
-        "MIN_OPT_RISK_PCT": float(getattr(tp, "MIN_OPT_RISK_PCT", 0.08)),
+        "MIN_OPT_RISK_PCT": float(getattr(tp, "MIN_OPT_RISK_PCT", 0.025)),
+        "MAX_1R_FLOOR_INFLATION_RATIO": float(
+            getattr(tp, "MAX_1R_FLOOR_INFLATION_RATIO", 1.50)
+        ),
         "PROFIT_LOCK_CONFIRM_TICKS": int(
             getattr(tp, "PROFIT_LOCK_CONFIRM_TICKS", 1)
         ),
         "POST_RUNG2_TRAIL_TIGHT_MFE_R": float(
-            getattr(tp, "POST_RUNG2_TRAIL_TIGHT_MFE_R", 2.5)
+            getattr(tp, "POST_RUNG2_TRAIL_TIGHT_MFE_R", 2.00)
         ),
         "POST_RUNG2_TRAIL_TIGHT_R": float(
-            getattr(tp, "POST_RUNG2_TRAIL_TIGHT_R", 0.25)
+            getattr(tp, "POST_RUNG2_TRAIL_TIGHT_R", 0.20)
         ),
-        "BOOK_EVAPORATING_BID_RATIO": float(
-            getattr(tp, "BOOK_EVAPORATING_BID_RATIO", 0.40)
+        "POST_RUNG2_TRAIL_ULTRA_MFE_R": float(
+            getattr(tp, "POST_RUNG2_TRAIL_ULTRA_MFE_R", 3.00)
+        ),
+        "POST_RUNG2_TRAIL_ULTRA_TIGHT_R": float(
+            getattr(tp, "POST_RUNG2_TRAIL_ULTRA_TIGHT_R", 0.15)
         ),
         "EVAP_BID_MIN_TICKS": int(getattr(tp, "EVAP_BID_MIN_TICKS", 5)),
         "DEAD_TRADE_MAX_BARS": int(getattr(tp, "DEAD_TRADE_MAX_BARS", 6)),
+        "DEAD_TRADE_MAX_PEAK_R": float(getattr(tp, "DEAD_TRADE_MAX_PEAK_R", 0.50)),
         "STAGNATION_BARS_SINCE_PEAK": int(
             getattr(tp, "STAGNATION_BARS_SINCE_PEAK", 4)
         ),
@@ -240,6 +244,7 @@ def active_params_payload() -> Dict[str, Any]:
             getattr(tp, "PAPER_SLIPPAGE_TICKS_EXIT_TARGET", 1)
         ),
         "SHADOW_VARIANTS": dict(getattr(tp, "SHADOW_VARIANTS", {})),
+        "SHADOW_GHOST_LAB_ENABLED": bool(getattr(tp, "SHADOW_GHOST_LAB_ENABLED", True)),
         "MICRO_SHADOW_ENABLED": bool(getattr(tp, "MICRO_SHADOW_ENABLED", False)),
         "SYMBOL_PROFILES": {
             k: dict(v) for k, v in (getattr(tp, "SYMBOL_PROFILES", {}) or {}).items()
@@ -247,6 +252,60 @@ def active_params_payload() -> Dict[str, Any]:
         "MICRO_SYMBOL_PROFILES": {
             k: dict(v) for k, v in (getattr(tp, "MICRO_SYMBOL_PROFILES", {}) or {}).items()
         },
+        "ACCOUNT_CAPITAL_RS": float(getattr(tp, "ACCOUNT_CAPITAL_RS", 150000.0)),
+        "AUTO_SHUTDOWN_ENABLED": bool(getattr(tp, "AUTO_SHUTDOWN_ENABLED", False)),
+        "AUTO_SHUTDOWN_HHMM_SUMMER": int(getattr(tp, "AUTO_SHUTDOWN_HHMM_SUMMER", 2345)),
+        "AUTO_SHUTDOWN_HHMM_WINTER": int(getattr(tp, "AUTO_SHUTDOWN_HHMM_WINTER", 2359)),
+        "AUTO_START_HHMM": int(getattr(tp, "AUTO_START_HHMM", 855)),
+        "BAR_CLOSE_MAX_LATE_SEC": float(getattr(tp, "BAR_CLOSE_MAX_LATE_SEC", 45.0)),
+        "BROKERAGE_PER_ORDER_RS": float(getattr(tp, "BROKERAGE_PER_ORDER_RS", 30.0)),
+        "DAEMON_STANDBY_24X7": bool(getattr(tp, "DAEMON_STANDBY_24X7", True)),
+        "DASHBOARD_HOST": str(getattr(tp, "DASHBOARD_HOST", "127.0.0.1")),
+        "DASHBOARD_PORT": int(getattr(tp, "DASHBOARD_PORT", 8501)),
+        "EIA_CRUDE_BLACKOUT_SUMMER": list(getattr(tp, "EIA_CRUDE_BLACKOUT_SUMMER", ())),
+        "EIA_CRUDE_BLACKOUT_WINTER": list(getattr(tp, "EIA_CRUDE_BLACKOUT_WINTER", ())),
+        "EIA_CRUDE_FLATTEN_SUMMER": list(getattr(tp, "EIA_CRUDE_FLATTEN_SUMMER", ())),
+        "EIA_CRUDE_FLATTEN_WINTER": list(getattr(tp, "EIA_CRUDE_FLATTEN_WINTER", ())),
+        "EIA_NATGAS_BLACKOUT_SUMMER": list(getattr(tp, "EIA_NATGAS_BLACKOUT_SUMMER", ())),
+        "EIA_NATGAS_BLACKOUT_WINTER": list(getattr(tp, "EIA_NATGAS_BLACKOUT_WINTER", ())),
+        "EIA_NATGAS_FLATTEN_SUMMER": list(getattr(tp, "EIA_NATGAS_FLATTEN_SUMMER", ())),
+        "EIA_NATGAS_FLATTEN_WINTER": list(getattr(tp, "EIA_NATGAS_FLATTEN_WINTER", ())),
+        "FEED_PAUSE_SEC": float(getattr(tp, "FEED_PAUSE_SEC", 15.0)),
+        "FEED_QUEUE_WARN_FRAC": float(getattr(tp, "FEED_QUEUE_WARN_FRAC", 0.70)),
+        "FEED_TOKEN_EXPIRY_HOUR_IST": int(getattr(tp, "FEED_TOKEN_EXPIRY_HOUR_IST", 3)),
+        "FEED_TOKEN_EXPIRY_MINUTE_IST": int(getattr(tp, "FEED_TOKEN_EXPIRY_MINUTE_IST", 30)),
+        "GST_RATE": float(getattr(tp, "GST_RATE", 0.18)),
+        "IGNITION_ER_WINDOW": int(getattr(tp, "IGNITION_ER_WINDOW", 13)),
+        "MAX_FEED_AGE_SEC": float(getattr(tp, "MAX_FEED_AGE_SEC", 10.0)),
+        "MAX_FRICTION_SPREAD_R": float(getattr(tp, "MAX_FRICTION_SPREAD_R", 0.20)),
+        "MAX_PRE_ENTRY_IV_SPIKE_5M_PCT": float(getattr(tp, "MAX_PRE_ENTRY_IV_SPIKE_5M_PCT", 1.5)),
+        "MAX_WS_SUBSCRIPTIONS": int(getattr(tp, "MAX_WS_SUBSCRIPTIONS", 200)),
+        "MCX_ASIA_RANGE_END_HHMM_SUMMER": int(getattr(tp, "MCX_ASIA_RANGE_END_HHMM_SUMMER", 1700)),
+        "MCX_ASIA_RANGE_END_HHMM_WINTER": int(getattr(tp, "MCX_ASIA_RANGE_END_HHMM_WINTER", 1730)),
+        "MCX_BOOK_DEAD_BAND_MAX": float(getattr(tp, "MCX_BOOK_DEAD_BAND_MAX", 0.0)),
+        "MCX_BOOK_DEAD_BAND_MIN": float(getattr(tp, "MCX_BOOK_DEAD_BAND_MIN", 0.0)),
+        "MCX_OPT_CTT_SELL": float(getattr(tp, "MCX_OPT_CTT_SELL", 0.0005)),
+        "MCX_OPT_TXN_RATE": float(getattr(tp, "MCX_OPT_TXN_RATE", 0.000418)),
+        "MCX_SHADOW_FLOW_OFI_Z": float(getattr(tp, "MCX_SHADOW_FLOW_OFI_Z", 0.0)),
+        "MCX_SHADOW_IV_CRUSH_PCT_TIERS": list(getattr(tp, "MCX_SHADOW_IV_CRUSH_PCT_TIERS", ())),
+        "MCX_SHADOW_IV_CRUSH_PP_TIERS": list(getattr(tp, "MCX_SHADOW_IV_CRUSH_PP_TIERS", ())),
+        "MICRO_STUB_ABS_PX": float(getattr(tp, "MICRO_STUB_ABS_PX", 0.15)),
+        "MICRO_STUB_ENTRY_FRAC": float(getattr(tp, "MICRO_STUB_ENTRY_FRAC", 0.05)),
+        "NIFTY_SPOT_KEY": str(getattr(tp, "NIFTY_SPOT_KEY", "")),
+        "NSE_OPT_STT_SELL": float(getattr(tp, "NSE_OPT_STT_SELL", 0.0015)),
+        "NSE_OPT_TXN_RATE": float(getattr(tp, "NSE_OPT_TXN_RATE", 0.0003553)),
+        "NSE_RS_MIN_DIFF_PCT": float(getattr(tp, "NSE_RS_MIN_DIFF_PCT", 0.35)),
+        "OPT_STAMP_BUY": float(getattr(tp, "OPT_STAMP_BUY", 0.00003)),
+        "OPT_STOP_CATASTROPHIC_R": float(getattr(tp, "OPT_STOP_CATASTROPHIC_R", 1.35)),
+        "OPT_STOP_DEEP_BREACH_R": float(getattr(tp, "OPT_STOP_DEEP_BREACH_R", 0.15)),
+        "SEBI_TURNOVER_RATE": float(getattr(tp, "SEBI_TURNOVER_RATE", 0.000001)),
+        "SPRD_TIGHT_SHADOW_100_PCT": float(getattr(tp, "SPRD_TIGHT_SHADOW_100_PCT", 0.01)),
+        "SPRD_TIGHT_SHADOW_150_PCT": float(getattr(tp, "SPRD_TIGHT_SHADOW_150_PCT", 0.015)),
+        "UNDERLYING_STOP_CATASTROPHIC_R": float(getattr(tp, "UNDERLYING_STOP_CATASTROPHIC_R", 1.50)),
+        "WARMUP_15M_BARS": int(getattr(tp, "WARMUP_15M_BARS", 0)),
+        "WARMUP_5M_BARS": int(getattr(tp, "WARMUP_5M_BARS", 0)),
+        "WATCHDOG_REST_POLL_SEC": float(getattr(tp, "WATCHDOG_REST_POLL_SEC", 5.0)),
+        "WATCHDOG_REST_SILENT_SEC": float(getattr(tp, "WATCHDOG_REST_SILENT_SEC", 30.0)),
     }
 
 
@@ -288,7 +347,7 @@ def build_entry_params_snapshot(
         "fixed_lots": int(fixed_lots),
         "lot_size": int(lot_size),
         "min_opt_risk_pct": float(
-            getattr(profile, "min_opt_risk_pct", getattr(tp, "MIN_OPT_RISK_PCT", 0.06))
+            getattr(profile, "min_opt_risk_pct", getattr(tp, "MIN_OPT_RISK_PCT", 0.025))
         ),
         "sl_atr_mult": float(getattr(profile, "sl_atr_mult", 0.0)),
         "rung03_arm_r": float(getattr(profile, "rung03_arm_r", 0.0)),

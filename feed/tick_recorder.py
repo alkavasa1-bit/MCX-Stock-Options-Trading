@@ -102,6 +102,8 @@ class TickRecorder:
 
         self._q: queue.Queue[Optional[_TickItem]] = queue.Queue(maxsize=self.max_queue_size)
         self._stop_event = threading.Event()
+        self._flush_req = threading.Event()
+        self._flush_done = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._closed = False
@@ -160,7 +162,8 @@ class TickRecorder:
             for p in self.base_dir.rglob("*.jsonl.gz"):
                 try:
                     total += p.stat().st_size
-                except OSError:
+                except OSError as exc:
+                    log.debug("Skipping unreadable tick archive %s during cap check: %s", p, exc)
                     continue
         except OSError as exc:
             self.last_error = str(exc)
@@ -231,14 +234,20 @@ class TickRecorder:
                     if buffers and (
                         time.monotonic() - self._last_flush_mono >= self.flush_interval_sec
                         or self._stop_event.is_set()
+                        or self._flush_req.is_set()
                     ):
                         self._flush_buffers(buffers)
+                    if self._flush_req.is_set() and self._q.empty():
+                        self._flush_req.clear()
+                        self._flush_done.set()
                     if self._stop_event.is_set() and self._q.empty():
                         break
                     continue
 
                 if item is None:
                     self._flush_buffers(buffers)
+                    self._flush_req.clear()
+                    self._flush_done.set()
                     break
 
                 day_iso = item.quote.ts.date().isoformat()
@@ -258,18 +267,28 @@ class TickRecorder:
                     self.dropped_count += 1
 
                 total_buf = sum(len(v) for v in buffers.values())
-                if total_buf >= 2000 or (
-                    time.monotonic() - self._last_flush_mono >= self.flush_interval_sec
+                if (
+                    total_buf >= 2000
+                    or (time.monotonic() - self._last_flush_mono >= self.flush_interval_sec)
+                    or (self._flush_req.is_set() and self._q.empty())
                 ):
                     self._flush_buffers(buffers)
+                    if self._flush_req.is_set() and self._q.empty():
+                        self._flush_req.clear()
+                        self._flush_done.set()
         finally:
             self._flush_buffers(buffers)
+            self._flush_req.clear()
+            self._flush_done.set()
 
     def flush(self) -> None:
-        """Waits briefly only when called outside the hot path (tests/EOD)."""
-        deadline = time.monotonic() + 2.0
-        while not self._q.empty() and time.monotonic() < deadline:
-            time.sleep(0.01)
+        """Signals writer to drain queued items and flush RAM buffers to disk (tests/EOD)."""
+        thread = self._thread
+        if thread is None or not thread.is_alive():
+            return
+        self._flush_done.clear()
+        self._flush_req.set()
+        self._flush_done.wait(timeout=2.0)
 
     def close(self, timeout: float = 5.0) -> None:
         with self._lock:
@@ -280,9 +299,14 @@ class TickRecorder:
             thread = self._thread
         if thread is not None and thread.is_alive():
             try:
-                self._q.put_nowait(None)
+                self._q.put(None, timeout=1.0)
             except queue.Full:
-                pass
+                try:
+                    self._q.get_nowait()
+                    self.dropped_count += 1
+                    self._q.put_nowait(None)
+                except (queue.Empty, queue.Full) as exc:
+                    log.warning("TickRecorder close sentinel enqueue failed: %s", exc)
             thread.join(timeout=max(0.1, float(timeout)))
 
     def diagnostics(self) -> Dict[str, Any]:

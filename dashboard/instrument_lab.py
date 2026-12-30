@@ -86,7 +86,7 @@ def _profile_filters_map(prof_key: str) -> Dict[str, str]:
 
 def _symbol_allowed_setups(sym: str, prof_key: str) -> Tuple[List[str], List[str], List[str]]:
     """Returns (all_valid_lane_setups, active_setups, paused_setups)."""
-    prof = cfg.PROFILES[prof_key]
+    prof = cfg.get_symbol_profile(sym, prof_key)
     profile_all = list(prof.allowed_setups)
     lane_all = list(LANE_VALID_SETUPS.get(prof_key, prof.allowed_setups))
     sym_allowed_map = getattr(cfg, "SYMBOL_ALLOWED_SETUPS", {}) or {}
@@ -950,7 +950,7 @@ def build_instrument_lab_payload(
     # Build 360° payload for selected instrument
     sel_prof_key = next(pk for s, pk, _ in instruments if s == sel_sym)
     sel_lane = next(ln for s, _, ln in instruments if s == sel_sym)
-    prof = cfg.PROFILES[sel_prof_key]
+    prof = cfg.get_symbol_profile(sel_sym, sel_prof_key)
     sym_all = trades_by_sym.get(sel_sym, [])
     sym_ep = _epoch_trades_for(sel_sym)
     lane_all = trades_by_lane.get(sel_lane, [])
@@ -999,7 +999,14 @@ def build_instrument_lab_payload(
         "has_custom_window": has_custom_window,
         "profile_window_s": f"{int(prof_start):04d}–{int(prof_end):04d} IST",
         "sl_atr_mult": round(float(prof.sl_atr_mult), 2),
-        "ladder_s": " → ".join([lbl for _r, lbl in ladder_rungs] + [f"R3({prof.rung3_target_r:.1f}R)"]),
+        "ladder_s": " → ".join(
+            [lbl for _r, lbl in ladder_rungs]
+            + [
+                f"R3({prof.rung3_target_r:.2f}R)"
+                if float(prof.rung3_target_r) > 0.0
+                else "Runner (Trail)"
+            ]
+        ),
         "active_setups": active_setups,
         "blocked_setups": blocked_setups,
         "filters_s": f"{live_flt_cnt} Live · {sh_flt_cnt} Shadow",
@@ -1176,8 +1183,8 @@ def build_instrument_lab_payload(
 
     # Auto-Diff Change History & Before-vs-After
     change_history, epoch_marker = _build_change_history(ledger, sym_all, sel_sym, sel_prof_key)
-    boot_r = _bootstrap_expectancy([_sf(t.get("net_r")) for t in sym_all]) if len(sym_all) >= 5 else None
-    boot_net = _bootstrap_expectancy([_sf(t.get("net_pnl_inr")) for t in sym_all]) if len(sym_all) >= 5 else None
+    boot_r = _bootstrap_expectancy([_sf(t.get("_net_r")) for t in sym_all]) if len(sym_all) >= 5 else None
+    boot_net = _bootstrap_expectancy([_sf(t.get("_net")) for t in sym_all]) if len(sym_all) >= 5 else None
 
     return {
         "meta": {
@@ -1380,7 +1387,7 @@ def apply_instrument_lab_action(
                 sym = str(data.get("symbol") or "").strip().upper()
                 if sym not in prof_by_sym:
                     return {"ok": False, "error": f"Unknown instrument: {sym}"}
-                prof = cfg.PROFILES[prof_by_sym[sym]]
+                prof = cfg.get_symbol_profile(sym, prof_by_sym[sym])
                 raw_lots = data.get("lots")
                 if raw_lots is None or isinstance(raw_lots, bool):
                     return {"ok": False, "error": f"Invalid lots value for {sym}: must be an integer."}
@@ -1435,7 +1442,7 @@ def apply_instrument_lab_action(
                 const_name = "SYMBOL_ALLOWED_SETUPS"
                 lineno, end_lineno, val_node, ann = _find_top_level_assign(tree, const_name)
                 cur_map = dict(ast.literal_eval(val_node))
-                cur_list = list(cur_map.get(sym, cfg.PROFILES[prof_key].allowed_setups))
+                cur_list = list(cur_map.get(sym, cfg.get_symbol_profile(sym, prof_key).allowed_setups))
                 if enabled_flag:
                     if setup not in cur_list:
                         cur_list.append(setup)
@@ -1525,7 +1532,10 @@ def apply_instrument_lab_action(
         try:
             shutil.copy2(target_path, backup_path)
             tmp_path = target_path.with_suffix(".py.tmp")
-            tmp_path.write_text(new_src, encoding="utf-8")
+            with tmp_path.open("w", encoding="utf-8") as fh:
+                fh.write(new_src)
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp_path, target_path)
         except Exception as exc:
             return {"ok": False, "error": f"Failed writing trading_params.py: {exc}"}

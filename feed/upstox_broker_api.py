@@ -18,6 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from core import config as cfg
 from core.io_utils import https_request, https_urlopen
 from feed.v3_feed import read_access_token_readonly
 
@@ -31,7 +32,9 @@ UPSTOX_SCHEME = "https"
 PATH_V2_BROKERAGE = "/v2/charges/brokerage"
 PATH_V2_MARKET_TIMINGS = "/v2/market/timings/{date}"
 PATH_V2_MARKET_STATUS = "/v2/market/status/{exchange}"
+PATH_V2_OPTION_CHAIN = "/v2/option/chain"
 PATH_V3_OPTION_GREEK = "/v3/market-quote/option-greek"
+PATH_V3_FULL_QUOTES = "/v3/market-quote/quotes"
 
 
 class LiveDataUnavailableError(RuntimeError):
@@ -100,7 +103,13 @@ def retry_live_zero_fallback(
         except Exception as exc:
             last_exc = exc
         if attempt < max_attempts:
-            sleep_fn(float(retry_delay_sec))
+            retry_after = getattr(last_exc, "retry_after_sec", None)
+            delay = (
+                max(0.1, min(30.0, float(retry_after)))
+                if retry_after is not None
+                else float(retry_delay_sec)
+            )
+            sleep_fn(delay)
     raise LiveDataUnavailableError(
         f"Live Upstox data unavailable after {max_attempts} attempts "
         f"({retry_delay_sec:.1f}s retry): {last_exc}"
@@ -142,6 +151,7 @@ class UpstoxBrokerAPI:
         hdrs = {
             "Authorization": f"Bearer {token}",
             "Accept": "application/json",
+            "User-Agent": cfg.HTTP_USER_AGENT,
         }
         if json_body:
             hdrs["Content-Type"] = "application/json"
@@ -176,6 +186,17 @@ class UpstoxBrokerAPI:
                     raise BrokerForbiddenError(
                         f"HTTP 403 Forbidden on {path}", status_code=403
                     ) from exc
+                if exc.code == 429:
+                    raw_ra = exc.headers.get("Retry-After") if exc.headers else None
+                    if raw_ra:
+                        try:
+                            setattr(
+                                exc,
+                                "retry_after_sec",
+                                max(0.1, min(30.0, float(str(raw_ra).strip()))),
+                            )
+                        except (TypeError, ValueError):
+                            pass
                 raise
             finally:
                 exc.close()
@@ -223,6 +244,55 @@ class UpstoxBrokerAPI:
             sleep_fn=self._sleep_fn,
         )
 
+    def get_full_quotes_v3(
+        self,
+        instrument_keys: Iterable[str],
+        *,
+        max_attempts: Optional[int] = None,
+        timeout_sec: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Queries GET /v3/market-quote/quotes in batches of up to 500 keys and
+        returns merged `data` dict (read-only snapshot/reconnect recovery).
+        """
+        keys = list(dict.fromkeys(str(k).strip() for k in instrument_keys if str(k).strip()))
+        if not keys:
+            return {"status": "success", "data": {}}
+        merged: Dict[str, Any] = {}
+        attempts = self._max_retries if max_attempts is None else int(max_attempts)
+        for idx in range(0, len(keys), 500):
+            batch = keys[idx : idx + 500]
+            url = self._build_url(PATH_V3_FULL_QUOTES, {"instrument_key": ",".join(batch)})
+            resp = retry_live_zero_fallback(
+                lambda _u=url: self._request_json(_u, method="GET", timeout_sec=timeout_sec),
+                retry_delay_sec=self._retry_delay_sec,
+                max_attempts=attempts,
+                sleep_fn=self._sleep_fn,
+            )
+            data = resp.get("data") if isinstance(resp, dict) else None
+            if isinstance(data, dict):
+                merged.update(data)
+        return {"status": "success", "data": merged}
+
+    def get_option_chain_v2(
+        self,
+        instrument_key: str,
+        expiry_date: str,
+        *,
+        timeout_sec: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Queries GET /v2/option/chain (NSE/index only; Upstox does not support MCX)."""
+        ikey = str(instrument_key).strip()
+        if not ikey:
+            raise ValueError("instrument_key must be non-empty")
+        if ikey.upper().startswith("MCX_"):
+            raise ValueError("Upstox /v2/option/chain is not supported for MCX instruments")
+        url = self._build_url(
+            PATH_V2_OPTION_CHAIN,
+            {"instrument_key": ikey, "expiry_date": str(expiry_date).strip()},
+        )
+        return self._request_json(url, method="GET", timeout_sec=timeout_sec)
+
+
     def get_market_timings(self, date_iso: str) -> Dict[str, Any]:
         """Queries GET /v2/market/timings/{date} for official exchange session windows.
         Raises BrokerForbiddenError cleanly on HTTP 403 so callers can circuit-break.
@@ -262,3 +332,4 @@ class UpstoxBrokerAPI:
             max_attempts=attempts,
             sleep_fn=self._sleep_fn,
         )
+

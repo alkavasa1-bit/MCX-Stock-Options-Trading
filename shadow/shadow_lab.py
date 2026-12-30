@@ -222,7 +222,7 @@ class ShadowStrategyLab:
         setup_reason: str = "",
     ) -> Optional[ShadowPosition]:
         self._roll_day(now.date())
-        profile = cfg.PROFILES[profile_key]
+        profile = cfg.get_symbol_profile(symbol, profile_key)
         if self._has_open(tag, symbol):
             return None
         price = shadow_entry_price(profile, contract, quote, now)
@@ -260,6 +260,9 @@ class ShadowStrategyLab:
         min_opt_pct = float(getattr(profile, "min_opt_risk_pct", cfg.MIN_OPT_RISK_PCT))
         min_opt_risk = max(4.0 * contract.tick_size, min_opt_pct * entry_fill)
         raw_struct = delta_used * u_sl_dist
+        max_infl = float(getattr(cfg, "MAX_1R_FLOOR_INFLATION_RATIO", 1.50))
+        if raw_struct < min_opt_risk and raw_struct > 0.0 and (opt_risk_pts / raw_struct) > max_infl:
+            return None
         if raw_struct < min_opt_risk and delta_used > 0:
             u_sl_dist = max(u_sl_dist, opt_risk_pts / max(0.25, delta_used))
         u_sl = (
@@ -552,7 +555,7 @@ class ShadowStrategyLab:
     ) -> Optional[Dict[str, Any]]:
         if pos.pending_exit_reason:
             return self._close_shadow(sid, live_bid, pos.pending_exit_reason, now)
-        profile = cfg.PROFILES[pos.profile_key]
+        profile = cfg.get_symbol_profile(pos.symbol, pos.profile_key)
         units = pos.total_units
         prior_floor = pos.current_opt_sl
         exits.capture_entry_iv(pos, opt_micro)
@@ -721,7 +724,7 @@ class ShadowStrategyLab:
             return closed_recs
         dead_max_bars = int(getattr(cfg, "DEAD_TRADE_MAX_BARS", 6))
         stag_bars = int(getattr(cfg, "STAGNATION_BARS_SINCE_PEAK", 4))
-        dead_max_peak_r = float(getattr(cfg, "DEAD_TRADE_MAX_PEAK_R", 0.35))
+        dead_max_peak_r = float(getattr(cfg, "DEAD_TRADE_MAX_PEAK_R", 0.50))
         for sid, pos in list(self.open_shadows.items()):
             if shadow_id is not None and sid != shadow_id:
                 continue
@@ -746,29 +749,43 @@ class ShadowStrategyLab:
         return closed_recs
 
     def check_clock_exits(self, md: MarketDataStore, now: datetime) -> int:
-        """Flattens shadow positions that hit EIA flatten window (PositionManager
-        parity).
+        """Flattens shadow positions on EOD cutoff or EIA flatten window
+        (PositionManager parity).
         """
         closed = 0
+        hm = clock.hhmm(now)
+        is_summer = clock.is_us_dst(now)
         for sid, pos in list(self.open_shadows.items()):
-            if clock.is_eia_flatten_window(
+            profile = cfg.get_symbol_profile(pos.symbol, pos.profile_key)
+            eod_hm = (
+                profile.eod_flatten_hhmm_summer
+                if is_summer
+                else profile.eod_flatten_hhmm_winter
+            )
+            exit_reason: Optional[str] = None
+            if pos.entry_ts.date() < now.date() or hm >= eod_hm:
+                exit_reason = "EXIT_EOD"
+            elif clock.is_eia_flatten_window(
                 pos.symbol,
                 now,
                 active_rung=pos.active_rung,
                 profit_locked=exits.is_profit_locked(pos),
             ):
-                q = md.latest_quote(pos.contract.instrument_key)
-                px = (
-                    book_price(q, pos.contract, m.OrderSide.SELL, pos.lots, is_exit=True)
-                    if q and q.is_fresh(now, effective_quote_max_age(q))
-                    else None
-                )
-                if px is None:
-                    pos.pending_exit_reason = "EXIT_EIA_FLATTEN"
-                    self.persist_state()
-                    continue
-                self._close_shadow(sid, px, "EXIT_EIA_FLATTEN", now)
-                closed += 1
+                exit_reason = "EXIT_EIA_FLATTEN"
+            if exit_reason is None:
+                continue
+            q = md.latest_quote(pos.contract.instrument_key)
+            px = (
+                book_price(q, pos.contract, m.OrderSide.SELL, pos.lots, is_exit=True)
+                if q and q.is_fresh(now, effective_quote_max_age(q))
+                else None
+            )
+            if px is None:
+                pos.pending_exit_reason = exit_reason
+                self.persist_state()
+                continue
+            self._close_shadow(sid, px, exit_reason, now)
+            closed += 1
         return closed
 
     def flatten_all(

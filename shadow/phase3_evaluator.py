@@ -18,10 +18,12 @@ Fixes the V5.0 draft's statistical traps:
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 from collections import defaultdict
 from datetime import datetime
 import gzip
 import json
+import logging
 import math
 from pathlib import Path
 import random
@@ -32,6 +34,8 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from core import clock
 from core import config as cfg
 from core.io_utils import append_jsonl_locked, read_jsonl
+
+log = logging.getLogger("shadow.phase3_evaluator")
 
 LANE_MIN_TRADES_DEFAULT = 60
 SYMBOL_MIN_TRADES_DEFAULT = 20
@@ -305,6 +309,39 @@ def _extra_slippage_inr(row: Dict[str, Any], mult: float) -> float:
     return (mult - 1.0) * float(entry_ticks + exit_ticks) * row["tick_size"] * row["units"]
 
 
+def _load_tick_ask_index(
+    ticks_dir: Path, day_iso: str, symbol: str
+) -> Dict[str, Tuple[List[float], List[float]]]:
+    """Loads and sorts non-snapshot ask quotes once per (day_iso, symbol) archive."""
+    fp = ticks_dir / day_iso / f"{symbol}.jsonl.gz"
+    if not fp.is_file():
+        return {}
+    buckets: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
+    try:
+        with gzip.open(fp, "rt", encoding="utf-8") as gz:
+            for line in gz:
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                if rec.get("sn"):
+                    continue
+                k = str(rec.get("k") or "")
+                ts_raw = rec.get("t")
+                ask = _sf(rec.get("a"), 0.0) or 0.0
+                if not k or not ts_raw or ask <= 0.0:
+                    continue
+                dt = clock.to_ist(datetime.fromisoformat(ts_raw))
+                buckets[k].append((dt.timestamp(), ask))
+    except Exception as exc:
+        log.debug("Failed reading tick archive %s: %s", fp, exc)
+        return {}
+    index: Dict[str, Tuple[List[float], List[float]]] = {}
+    for k, pts in buckets.items():
+        pts.sort(key=lambda item: item[0])
+        index[k] = ([p[0] for p in pts], [p[1] for p in pts])
+    return index
+
+
 def lookup_tick_ask_after(
     ticks_dir: Path,
     day_iso: str,
@@ -313,33 +350,28 @@ def lookup_tick_ask_after(
     target_ts: datetime,
     *,
     max_window_sec: float = 60.0,
+    _index_cache: Optional[
+        Dict[Tuple[str, str], Dict[str, Tuple[List[float], List[float]]]]
+    ] = None,
 ) -> Optional[float]:
     """Looks up first non-snapshot ask quote >= target_ts within max_window_sec."""
-    fp = ticks_dir / day_iso / f"{symbol}.jsonl.gz"
-    if not fp.is_file() or not contract_key:
+    if not contract_key:
         return None
+    cache_key = (day_iso, symbol)
+    if _index_cache is not None:
+        if cache_key not in _index_cache:
+            _index_cache[cache_key] = _load_tick_ask_index(ticks_dir, day_iso, symbol)
+        sym_idx = _index_cache[cache_key]
+    else:
+        sym_idx = _load_tick_ask_index(ticks_dir, day_iso, symbol)
+    series = sym_idx.get(contract_key)
+    if not series:
+        return None
+    ts_list, ask_list = series
     target_s = target_ts.timestamp()
-    try:
-        with gzip.open(fp, "rt", encoding="utf-8") as gz:
-            for line in gz:
-                if not line.strip():
-                    continue
-                rec = json.loads(line)
-                if rec.get("k") != contract_key or rec.get("sn"):
-                    continue
-                ts_raw = rec.get("t")
-                ask = _sf(rec.get("a"), 0.0) or 0.0
-                if not ts_raw or ask <= 0.0:
-                    continue
-                dt = clock.to_ist(datetime.fromisoformat(ts_raw))
-                delta_s = dt.timestamp() - target_s
-                if delta_s < 0.0:
-                    continue
-                if delta_s <= max_window_sec:
-                    return ask
-                return None
-    except Exception:
-        return None
+    pos = bisect_left(ts_list, target_s)
+    if pos < len(ts_list) and (ts_list[pos] - target_s) <= max_window_sec:
+        return ask_list[pos]
     return None
 
 
@@ -350,7 +382,9 @@ def compute_delay_stress(
     delay_sec: float = 15.0,
     max_window_sec: float = 60.0,
 ) -> Dict[str, Any]:
-    """Evaluates real recorded-tick fill delay (+15s); never fabricates missing ticks."""
+    """Evaluates real recorded-tick fill delay (+15s) with matching entry slippage;
+    never fabricates missing ticks.
+    """
     if not rows or not ticks_dir.is_dir():
         return {
             "mode": "UNAVAILABLE_NO_TICKS",
@@ -361,12 +395,15 @@ def compute_delay_stress(
         }
     matched = 0
     total_delta = 0.0
+    entry_slip_ticks = max(0, int(getattr(cfg, "PAPER_SLIPPAGE_TICKS_ENTRY", 1)))
+    idx_cache: Dict[Tuple[str, str], Dict[str, Tuple[List[float], List[float]]]] = {}
     for r in rows:
         if not r["entry_ts"] or not r["contract_key"]:
             continue
         try:
             ent_dt = clock.to_ist(datetime.fromisoformat(r["entry_ts"]))
-        except ValueError:
+        except ValueError as exc:
+            log.debug("Skipping row with invalid entry_ts %r: %s", r["entry_ts"], exc)
             continue
         target_dt = datetime.fromtimestamp(ent_dt.timestamp() + float(delay_sec), clock.IST)
         delayed_ask = lookup_tick_ask_after(
@@ -376,12 +413,15 @@ def compute_delay_stress(
             r["contract_key"],
             target_dt,
             max_window_sec=max_window_sec,
+            _index_cache=idx_cache,
         )
         if delayed_ask is None:
             continue
         matched += 1
-        # Worse entry price (higher ask) reduces PnL; better entry improves PnL
-        total_delta += (r["entry_fill"] - delayed_ask) * r["units"]
+        tick_sz = float(r.get("tick_size") or 0.0)
+        delayed_fill = delayed_ask + (entry_slip_ticks * tick_sz)
+        # Worse entry price (higher fill) reduces PnL; better entry improves PnL
+        total_delta += (r["entry_fill"] - delayed_fill) * r["units"]
     if matched == 0:
         return {
             "mode": "UNAVAILABLE_NO_MATCHED_TICKS",

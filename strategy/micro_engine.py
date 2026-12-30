@@ -73,9 +73,17 @@ class MicroEngine:
         mp: cfg.MicroSymbolProfile,
         now: datetime,
     ) -> bool:
+        if getattr(self.resolver, "is_bod_stale", lambda: False)():
+            return False
+        is_hol = (
+            self.resolver.is_exchange_holiday(now.date(), profile.exchange)
+            if hasattr(self.resolver, "is_exchange_holiday")
+            else False
+        )
         ex_open = clock.is_exchange_market_open(
             profile.exchange,
             now,
+            is_holiday=is_hol,
             session_window=(
                 self.resolver.session_window_for(now.date(), profile.exchange)
                 if hasattr(self.resolver, "session_window_for")
@@ -440,6 +448,12 @@ class MicroEngine:
             opt_risk_pts = compute_opt_risk_pts(
                 profile, cand.tick_size, opt_q.ask, live_delta, u_sl_dist
             )
+            min_opt_pct = float(getattr(profile, "min_opt_risk_pct", cfg.MIN_OPT_RISK_PCT))
+            min_opt_risk = max(4.0 * cand.tick_size, min_opt_pct * opt_q.ask)
+            raw_struct = live_delta * u_sl_dist
+            max_infl = float(getattr(cfg, "MAX_1R_FLOOR_INFLATION_RATIO", 1.50))
+            if raw_struct < min_opt_risk and raw_struct > 0.0 and (opt_risk_pts / raw_struct) > max_infl:
+                continue
             opt_ms = self.md.microstructure(cand.instrument_key, now=now)
             coherent, drift_1m_pct, drift_5m_r = self._option_flow_coherent(
                 setup_name, cand, opt_q, opt_ms, opt_risk_pts, mp, now

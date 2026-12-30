@@ -193,7 +193,12 @@ def book_price_with_depth(
         if not remaining:
             return value / quantity, False, 100.0
     if is_exit or allow_thin_fill:
-        fallback_px = last_px if last_px > 0 else ref_px
+        safe_ref = (
+            0.0
+            if (is_exit and (not buying) and ref_px <= cfg.MICRO_STUB_ABS_PX)
+            else ref_px
+        )
+        fallback_px = last_px if last_px > 0 else safe_ref
         if fallback_px > 0:
             value += remaining * fallback_px
             cov_pct = round((covered / quantity) * 100.0, 2) if quantity > 0 else 0.0

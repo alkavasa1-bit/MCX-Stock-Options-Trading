@@ -18,7 +18,13 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core import clock
 from core import config as cfg
-from dashboard.analytics import FILTER_DISPLAY, compute_trade_giveback
+from dashboard.analytics import (
+    FILTER_DISPLAY,
+    compute_trade_giveback,
+    fmt_inr as _base_fmt_inr,
+    num_sign as _sign,
+    safe_float as _sf,
+)
 
 SAMPLE_GATE = 30
 
@@ -66,33 +72,8 @@ SESSION_SLOTS = (
 )
 
 
-def _sf(val: Any, default: float = 0.0) -> float:
-    try:
-        f = float(val)
-        return f if math.isfinite(f) else default
-    except (TypeError, ValueError):
-        return default
-
-
-def _sign(val: float, eps: float = 0.5) -> int:
-    if val > eps:
-        return 1
-    if val < -eps:
-        return -1
-    return 0
-
-
 def fmt_inr(val: float, signed: bool = True) -> str:
-    n = round(_sf(val))
-    if signed:
-        if n > 0:
-            return f"+₹{n:,}"
-        if n < 0:
-            return f"-₹{abs(n):,}"
-        return "₹0"
-    if n < 0:
-        return f"-₹{abs(n):,}"
-    return f"₹{n:,}"
+    return _base_fmt_inr(val, signed=signed)
 
 
 def fmt_pct(val: Optional[float], digits: int = 1, signed: bool = False) -> str:
@@ -782,7 +763,7 @@ def _active_trading_state() -> Tuple[set, set, set, set, set]:
             active_setups.update(str(x) for x in sym_setups[sym])
         else:
             pk = sym if sym in cfg.PROFILES else "NSE_STOCK"
-            active_setups.update(str(x) for x in cfg.PROFILES[pk].allowed_setups)
+            active_setups.update(str(x) for x in cfg.get_symbol_profile(sym, pk).allowed_setups)
 
     active_variants = {k for k in (getattr(cfg, "SHADOW_VARIANTS", {}) or {}).keys() if k != "V0_BASELINE"}
     live_filters: set = set()

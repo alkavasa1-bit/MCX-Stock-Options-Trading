@@ -15,9 +15,6 @@ import unittest
 from core import clock
 from shadow.phase3_evaluator import (
     bootstrap_expectancy,
-    compute_delay_stress,
-    compute_feature_rank_ics,
-    evaluate_group,
     run_phase3_evaluation,
     spearman_rank_ic,
 )
@@ -184,7 +181,12 @@ class TestPhase3Math(unittest.TestCase):
             self.assertEqual(ds_no["mode"], "UNAVAILABLE_NO_TICKS")
             self.assertIsNone(ds_no["delay_delta_inr"])
 
-            # With recorded .jsonl.gz tick at +18s showing ask=102.0 (-200 INR adverse drift)
+            # With recorded .jsonl.gz tick at +18s showing ask=102.0 (-200 INR adverse drift
+            # when entry_fill=100.10 includes 1-tick entry slippage matching delayed_fill=102.10)
+            raw_slipped = _make_shadow_rec(0, entry_fill=100.10, net_r=0.5, gross_pnl=600.0)
+            (rdir / "shadow_micro_trades.jsonl").write_text(
+                json.dumps(raw_slipped) + "\n", encoding="utf-8"
+            )
             day_dir = tdir / "2027-01-06"
             day_dir.mkdir(parents=True)
             t_delay = _ist(2027, 1, 6, 16, 0, 18)
@@ -209,6 +211,26 @@ class TestPhase3Math(unittest.TestCase):
             self.assertEqual(ds_yes["matched"], 1)
             self.assertAlmostEqual(ds_yes["delay_delta_inr"], -200.0, places=2)
             self.assertAlmostEqual(ds_yes["stressed_net_pnl_inr"], 320.0, places=2)
+
+            # Zero price drift (ask=100.0 at t+18s, entry_fill=100.10) must yield 0.0 delta
+            with gzip.open(day_dir / "CRUDEOIL.jsonl.gz", "wt", encoding="utf-8") as gz:
+                gz.write(
+                    json.dumps(
+                        {
+                            "t": t_delay.isoformat(),
+                            "k": "MCX_FO|CRUDEOIL_6000_CE",
+                            "a": 100.0,
+                            "b": 99.8,
+                            "p": 99.9,
+                        }
+                    )
+                    + "\n"
+                )
+            rep_zero = run_phase3_evaluation(
+                rdir, ticks_dir=tdir, lane_min_n=1, symbol_min_n=1, replay_ticks=True
+            )
+            ds_zero = rep_zero["lane_cartridge_gates"]["MCX_CRUDE|MICRO_LEVEL_IGNITION"]["delay_stress"]
+            self.assertAlmostEqual(ds_zero["delay_delta_inr"], 0.0, places=2)
 
     def test_bootstrap_se_and_ci_width_and_baseline_compare(self) -> None:
         b = bootstrap_expectancy([1.0, -1.0] * 10)

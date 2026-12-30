@@ -130,13 +130,13 @@ STOCK_UNIVERSE: Tuple[str, ...] = (
 # Explicit fixed lots per symbol — NEVER downgraded or blocked on PnL/drawdown/thin depth
 FIXED_LOTS_BY_SYMBOL: Dict[str, int] = {
     "CRUDEOIL": 2,
-    "NATGASMINI": 1,
-    "SUNPHARMA": 3,
-    "LT": 3,
-    "M&M": 2,
+    "NATGASMINI": 3,
+    "SUNPHARMA": 4,
+    "LT": 4,
+    "M&M": 3,
     "BHARTIARTL": 2,
-    "RELIANCE": 2,
-    "HDFCBANK": 1,
+    "RELIANCE": 3,
+    "HDFCBANK": 2,
     "ICICIBANK": 1,
     "INFY": 1,
 }
@@ -175,8 +175,10 @@ SYMBOL_ALLOWED_SETUPS: Dict[str, Tuple[str, ...]] = {
 DEAD_TRADE_MAX_PEAK_R = 0.50
 DEAD_TRADE_MAX_BARS = 6
 STAGNATION_BARS_SINCE_PEAK = 4
-POST_RUNG2_TRAIL_TIGHT_MFE_R = 2.50
-POST_RUNG2_TRAIL_TIGHT_R = 0.25
+POST_RUNG2_TRAIL_TIGHT_MFE_R = 2.00
+POST_RUNG2_TRAIL_TIGHT_R = 0.20
+POST_RUNG2_TRAIL_ULTRA_MFE_R = 3.00
+POST_RUNG2_TRAIL_ULTRA_TIGHT_R = 0.15
 
 # Instant exit on >=1.35R option drop (guarded against micro-stubs)
 OPT_STOP_CATASTROPHIC_R = 1.35
@@ -195,8 +197,10 @@ MICRO_STUB_ENTRY_FRAC = 0.05
 # 5. REFERENCE CAPITAL POOL (TELEMETRY ONLY — NO PNL LOCKS) & FRICTION TELEMETRY
 # =============================================================================
 ACCOUNT_CAPITAL_RS = 150_000.0
-# Global fallback floor (per-lane min_opt_risk_pct takes precedence)
-MIN_OPT_RISK_PCT = 0.08
+# Global fallback floor (per-lane min_opt_risk_pct takes precedence; hard-capped <= 4%)
+MIN_OPT_RISK_PCT = 0.025
+# Hard anti-fabrication cap: reject entry if FLOOR clamp inflates structural 1R above this ratio
+MAX_1R_FLOOR_INFLATION_RATIO = 1.50
 # Retail friction threshold (spread telemetry)
 MAX_FRICTION_SPREAD_R = 0.20
 # Fee-drag threshold in percent (0-100 scale, matching fee_drag_pct_1r telemetry)
@@ -210,14 +214,12 @@ OFI_PROFIT_LOCK_ARM_R = 0.90
 # Rolling 13-bar Kaufman ER (telemetry only)
 IGNITION_ER_WINDOW = 13
 
-# Orderbook Flow Guard (5-tick rolling top3_flow_ratio EVAPORATING_BID)
-BOOK_EVAPORATING_BID_RATIO = 0.40
+# Orderbook Flow Guard (5-tick rolling top3_flow_ratio EVAPORATING_BID; ratio lives per profile)
 EVAP_BID_MIN_TICKS = 5
 
 # Filter Governance: LIVE = enforce & log ghost; SHADOW = log tag without blocking; OFF = skip
 MAX_PRE_ENTRY_IV_SPIKE_5M_PCT = 1.5
 # Exhaustion, Entry-Logic & Microstructure Caps
-MAX_ENTRY_VWAP_DIST_ATR = 2.25
 MAX_ENTRY_OPT_DRIFT_5M_R = 0.50
 MAX_ENTRY_ER_13 = 0.40
 # Late-cycle ADX exhaustion shadow cap; profile adx_min=0.0 disables lagging low-ADX floor
@@ -315,7 +317,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "ema_slow": 21,
         "adx_min": 0.0,
         "adx_lunch_min": 0.0,
-        "breakout_lookback": 6,
         "min_body_ratio": 0.25,
         "min_vol_ratio": 0.60,
         "min_premium": 5.0,
@@ -326,8 +327,8 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "min_day_vol_lots": 10,
         "delta_bounds": (0.28, 0.82),
         "sl_atr_mult": 1.40,
-        "min_opt_risk_pct": 0.06,
-        "max_opt_risk_pct": 0.18,
+        "min_opt_risk_pct": 0.025,
+        "max_opt_risk_pct": 0.12,
         "opt_stop_confirm_ticks": 1,
         "rung03_arm_r": 0.0,
         "rung03_floor_r": -0.30,
@@ -336,8 +337,8 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "rung2_arm_r": 1.50,
         "rung2_floor_r": 1.15,
         "post_rung2_trail_r": 0.35,
-        "rung3_target_r": 2.75,
-        "extra_rungs": ((0.65, 0.15),),
+        "rung3_target_r": 2.50,
+        "extra_rungs": ((0.65, 0.25),),
         "capital_rs": 150_000.0,
         "max_lots_cap": 2,
         "max_concurrent": 1,
@@ -357,7 +358,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "ema_slow": 21,
         "adx_min": 0.0,
         "adx_lunch_min": 0.0,
-        "breakout_lookback": 6,
         "min_body_ratio": 0.25,
         "min_vol_ratio": 0.60,
         "min_premium": 5.0,
@@ -368,8 +368,8 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "min_day_vol_lots": 10,
         "delta_bounds": (0.28, 0.82),
         "sl_atr_mult": 1.60,
-        "min_opt_risk_pct": 0.06,
-        "max_opt_risk_pct": 0.22,
+        "min_opt_risk_pct": 0.015,
+        "max_opt_risk_pct": 0.14,
         "opt_stop_confirm_ticks": 1,
         "rung03_arm_r": 0.0,
         "rung03_floor_r": -0.30,
@@ -378,7 +378,7 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "rung2_arm_r": 1.50,
         "rung2_floor_r": 1.00,
         "post_rung2_trail_r": 0.35,
-        "rung3_target_r": 2.75,
+        "rung3_target_r": 2.50,
         "extra_rungs": (),
         "capital_rs": 150_000.0,
         "max_lots_cap": 3,
@@ -399,7 +399,6 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "ema_slow": 21,
         "adx_min": 0.0,
         "adx_lunch_min": 0.0,
-        "breakout_lookback": 6,
         "min_body_ratio": 0.25,
         "min_vol_ratio": 0.60,
         "min_premium": 5.0,
@@ -409,9 +408,9 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "min_depth_lots_mult": 1,
         "min_day_vol_lots": 10,
         "delta_bounds": (0.28, 0.82),
-        "sl_atr_mult": 1.50,
-        "min_opt_risk_pct": 0.08,
-        "max_opt_risk_pct": 0.22,
+        "sl_atr_mult": 1.20,
+        "min_opt_risk_pct": 0.03,
+        "max_opt_risk_pct": 0.14,
         "opt_stop_confirm_ticks": 1,
         "rung03_arm_r": 0.0,
         "rung03_floor_r": -0.30,
@@ -420,10 +419,10 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "rung2_arm_r": 1.50,
         "rung2_floor_r": 1.15,
         "post_rung2_trail_r": 0.35,
-        "rung3_target_r": 2.50,
-        "extra_rungs": ((0.65, 0.15),),
+        "rung3_target_r": 2.25,
+        "extra_rungs": ((0.65, 0.25),),
         "capital_rs": 150_000.0,
-        "max_lots_cap": 3,
+        "max_lots_cap": 4,
         "max_concurrent": 6,
     },
 }
@@ -463,9 +462,43 @@ SHADOW_VARIANTS: Dict[str, Dict[str, object]] = {
         "mode": "CLASSIC_3RUNG",
         "extra_rungs": ((0.70, 0.20),),
     },
-    "V7_STRUCTURAL_R": {
-        "mode": "CLASSIC_3RUNG",
-        "use_structural_r": True,
+    # Orthogonal non-ATR challenger: Pure Per-Lot INR Fixed-Step Trailing Ladder
+    # (0% ATR, 0% R-multiples, 0% underlying SL — head-to-head vs live R-rungs)
+    "V7_INR_STEP_LADDER": {
+        "mode": "INR_STEP_LADDER",
+        "ladders": {
+            "CRUDEOIL": {
+                "init_sl_inr": -1000.0,
+                "steps": (
+                    (500.0, -250.0),
+                    (800.0, 300.0),
+                    (1000.0, 500.0),
+                    (1500.0, 1000.0),
+                    (2000.0, 1750.0),
+                ),
+                "step_inc_inr": 400.0,
+            },
+            "NATGASMINI": {
+                "init_sl_inr": -400.0,
+                "steps": (
+                    (250.0, -100.0),
+                    (400.0, 150.0),
+                    (600.0, 350.0),
+                    (900.0, 650.0),
+                ),
+                "step_inc_inr": 200.0,
+            },
+            "NSE_STOCK": {
+                "init_sl_inr": -850.0,
+                "steps": (
+                    (450.0, -200.0),
+                    (700.0, 250.0),
+                    (1000.0, 550.0),
+                    (1400.0, 1000.0),
+                ),
+                "step_inc_inr": 350.0,
+            },
+        },
     },
     # Unconfounded V5.1 R-ladder shadow hypotheses (do not alter live profiles)
     "V8_R045_SHIELD": {
@@ -475,16 +508,89 @@ SHADOW_VARIANTS: Dict[str, Dict[str, object]] = {
     },
     "V9_BRIDGE_115": {
         "mode": "CLASSIC_3RUNG",
-        "extra_rungs": ((0.65, 0.15), (1.15, 0.70)),
+        "extra_rungs": ((0.65, 0.25), (1.15, 0.70)),
     },
 }
 
 # =============================================================================
 # 9. V5.1 PER-SYMBOL OVERLAY & PARALLEL FROZEN-SHADOW MICRO PROFILES
 # =============================================================================
-# Live AssetProfile overrides stay empty until Phase 3 proves an out-of-sample winner
-# (keeps live v4.9 cleanly isolated for honest A/B comparison and protects UI AST edits).
-SYMBOL_PROFILES: Dict[str, Dict[str, object]] = {}
+# Per-instrument R-rung specialization (calibrated to empirical MFE distribution, lot size & fee drag).
+# Runners (SUNPHARMA, LT) trail uncapped with progressive profit capture (0.30R -> 0.20R >=2R -> 0.15R >=3R).
+SYMBOL_PROFILES: Dict[str, Dict[str, object]] = {
+    "SUNPHARMA": {
+        "rung1_arm_r": 0.90,
+        "rung1_floor_r": 0.45,
+        "rung2_arm_r": 1.50,
+        "rung2_floor_r": 1.15,
+        "post_rung2_trail_r": 0.30,
+        "rung3_target_r": 0.0,
+        "extra_rungs": ((0.65, 0.25), (2.00, 1.75), (2.50, 2.25)),
+    },
+    "LT": {
+        "rung1_arm_r": 0.90,
+        "rung1_floor_r": 0.45,
+        "rung2_arm_r": 1.50,
+        "rung2_floor_r": 1.15,
+        "post_rung2_trail_r": 0.30,
+        "rung3_target_r": 0.0,
+        "extra_rungs": ((0.65, 0.25), (2.00, 1.75), (2.50, 2.25)),
+    },
+    "RELIANCE": {
+        "rung1_arm_r": 0.80,
+        "rung1_floor_r": 0.35,
+        "rung2_arm_r": 1.45,
+        "rung2_floor_r": 1.10,
+        "post_rung2_trail_r": 0.30,
+        "rung3_target_r": 2.50,
+        "extra_rungs": ((0.65, 0.25), (2.00, 1.75)),
+    },
+    "M&M": {
+        "rung1_arm_r": 0.80,
+        "rung1_floor_r": 0.35,
+        "rung2_arm_r": 1.40,
+        "rung2_floor_r": 1.05,
+        "post_rung2_trail_r": 0.25,
+        "rung3_target_r": 2.05,
+        "extra_rungs": ((0.65, 0.25),),
+    },
+    "BHARTIARTL": {
+        "rung1_arm_r": 0.80,
+        "rung1_floor_r": 0.35,
+        "rung2_arm_r": 1.35,
+        "rung2_floor_r": 1.00,
+        "post_rung2_trail_r": 0.25,
+        "rung3_target_r": 2.10,
+        "extra_rungs": ((0.60, 0.25),),
+    },
+    "INFY": {
+        "rung1_arm_r": 0.80,
+        "rung1_floor_r": 0.40,
+        "rung2_arm_r": 1.35,
+        "rung2_floor_r": 1.05,
+        "post_rung2_trail_r": 0.25,
+        "rung3_target_r": 1.90,
+        "extra_rungs": ((0.60, 0.28),),
+    },
+    "HDFCBANK": {
+        "rung1_arm_r": 0.75,
+        "rung1_floor_r": 0.35,
+        "rung2_arm_r": 1.25,
+        "rung2_floor_r": 0.95,
+        "post_rung2_trail_r": 0.25,
+        "rung3_target_r": 1.80,
+        "extra_rungs": ((0.55, 0.22),),
+    },
+    "ICICIBANK": {
+        "rung1_arm_r": 0.75,
+        "rung1_floor_r": 0.35,
+        "rung2_arm_r": 1.15,
+        "rung2_floor_r": 0.85,
+        "post_rung2_trail_r": 0.20,
+        "rung3_target_r": 1.50,
+        "extra_rungs": ((0.55, 0.25),),
+    },
+}
 
 # Toggle parallel frozen-shadow evaluation of strategy/micro_engine.py (never places orders)
 MICRO_SHADOW_ENABLED = True

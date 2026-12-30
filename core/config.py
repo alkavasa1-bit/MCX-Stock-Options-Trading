@@ -110,7 +110,6 @@ class AssetProfile:
     ema_slow: int
     adx_min: float
     adx_lunch_min: float
-    breakout_lookback: int
     min_body_ratio: float
     min_vol_ratio: float
     min_premium: float
@@ -130,7 +129,7 @@ class AssetProfile:
     capital_rs: float
     max_lots_cap: int
     max_concurrent: int
-    min_opt_risk_pct: float = 0.08
+    min_opt_risk_pct: float = 0.025
     allowed_setups: Tuple[str, ...] = ()
     evaporating_bid_ratio: float = 0.40
     max_opt_ltt_age_sec: float = 60.0
@@ -227,11 +226,22 @@ def get_micro_profile(symbol: str) -> MicroSymbolProfile:
 
 
 def reload_params() -> None:
-    """Atomically reloads `trading_params.py`, validates invariants, and refreshes PROFILES."""
+    """Validates candidate `trading_params.py` in isolation before mutating live `tp`/`PROFILES`."""
+    import importlib.util
+
     with PARAMS_LOCK:
-        reloaded = importlib.reload(tp)
-        new_profiles = _build_profiles(reloaded)
-        validate_config(profiles=new_profiles, params_mod=reloaded)
+        tp_file = getattr(tp, "__file__", None)
+        if not tp_file:
+            raise ConfigValidationError("trading_params module has no __file__")
+        tp_path = Path(tp_file).resolve()
+        spec = importlib.util.spec_from_file_location("_trading_params_candidate", str(tp_path))
+        if spec is None or spec.loader is None:
+            raise ConfigValidationError(f"Cannot load candidate config: {tp_path}")
+        candidate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(candidate)
+        new_profiles = _build_profiles(candidate)
+        validate_config(profiles=new_profiles, params_mod=candidate)
+        importlib.reload(tp)
         PROFILES.clear()
         PROFILES.update(new_profiles)
 
@@ -321,8 +331,6 @@ def _validate_entry_limits(pm: Any) -> None:
         raise ConfigValidationError("BAR_CLOSE_MAX_LATE_SEC must be > 0")
     if float(pm.MAX_PRE_ENTRY_IV_SPIKE_5M_PCT) < 0.0:
         raise ConfigValidationError("MAX_PRE_ENTRY_IV_SPIKE_5M_PCT must be >= 0")
-    if float(pm.MAX_ENTRY_VWAP_DIST_ATR) <= 0.0:
-        raise ConfigValidationError("MAX_ENTRY_VWAP_DIST_ATR must be > 0")
     if float(pm.MAX_ENTRY_OPT_DRIFT_5M_R) <= 0.0:
         raise ConfigValidationError("MAX_ENTRY_OPT_DRIFT_5M_R must be > 0")
     max_er = float(getattr(pm, "MAX_ENTRY_ER_13", 0.40))
@@ -360,6 +368,11 @@ def _validate_entry_limits(pm: Any) -> None:
     if not (0.25 <= ofi_lock_arm <= 5.0):
         raise ConfigValidationError(
             f"OFI_PROFIT_LOCK_ARM_R must be in [0.25, 5.0], got {ofi_lock_arm}"
+        )
+    max_inf = float(getattr(pm, "MAX_1R_FLOOR_INFLATION_RATIO", 1.50))
+    if not (1.0 <= max_inf <= 2.0):
+        raise ConfigValidationError(
+            f"MAX_1R_FLOOR_INFLATION_RATIO must be in [1.0, 2.0], got {max_inf}"
         )
 
 
@@ -407,6 +420,8 @@ def _validate_profile_exits(name: str, p: AssetProfile) -> None:
         raise ConfigValidationError(
             f"{name}: invalid post_rung2_trail_r={p.post_rung2_trail_r}"
         )
+    seen_arms: set[float] = set()
+    parsed_extra: list[Tuple[float, float]] = []
     for item in p.extra_rungs or ():
         if not isinstance(item, (tuple, list)) or len(item) != 2:
             raise ConfigValidationError(
@@ -422,6 +437,35 @@ def _validate_profile_exits(name: str, p: AssetProfile) -> None:
             raise ConfigValidationError(
                 f"{name}: extra_rungs floor_r={fl_r} must be in (-1, {arm_r})"
             )
+        arm_key = round(arm_r, 6)
+        if arm_key in seen_arms:
+            raise ConfigValidationError(
+                f"{name}: duplicate extra_rungs arm_r={arm_r}"
+            )
+        seen_arms.add(arm_key)
+        if arm_r < p.rung1_arm_r and fl_r >= p.rung1_floor_r:
+            raise ConfigValidationError(
+                f"{name}: extra_rungs ({arm_r}, {fl_r}) floor_r must stay below rung1_floor_r={p.rung1_floor_r}"
+            )
+        if arm_r >= p.rung1_arm_r and fl_r < p.rung1_floor_r:
+            raise ConfigValidationError(
+                f"{name}: extra_rungs ({arm_r}, {fl_r}) floor_r must be >= rung1_floor_r={p.rung1_floor_r}"
+            )
+        if arm_r < p.rung2_arm_r and fl_r >= p.rung2_floor_r:
+            raise ConfigValidationError(
+                f"{name}: extra_rungs ({arm_r}, {fl_r}) floor_r must stay below rung2_floor_r={p.rung2_floor_r}"
+            )
+        if arm_r >= p.rung2_arm_r and fl_r < p.rung2_floor_r:
+            raise ConfigValidationError(
+                f"{name}: extra_rungs ({arm_r}, {fl_r}) floor_r must be >= rung2_floor_r={p.rung2_floor_r}"
+            )
+        parsed_extra.append((arm_r, fl_r))
+    parsed_extra.sort(key=lambda pair: pair[0])
+    for prev_pair, cur_pair in zip(parsed_extra, parsed_extra[1:]):
+        if cur_pair[1] < prev_pair[1]:
+            raise ConfigValidationError(
+                f"{name}: extra_rungs floors must be non-decreasing by arm_r: {prev_pair} -> {cur_pair}"
+            )
 
 
 def _validate_profile_bounds(name: str, p: AssetProfile) -> None:
@@ -429,6 +473,10 @@ def _validate_profile_bounds(name: str, p: AssetProfile) -> None:
         raise ConfigValidationError(
             f"{name}: invalid min/max opt_risk_pct "
             f"({p.min_opt_risk_pct}, {p.max_opt_risk_pct})"
+        )
+    if p.min_opt_risk_pct > 0.04:
+        raise ConfigValidationError(
+            f"{name}: min_opt_risk_pct={p.min_opt_risk_pct} exceeds anti-fabrication cap 0.04"
         )
     if not (0.0 < p.delta_bounds[0] < p.delta_bounds[1] <= 1.0):
         raise ConfigValidationError(f"{name}: invalid delta_bounds {p.delta_bounds}")

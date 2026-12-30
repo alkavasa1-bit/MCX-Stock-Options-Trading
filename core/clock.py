@@ -60,6 +60,50 @@ def mcx_close_hhmm(now: Optional[datetime] = None) -> int:
     return 2330 if is_us_dst(dt) else 2355
 
 
+_BROKER_EXCHANGE_TO_SEG: Dict[str, str] = {
+    "MCX": "MCX_FO",
+    "NSE": "NSE_EQ",
+    "NFO": "NSE_FO",
+}
+
+
+def parse_broker_market_timings(
+    timings_payload: Any, target_date: Optional[date] = None
+) -> Dict[str, Tuple[int, int]]:
+    """Parses live Upstox `GET /v2/market/timings/{date}` payload into
+    `{exchange_seg: (start_hhmm, end_hhmm)}` IST tuples for MCX_FO, NSE_EQ, and NSE_FO.
+    """
+    rows = (
+        timings_payload.get("data", [])
+        if isinstance(timings_payload, dict)
+        else timings_payload
+    )
+    if not isinstance(rows, list):
+        return {}
+    out: Dict[str, Tuple[int, int]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        seg = _BROKER_EXCHANGE_TO_SEG.get(str(row.get("exchange") or "").upper())
+        if not seg:
+            continue
+        raw_s, raw_e = row.get("start_time"), row.get("end_time")
+        if raw_s is None or raw_e is None:
+            continue
+        try:
+            s_val, e_val = float(raw_s), float(raw_e)
+            s_dt = datetime.fromtimestamp(s_val / 1000.0 if s_val > 1e11 else s_val, IST)
+            e_dt = datetime.fromtimestamp(e_val / 1000.0 if e_val > 1e11 else e_val, IST)
+        except (TypeError, ValueError, OSError):
+            continue
+        if target_date is not None and s_dt.date() != target_date:
+            continue
+        s_hm, e_hm = hhmm(s_dt), hhmm(e_dt)
+        if 0 <= s_hm < e_hm <= 2359:
+            out[seg] = (s_hm, e_hm)
+    return out
+
+
 def is_exchange_market_open(
     exchange: str,
     now: Optional[datetime] = None,
@@ -104,11 +148,12 @@ def mcx_shutdown_hhmm(now: Optional[datetime] = None) -> int:
 
 
 def mcx_eod_flatten_hhmm(
-    now: Optional[datetime] = None, profile_key: str = "CRUDEOIL"
+    now: Optional[datetime] = None, profile_key: str = "CRUDEOIL", symbol: str = ""
 ) -> int:
     """DST-aware MCX EOD flatten HHMM read directly from AssetProfile (SSOT)."""
     dt = to_ist(now)
-    prof = cfg.PROFILES.get(profile_key) or cfg.PROFILES["CRUDEOIL"]
+    fb_key = profile_key if profile_key in cfg.PROFILES else "CRUDEOIL"
+    prof = cfg.get_symbol_profile(symbol or fb_key, fb_key)
     return (
         prof.eod_flatten_hhmm_summer if is_us_dst(dt) else prof.eod_flatten_hhmm_winter
     )
@@ -245,6 +290,9 @@ def is_eia_blackout(symbol: str, now: datetime) -> bool:
         lo, hi = (
             cfg.EIA_NATGAS_BLACKOUT_SUMMER if summer else cfg.EIA_NATGAS_BLACKOUT_WINTER
         )
+        if rel_wd == 2:
+            # Thanksgiving-week EIA Natural Gas releases Wed 12:00 ET (+90m vs Thu 10:30 ET)
+            lo, hi = _add_hhmm_minutes(lo, 90), _add_hhmm_minutes(hi, 90)
         return lo <= hm <= hi
     return False
 
@@ -282,6 +330,9 @@ def is_eia_flatten_window(
         lo, hi = (
             cfg.EIA_NATGAS_FLATTEN_SUMMER if summer else cfg.EIA_NATGAS_FLATTEN_WINTER
         )
+        if rel_wd == 2:
+            # Thanksgiving-week EIA Natural Gas releases Wed 12:00 ET (+90m vs Thu 10:30 ET)
+            lo, hi = _add_hhmm_minutes(lo, 90), _add_hhmm_minutes(hi, 90)
         return lo <= hm <= hi
     return False
 

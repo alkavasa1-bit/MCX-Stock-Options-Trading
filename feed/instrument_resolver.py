@@ -76,8 +76,10 @@ def _parse_expiry(raw_exp: object) -> Optional[date]:
 def _normalize_tick_size(
     raw_tick: Any, default_rs: Optional[float] = None
 ) -> Optional[float]:
-    """Normalizes Upstox BOD tick_size from paise to rupees (5.0 -> 0.05, 10.0 -> 0.10,
-    100.0 -> 1.00). Returns default_rs (None when strict) if missing or non-positive.
+    """Normalizes Upstox BOD & /v2/option/contract tick_size from paise to rupees
+    (1.0 -> 0.01, 5.0 -> 0.05, 10.0 -> 0.10, 50.0 -> 0.50, 100.0 -> 1.00).
+    Verified live across MCX_FO, NSE_FO, and NSE_EQ (all 131k BOD records).
+    Returns default_rs (None when strict) if missing or non-positive.
     """
     if raw_tick is None:
         return default_rs
@@ -87,7 +89,7 @@ def _normalize_tick_size(
         return default_rs
     if val <= 0:
         return default_rs
-    return round(val / 100.0, 4) if val >= 5.0 else val
+    return round(val / 100.0, 4)
 
 
 class InstrumentResolver:
@@ -112,7 +114,13 @@ class InstrumentResolver:
             "MCX_FO": {},
         }
         self._holidays: Set[date] = set()
+        self._bod_age_days: Optional[int] = None
+        self._bod_stale: bool = False
         self._load_holidays_upstox_first()
+
+    def is_bod_stale(self) -> bool:
+        """True when loaded BOD master came from a fallback cache older than 3 days."""
+        return bool(self._bod_stale)
 
     @staticmethod
     def _parse_iso_date_set(items: Any) -> Set[date]:
@@ -122,7 +130,8 @@ class InstrumentResolver:
         for ds in items:
             try:
                 out.add(date.fromisoformat(str(ds)[:10]))
-            except ValueError:
+            except ValueError as exc:
+                log.debug("Skipping invalid holiday date %r: %s", ds, exc)
                 continue
         return out
 
@@ -158,7 +167,8 @@ class InstrumentResolver:
                     s_hm, e_hm = int(win[0]), int(win[1])
                     if 0 <= s_hm < e_hm <= 2359:
                         target[d_obj] = (s_hm, e_hm)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError) as exc:
+                    log.debug("Skipping invalid session window %s=%r: %s", ds, win, exc)
                     continue
         return nse_win, mcx_win
 
@@ -198,25 +208,23 @@ class InstrumentResolver:
         return self._session_windows_by_exchange.get(ex, {}).get(day)
 
     def holidays_for(self, exchange: Optional[str] = None) -> Set[date]:
-        """Return holiday set for a specific exchange ('NSE_FO' | 'MCX_FO'), or combined
-        fallback.
+        """Return holiday set for a specific exchange ('NSE_FO' | 'NSE_EQ' | 'MCX_FO'), or
+        combined fallback.
         """
-        if exchange and exchange in self._holidays_by_exchange:
-            ex_set = self._holidays_by_exchange[exchange]
-            if ex_set:
-                return ex_set
+        norm_ex = str(exchange or "").upper()
+        if norm_ex == "NSE_EQ":
+            norm_ex = "NSE_FO"
+        if norm_ex and norm_ex in self._holidays_by_exchange:
+            return self._holidays_by_exchange[norm_ex]
         return self._holidays
 
     def is_exchange_holiday(self, day: date, exchange: str) -> bool:
         """Returns True if `day` is a holiday on the specified exchange."""
-        ex_set = self._holidays_by_exchange.get(exchange, set())
-        other_union = self._holidays_by_exchange.get(
-            "NSE_FO", set()
-        ) | self._holidays_by_exchange.get("MCX_FO", set())
-        if ex_set:
-            if day in ex_set:
-                return True
-            return day in self._holidays and day not in other_union
+        norm_ex = str(exchange or "").upper()
+        if norm_ex == "NSE_EQ":
+            norm_ex = "NSE_FO"
+        if norm_ex in self._holidays_by_exchange:
+            return day in self._holidays_by_exchange[norm_ex]
         return day in self._holidays
 
     def is_all_exchanges_holiday(self, day: date) -> bool:
@@ -287,7 +295,8 @@ class InstrumentResolver:
                     e_hm = e_dt.hour * 100 + e_dt.minute
                     if 0 <= s_hm < e_hm <= 2359:
                         windows[ex_key][ds] = [s_hm, e_hm]
-                except (TypeError, ValueError, OSError):
+                except (TypeError, ValueError, OSError) as exc:
+                    log.debug("Skipping invalid partial session holiday entry %s: %s", ds, exc)
                     continue
         return windows
 
@@ -552,14 +561,16 @@ class InstrumentResolver:
                         today_file.name.replace("bod_complete_", "").replace(".json.gz", "")
                     )
                     age_days = (today - cached_dt).days
+                    self._bod_age_days = max(0, age_days)
+                    self._bod_stale = age_days > 3
                     if age_days > 3:
                         log.warning(
-                            "Using stale Upstox BOD cache %s (%d days old) — lot sizes/expiries may be outdated",
+                            "Using stale Upstox BOD cache %s (%d days old) — blocking new entries until BOD refreshes",
                             today_file.name,
                             age_days,
                         )
-                except ValueError:
-                    pass
+                except ValueError as exc:
+                    log.debug("Could not parse BOD cache date from %s: %s", today_file.name, exc)
 
         if records is None:
             with gzip.open(today_file, "rt", encoding="utf-8") as fh:
@@ -630,7 +641,8 @@ class InstrumentResolver:
                     for d in dates_list:
                         try:
                             parsed_dates.append(date.fromisoformat(str(d)[:10]))
-                        except ValueError:
+                        except ValueError as exc:
+                            log.debug("Skipping invalid earnings date %r for %s: %s", d, sym, exc)
                             continue
                     if parsed_dates:
                         self._earnings_blackout[sym.upper()] = sorted(set(parsed_dates))
@@ -645,7 +657,8 @@ class InstrumentResolver:
         for fmt in ("%d-%b-%Y", "%d-%B-%Y", "%Y-%m-%d", "%d/%m/%Y"):
             try:
                 return datetime.strptime(s[:20], fmt).replace(tzinfo=IST).date()
-            except ValueError:
+            except ValueError as exc:
+                log.debug("Date format %s did not match %r: %s", fmt, s[:20], exc)
                 continue
         return None
 

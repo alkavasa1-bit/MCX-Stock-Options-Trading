@@ -72,10 +72,16 @@ class Quote:
     gamma: Optional[float] = None
     theta: Optional[float] = None
     vega: Optional[float] = None
+    rho: Optional[float] = None
     is_snapshot: bool = False
     session_open: float = 0.0
     session_high: float = 0.0
     session_low: float = 0.0
+    iep: Optional[float] = None
+    cts_vwap: Optional[float] = None
+    ieq: int = 0
+    iiq_total: int = 0
+    cas_eligible: bool = False
 
     @property
     def trade_ts(self) -> datetime:
@@ -123,9 +129,15 @@ class Quote:
             and self.gamma == other.gamma
             and self.theta == other.theta
             and self.vega == other.vega
+            and self.rho == other.rho
             and self.session_open == other.session_open
             and self.session_high == other.session_high
             and self.session_low == other.session_low
+            and self.iep == other.iep
+            and self.cts_vwap == other.cts_vwap
+            and self.ieq == other.ieq
+            and self.iiq_total == other.iiq_total
+            and self.cas_eligible == other.cas_eligible
         )
 
     @property
@@ -385,7 +397,8 @@ class ClosedTrade:
     @classmethod
     def from_record(cls, rec: Dict[str, Any]) -> "ClosedTrade":
         lane = Lane(rec["lane"])
-        prof_key = (
+        raw_pk = str(rec.get("profile_key") or "").strip().upper()
+        prof_key = raw_pk or (
             "CRUDEOIL"
             if lane == Lane.MCX_CRUDE
             else ("NATGASMINI" if lane == Lane.MCX_NATGAS else "NSE_STOCK")
@@ -394,6 +407,12 @@ class ClosedTrade:
         tick_size = float(raw_tick) if raw_tick is not None else None
         raw_tel = rec.get("entry_telemetry")
         entry_telemetry = dict(raw_tel) if isinstance(raw_tel, dict) else {}
+        raw_trail = rec.get("tick_trail") or ()
+        tick_trail = tuple(
+            (str(x[0]), float(x[1]), float(x[2]))
+            for x in raw_trail
+            if isinstance(x, (list, tuple)) and len(x) >= 3
+        )
         return cls(
             trade_id=str(rec["trade_id"]),
             lane=lane,
@@ -421,6 +440,7 @@ class ClosedTrade:
             exit_stage=str(rec.get("exit_stage", "OPEN_RISK")),
             setup_reason=str(rec.get("setup_reason", "")),
             shadow_tags=tuple(rec.get("shadow_tags", ())),
+            tick_trail=tick_trail,
             tick_size=tick_size,
             entry_telemetry=entry_telemetry,
             underlying_sl=float(rec.get("underlying_sl", 0.0)),

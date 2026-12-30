@@ -23,7 +23,6 @@ from core.pricing import round_up_to_tick, score_strike_candidate
 from dashboard.analytics import FILTER_DISPLAY
 from execution.exits import (
     compute_be_buf_pts,
-    evaluate_classic_three_rung,
     evaluate_ofi_profit_lock,
     evaluate_shadow_ofi_profit_lock,
 )

@@ -7,8 +7,8 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime
 import logging
-import math
 from pathlib import Path
+import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -21,6 +21,7 @@ from core.pricing import (
     compute_structural_risk_pts,
     effective_quote_max_age,
     max_chase_pts,
+    score_strike_candidate,
     shadow_entry_price,
     upstox_order_quantity,
 )
@@ -55,9 +56,93 @@ class StrategyEngine:
         self.shadow_lab = shadow_lab
         self.broker_api = broker_api
         self._seen_keys: Set[str] = set()
+        self._greek_lock = threading.Lock()
         self._greek_forbidden: bool = False
         self._greek_backoff_until_mono: float = 0.0
         self._greek_miss_cache: Dict[str, float] = {}
+        self._greek_cache: Dict[str, Tuple[float, float]] = {}
+        self._greek_inflight: Set[str] = set()
+
+    def _prefetch_option_greeks_async(self, instrument_keys: List[str]) -> None:
+        """Fetches Upstox V3 option Greeks in non-blocking batches of up to 50 keys
+        outside `_state_lock`, populating `_greek_cache` (15s TTL) for subsequent ticks.
+        """
+        if self.broker_api is None or not hasattr(self.broker_api, "get_option_greek"):
+            return
+        now_m = time.monotonic()
+        with self._greek_lock:
+            if self._greek_forbidden or now_m < self._greek_backoff_until_mono:
+                return
+            to_fetch = [
+                k
+                for k in dict.fromkeys(instrument_keys)
+                if k
+                and k not in self._greek_inflight
+                and now_m >= self._greek_miss_cache.get(k, 0.0)
+                and now_m >= self._greek_cache.get(k, (0.0, 0.0))[1]
+            ]
+            if not to_fetch:
+                return
+            self._greek_inflight.update(to_fetch)
+
+        def _worker(keys: List[str]) -> None:
+            try:
+                for idx in range(0, len(keys), 50):
+                    batch = keys[idx : idx + 50]
+                    try:
+                        resp = self.broker_api.get_option_greek(
+                            batch, max_attempts=1, timeout_sec=2.5
+                        )
+                    except TypeError:
+                        resp = self.broker_api.get_option_greek(batch)
+                    data = resp.get("data", {}) if isinstance(resp, dict) else {}
+                    done_m = time.monotonic()
+                    with self._greek_lock:
+                        if len(self._greek_cache) > 512:
+                            self._greek_cache.clear()
+                        if len(self._greek_miss_cache) > 512:
+                            self._greek_miss_cache.clear()
+                        for k in batch:
+                            entry = data.get(k) if isinstance(data, dict) else None
+                            if (
+                                entry is None
+                                and isinstance(data, dict)
+                                and len(batch) == 1
+                                and data
+                            ):
+                                entry = next(iter(data.values()), None)
+                            if isinstance(entry, dict) and entry.get("delta") is not None:
+                                d_val = abs(float(entry["delta"]))
+                                if d_val > 0:
+                                    self._greek_cache[k] = (d_val, done_m + 15.0)
+                                    self._greek_miss_cache.pop(k, None)
+                                    continue
+                            self._greek_miss_cache[k] = done_m + 30.0
+            except Exception as exc:
+                err_m = time.monotonic()
+                with self._greek_lock:
+                    if type(exc).__name__ == "BrokerForbiddenError" or getattr(
+                        exc, "status_code", None
+                    ) == 403:
+                        self._greek_forbidden = True
+                        log.warning(
+                            "Upstox /v3/market-quote/option-greek returned HTTP 403; "
+                            "disabling REST greek lookups for session"
+                        )
+                    else:
+                        self._greek_backoff_until_mono = err_m + 60.0
+                        log.debug(
+                            "Option greek batch prefetch failed for %d keys (60s backoff): %s",
+                            len(keys),
+                            exc,
+                        )
+            finally:
+                with self._greek_lock:
+                    self._greek_inflight.difference_update(keys)
+
+        threading.Thread(
+            target=_worker, args=(to_fetch,), name="greek_prefetch", daemon=True
+        ).start()
 
     def _resolve_live_delta(
         self,
@@ -66,61 +151,18 @@ class StrategyEngine:
         *,
         allow_rest: bool = True,
     ) -> Optional[float]:
-        """Returns live option abs(delta) from WS feed or Upstox v3 Option Greek API.
-        Returns None if unavailable (zero fabricated fallback). Fails fast on HTTP 403
-        and transient errors so bar evaluation never stalls the event loop.
+        """Returns live option abs(delta) from WS feed or async-cached Upstox V3 Option
+        Greek API (never blocks `_state_lock` or the asyncio event loop with sync HTTP).
         """
         if q.delta is not None and abs(float(q.delta)) > 0:
             return abs(float(q.delta))
-        if (
-            not allow_rest
-            or self._greek_forbidden
-            or self.broker_api is None
-            or not hasattr(self.broker_api, "get_option_greek")
-        ):
-            return None
         now_m = time.monotonic()
-        if now_m < self._greek_backoff_until_mono:
-            return None
-        miss_until = self._greek_miss_cache.get(cand.instrument_key)
-        if miss_until is not None and now_m < miss_until:
-            return None
-        try:
-            try:
-                resp = self.broker_api.get_option_greek(
-                    [cand.instrument_key], max_attempts=1, timeout_sec=2.5
-                )
-            except TypeError:
-                resp = self.broker_api.get_option_greek([cand.instrument_key])
-            data = resp.get("data", {}) if isinstance(resp, dict) else {}
-            if isinstance(data, dict):
-                entry = data.get(cand.instrument_key)
-                if entry is None and data:
-                    entry = next(iter(data.values()), None)
-                if isinstance(entry, dict) and entry.get("delta") is not None:
-                    d_val = abs(float(entry["delta"]))
-                    if d_val > 0:
-                        self._greek_miss_cache.pop(cand.instrument_key, None)
-                        return d_val
-            if len(self._greek_miss_cache) > 512:
-                self._greek_miss_cache.clear()
-            self._greek_miss_cache[cand.instrument_key] = now_m + 30.0
-        except Exception as exc:
-            if type(exc).__name__ == "BrokerForbiddenError" or getattr(
-                exc, "status_code", None
-            ) == 403:
-                self._greek_forbidden = True
-                log.warning(
-                    "Upstox /v3/market-quote/option-greek returned HTTP 403; disabling "
-                    "REST greek lookups for session"
-                )
-            else:
-                self._greek_backoff_until_mono = now_m + 60.0
-                log.debug(
-                    "Option greek API lookup failed for %s (60s backoff): %s",
-                    cand.instrument_key,
-                    exc,
-                )
+        with self._greek_lock:
+            cached = self._greek_cache.get(cand.instrument_key)
+            if cached is not None and now_m < cached[1]:
+                return cached[0]
+        if allow_rest:
+            self._prefetch_option_greeks_async([cand.instrument_key])
         return None
 
     def prune_seen_keys(self, keep_date_iso: str) -> None:
@@ -152,7 +194,7 @@ class StrategyEngine:
         """
         if self.shadow_lab is None or not cfg.SHADOW_GHOST_LAB_ENABLED:
             return
-        profile = cfg.PROFILES[profile_key]
+        profile = cfg.get_symbol_profile(symbol, profile_key)
         c_use, q_use = contract, quote
         delta_fb = fallback_delta
         if c_use is None or q_use is None:
@@ -364,6 +406,17 @@ class StrategyEngine:
         bar: m.Bar,
         now: datetime,
     ) -> Optional[m.DecisionEvent]:
+        if getattr(self.resolver, "is_bod_stale", lambda: False)():
+            return self._emit(
+                m.DecisionEvent(
+                    now,
+                    lane,
+                    symbol,
+                    bar.ts,
+                    m.DecisionStatus.REJECTED_ELIGIBILITY,
+                    "BOD_STALE",
+                )
+            )
         if profile.exchange == "MCX_FO" and clock.is_eia_blackout(symbol, now):
             return self._emit(
                 m.DecisionEvent(
@@ -982,7 +1035,7 @@ class StrategyEngine:
         fut_key: Optional[str] = None,
         defer_commit: bool = False,
     ) -> Tuple[Optional[m.DecisionEvent], Optional[m.Signal], Optional[m.RiskVerdict]]:
-        profile = cfg.PROFILES[profile_key]
+        profile = cfg.get_symbol_profile(symbol, profile_key)
         lane = m.Lane(profile.lane)
         shadow_tags: List[str] = []
 
@@ -1184,7 +1237,7 @@ class StrategyEngine:
         """Captures strictly observed OI, option-band, IV/Greeks, RS, and 1m/3m/5m
         pre-entry price-drift & microstructure telemetry (log-only, zero fabrication).
         """
-        profile = cfg.PROFILES[profile_key]
+        profile = cfg.get_symbol_profile(symbol, profile_key)
         oi_key = fut_key or (
             underlying_key if profile.exchange == "MCX_FO" and underlying_key else None
         )
@@ -1492,7 +1545,7 @@ class StrategyEngine:
             return "THIN_BOOK", False
         if q.vtt < profile.min_day_vol_lots * qty_mult:
             return "LOW_OPT_DAY_VOL", False
-        live_delta = self._resolve_live_delta(cand, q)
+        live_delta = self._resolve_live_delta(cand, q, allow_rest=False)
         if live_delta is None:
             return "DELTA_UNAVAILABLE", False
         if resolved_deltas is not None:
@@ -1567,6 +1620,7 @@ class StrategyEngine:
         last_g7_reason = "NO_QUOTE"
         last_g7_blocked: Optional[Tuple[str, m.Contract, m.Quote]] = None
         passing: List[Tuple[float, int, m.Contract, m.Quote, List[str]]] = []
+        missing_greek_keys: List[str] = []
         deltas_map = resolved_deltas if resolved_deltas is not None else {}
         for idx, cand in enumerate(candidates):
             cand_tags = list(shadow_tags)
@@ -1583,18 +1637,22 @@ class StrategyEngine:
             )
             if reason is not None or q is None:
                 last_g7_reason = reason or "NO_QUOTE"
+                if last_g7_reason == "DELTA_UNAVAILABLE":
+                    missing_greek_keys.append(cand.instrument_key)
                 if ghostable and q is not None:
                     last_g7_blocked = (last_g7_reason, cand, q)
                 continue
             qty_mult = 1 if profile.exchange == "MCX_FO" else max(1, cand.lot_size)
-            depth_lots = q.top5_ask_qty / float(qty_mult)
-            score = -25.0 * float(q.rel_spread) + 0.25 * math.log1p(max(0.0, depth_lots))
-            d = deltas_map.get(cand.instrument_key)
-            if d is not None:
-                score -= 2.0 * abs(d - 0.55)
-                if d < 0.35:
-                    score -= 1.5
+            score = score_strike_candidate(
+                cand,
+                q,
+                delta=deltas_map.get(cand.instrument_key),
+                underlying_ltp=bar.close,
+                lot_size_mult=qty_mult,
+            )
             passing.append((score, -idx, cand, q, cand_tags))
+        if missing_greek_keys:
+            self._prefetch_option_greeks_async(missing_greek_keys)
         if passing:
             passing.sort(key=lambda item: (item[0], item[1]), reverse=True)
             _, _, best_cand, best_q, best_tags = passing[0]
@@ -1630,7 +1688,7 @@ class StrategyEngine:
         u_drift_5m_atr: Optional[float] = None,
         defer_commit: bool = False,
     ) -> Tuple[Optional[m.DecisionEvent], Optional[m.Signal], Optional[m.RiskVerdict]]:
-        profile = cfg.PROFILES[profile_key]
+        profile = cfg.get_symbol_profile(symbol, profile_key)
         lane = m.Lane(profile.lane)
         expiry = (
             self.resolver.resolve_aligned_expiry(
@@ -1800,6 +1858,35 @@ class StrategyEngine:
             if raw_struct < min_opt_risk
             else ("CAP" if raw_struct > max_opt_risk else "STRUCTURAL")
         )
+        risk_inflation_ratio = round(
+            opt_risk_pts / max(chosen_contract.tick_size, raw_struct), 3
+        )
+        max_floor_inf = float(getattr(cfg, "MAX_1R_FLOOR_INFLATION_RATIO", 1.50))
+        if (
+            risk_clamp_mode == "FLOOR"
+            and raw_struct > 0.0
+            and (opt_risk_pts / raw_struct) > max_floor_inf
+        ):
+            return (
+                self._emit(
+                    m.DecisionEvent(
+                        now,
+                        lane,
+                        symbol,
+                        bar.ts,
+                        m.DecisionStatus.REJECTED_RISK,
+                        "RISK_FLOOR_INFLATED",
+                        detail=(
+                            f"opt_risk_pts={opt_risk_pts:.2f} / struct={raw_struct:.2f} "
+                            f"= {risk_inflation_ratio:.2f}x > {max_floor_inf:.2f}x"
+                        ),
+                        signal_id=sig_id,
+                        shadow_tags=tuple(chosen_shadow_tags),
+                    )
+                ),
+                None,
+                None,
+            )
         if risk_clamp_mode == "FLOOR" and delta_used > 0:
             u_sl_dist = max(u_sl_dist, opt_risk_pts / max(0.25, delta_used))
             u_sl = (
@@ -1830,6 +1917,7 @@ class StrategyEngine:
         entry_telemetry["structural_risk_pts"] = structural_risk_pts
         entry_telemetry["opt_risk_pts"] = opt_risk_pts
         entry_telemetry["risk_clamp_mode"] = risk_clamp_mode
+        entry_telemetry["risk_inflation_ratio"] = risk_inflation_ratio
         entry_telemetry["structural_1r_inr"] = round(
             structural_risk_pts * chosen_contract.lot_size, 2
         )

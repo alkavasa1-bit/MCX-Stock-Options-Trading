@@ -253,48 +253,76 @@ class _MicroTracker:
 
     def snapshot(self, now: Optional[datetime] = None) -> MicrostructureSnapshot:
         ref_s = now.timestamp() if now is not None else None
-        if ref_s is not None:
-            self._prune_window(self._ofi_win, ref_s - 180.0)
-            self._prune_window(self._tape_win, ref_s - 180.0)
-            self._prune_window(self._cvd_win, ref_s - 180.0)
-            self._prune_window(self._oi_win, ref_s - 300.0)
-            self._prune_window(self._iv_win, ref_s - 300.0)
-            self._prune_window(self._oi_win_15m, ref_s - 900.0)
-            self._prune_window(self._px_win_15m, ref_s - 900.0)
+        # Non-destructive windowed views (mutations/pruning occur strictly in write path)
+        ofi_win = (
+            [(t_s, v) for t_s, v in self._ofi_win if t_s >= ref_s - 180.0]
+            if ref_s is not None
+            else list(self._ofi_win)
+        )
+        tape_win = (
+            [(t_s, v) for t_s, v in self._tape_win if t_s >= ref_s - 180.0]
+            if ref_s is not None
+            else list(self._tape_win)
+        )
+        cvd_win = (
+            [(t_s, v) for t_s, v in self._cvd_win if t_s >= ref_s - 180.0]
+            if ref_s is not None
+            else list(self._cvd_win)
+        )
+        oi_win = (
+            [(t_s, v) for t_s, v in self._oi_win if t_s >= ref_s - 300.0]
+            if ref_s is not None
+            else list(self._oi_win)
+        )
+        iv_win = (
+            [(t_s, v) for t_s, v in self._iv_win if t_s >= ref_s - 300.0]
+            if ref_s is not None
+            else list(self._iv_win)
+        )
+        oi_win_15m = (
+            [(t_s, v) for t_s, v in self._oi_win_15m if t_s >= ref_s - 900.0]
+            if ref_s is not None
+            else list(self._oi_win_15m)
+        )
+        px_win_15m = (
+            [(t_s, v) for t_s, v in self._px_win_15m if t_s >= ref_s - 900.0]
+            if ref_s is not None
+            else list(self._px_win_15m)
+        )
         ofi_anchor = (
             ref_s
             if ref_s is not None
-            else (self._ofi_win[-1][0] if self._ofi_win else 0.0)
+            else (ofi_win[-1][0] if ofi_win else 0.0)
         )
-        ofi_60 = sum(v for t_s, v in self._ofi_win if t_s >= ofi_anchor - 60.0)
-        ofi_180 = sum(v for _, v in self._ofi_win)
+        ofi_60 = sum(v for t_s, v in ofi_win if t_s >= ofi_anchor - 60.0)
+        ofi_180 = sum(v for _, v in ofi_win)
         anchor_t = (
             ref_s
             if ref_s is not None
-            else (self._tape_win[-1][0] if self._tape_win else 0.0)
+            else (tape_win[-1][0] if tape_win else 0.0)
         )
-        tape_cutoff_60 = anchor_t - 60.0 if self._tape_win else 0.0
-        tape_cutoff_15 = anchor_t - 15.0 if self._tape_win else 0.0
-        tape_180 = sum(v for _, v in self._tape_win)
-        tape_60 = sum(v for t_s, v in self._tape_win if t_s >= tape_cutoff_60)
-        tape_15 = sum(v for t_s, v in self._tape_win if t_s >= tape_cutoff_15)
-        cvd_180 = sum(v for _, v in self._cvd_win)
+        tape_cutoff_60 = anchor_t - 60.0 if tape_win else 0.0
+        tape_cutoff_15 = anchor_t - 15.0 if tape_win else 0.0
+        tape_180 = sum(v for _, v in tape_win)
+        tape_60 = sum(v for t_s, v in tape_win if t_s >= tape_cutoff_60)
+        tape_15 = sum(v for t_s, v in tape_win if t_s >= tape_cutoff_15)
+        cvd_180 = sum(v for _, v in cvd_win)
         ofi_ready = bool(
             len(self._ofi_hist) >= 5
-            and any(t_s >= ofi_anchor - 60.0 for t_s, _ in self._ofi_win)
+            and any(t_s >= ofi_anchor - 60.0 for t_s, _ in ofi_win)
         )
         ofi_180s_ready = bool(
             len(self._ofi_hist) >= 5
-            and len(self._ofi_win) >= 2
-            and (self._ofi_win[-1][0] - self._ofi_win[0][0]) >= 60.0
+            and len(ofi_win) >= 2
+            and (ofi_win[-1][0] - ofi_win[0][0]) >= 60.0
         )
         cvd_180s_ready = bool(
-            len(self._cvd_win) >= 2
-            and (self._cvd_win[-1][0] - self._cvd_win[0][0]) >= 60.0
+            len(cvd_win) >= 2
+            and (cvd_win[-1][0] - cvd_win[0][0]) >= 60.0
         )
         ofi_z = 0.0
         if ofi_ready and self._ofi_buckets:
-            win_anchor = ref_s if ref_s is not None else self._ofi_win[-1][0]
+            win_anchor = ref_s if ref_s is not None else ofi_win[-1][0]
             win_sec_cutoff = int(win_anchor - 60.0)
             n_sec = max(
                 1, sum(1 for sec, _ in self._ofi_buckets if sec >= win_sec_cutoff)
@@ -312,29 +340,29 @@ class _MicroTracker:
             else self.last_top3_flow
         )
         oi_d5 = (
-            int(self._oi_win[-1][1] - self._oi_win[0][1])
-            if len(self._oi_win) >= 2
-            and (self._oi_win[-1][0] - self._oi_win[0][0]) >= 60.0
+            int(oi_win[-1][1] - oi_win[0][1])
+            if len(oi_win) >= 2
+            and (oi_win[-1][0] - oi_win[0][0]) >= 60.0
             else None
         )
         oi_d15 = (
-            int(self._oi_win_15m[-1][1] - self._oi_win_15m[0][1])
-            if len(self._oi_win_15m) >= 2
-            and (self._oi_win_15m[-1][0] - self._oi_win_15m[0][0]) >= 180.0
+            int(oi_win_15m[-1][1] - oi_win_15m[0][1])
+            if len(oi_win_15m) >= 2
+            and (oi_win_15m[-1][0] - oi_win_15m[0][0]) >= 180.0
             else None
         )
         px_d15 = (
-            round(self._px_win_15m[-1][1] - self._px_win_15m[0][1], 4)
-            if len(self._px_win_15m) >= 2
-            and (self._px_win_15m[-1][0] - self._px_win_15m[0][0]) >= 180.0
+            round(px_win_15m[-1][1] - px_win_15m[0][1], 4)
+            if len(px_win_15m) >= 2
+            and (px_win_15m[-1][0] - px_win_15m[0][0]) >= 180.0
             else None
         )
         oi_reg = classify_oi_regime(px_d15, oi_d15)
         iv_5m_ready = (
-            len(self._iv_win) >= 2
-            and (self._iv_win[-1][0] - self._iv_win[0][0]) >= 60.0
+            len(iv_win) >= 2
+            and (iv_win[-1][0] - iv_win[0][0]) >= 60.0
         )
-        iv_d5 = (self._iv_win[-1][1] - self._iv_win[0][1]) if iv_5m_ready else 0.0
+        iv_d5 = (iv_win[-1][1] - iv_win[0][1]) if iv_5m_ready else 0.0
         return MicrostructureSnapshot(
             instrument_key=self.instrument_key,
             ticks_seen=self.ticks_seen,
@@ -853,6 +881,15 @@ class MarketDataStore:
         future_skew = (clock.to_ist(quote.ts) - clock.now_ist()).total_seconds()
         if future_skew > 10.0:
             self.dropped_future_ticks += 1
+            now_m = time.monotonic()
+            if (now_m - self._last_future_tick_log_m) >= 60.0:
+                self._last_future_tick_log_m = now_m
+                log.warning(
+                    "Dropped future-timestamped snapshot for %s (skew=+%.1fs, total=%d)",
+                    quote.instrument_key,
+                    future_skew,
+                    self.dropped_future_ticks,
+                )
             return False
         prev = self.quotes.get(quote.instrument_key)
         if not self._accept_tick_timestamp(quote, prev):

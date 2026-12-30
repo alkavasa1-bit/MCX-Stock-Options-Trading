@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import json
 import logging
 import os
 from pathlib import Path
 import subprocess
 import threading
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 import urllib.parse
 import urllib.request
 
@@ -74,6 +76,23 @@ def get_path_lock(path: Path) -> threading.RLock:
             lock = threading.RLock()
             _PATH_LOCKS[key] = lock
         return lock
+
+
+@contextmanager
+def file_lock(path: Path) -> Iterator[None]:
+    """Cross-process advisory lock (fcntl.flock on sibling .lock) layered with
+    the in-process RLock so atomic os.replace() swaps never break mutual exclusion.
+    """
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = target.parent / f".{target.name}.lock"
+    with get_path_lock(target):
+        with lock_file.open("a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
 
 def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> Path:

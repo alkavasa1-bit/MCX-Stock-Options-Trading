@@ -5,11 +5,14 @@ Zero network calls, zero live broker calls, zero mutations to live runtime data.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import date, datetime, timedelta
+import json
 import math
 from pathlib import Path
 import shutil
 import tempfile
+import threading
 from types import SimpleNamespace
 from typing import Any, cast
 import unittest
@@ -22,6 +25,7 @@ from core import provenance
 from execution.execution_engine import ExecutionEngine
 from execution.exits import evaluate_classic_three_rung, resolve_sl_exit_reason
 from execution.position_manager import PositionManager
+from execution.risk_manager import RiskManager
 from feed.instrument_resolver import InstrumentResolver
 from feed.v3_feed import UpstoxV3FeedClient
 from shadow.shadow_lab import ShadowStrategyLab
@@ -123,8 +127,13 @@ class TestP0AuditFixes(unittest.TestCase):
             clock.is_eia_flatten_window("CRUDEOIL", _ist(2027, 1, 21, 21, 26))
         )
 
-        # US Thanksgiving Thu 2027-11-25 -> EIA NatGas shifts to Wed 2027-11-24
-        self.assertTrue(clock.is_eia_blackout("NATGASMINI", _ist(2027, 11, 24, 21, 0)))
+        # US Thanksgiving Thu 2027-11-25 -> EIA NatGas shifts to Wed 2027-11-24 at 12:00 EST (22:30 IST)
+        # Shifted winter flatten window is (2055+90, 2110+90) = (2225, 2240)
+        self.assertFalse(clock.is_eia_blackout("NATGASMINI", _ist(2027, 11, 24, 21, 0)))
+        self.assertTrue(clock.is_eia_blackout("NATGASMINI", _ist(2027, 11, 24, 22, 30)))
+        self.assertTrue(
+            clock.is_eia_flatten_window("NATGASMINI", _ist(2027, 11, 24, 22, 26))
+        )
         self.assertFalse(
             clock.is_eia_blackout("NATGASMINI", _ist(2027, 11, 25, 21, 0))
         )
@@ -563,6 +572,605 @@ class TestDeskUpgrades(unittest.TestCase):
         tags: list[str] = []
         self.assertFalse(eng._apply_filter("ADX_EXHAUSTED", "NSE_STOCK", True, tags))
         self.assertEqual(tags, ["ADX_EXHAUSTED"])
+
+
+class TestFullCodeAuditFixes20261230(unittest.TestCase):
+    def test_c2_instrument_lab_bootstrap_uses_private_net_keys(self) -> None:
+        from dashboard.paper_dashboard import create_app
+
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            t0 = _ist(2027, 1, 6, 15, 0)
+            rows = []
+            for i in range(10):
+                rows.append(
+                    {
+                        "trade_id": f"T_{i}",
+                        "lane": "MCX_CRUDE",
+                        "profile_key": "CRUDEOIL",
+                        "symbol": "CRUDEOIL",
+                        "contract_key": "MCX_FO|CRUDEOIL_6000_CE",
+                        "trading_symbol": "CRUDEOIL 6000 CE",
+                        "side": "CE",
+                        "lot_size": 100,
+                        "lots": 1,
+                        "entry_ts": (t0 + timedelta(minutes=i * 10)).isoformat(),
+                        "exit_ts": (t0 + timedelta(minutes=i * 10 + 5)).isoformat(),
+                        "entry_fill": 100.0,
+                        "exit_fill": 115.0,
+                        "initial_opt_risk_pts": 10.0,
+                        "exit_reason": "EXIT_RUNG2_FLOOR",
+                        "gross_pnl_inr": 1500.0,
+                        "charges_inr": 80.0,
+                        "net_pnl_inr": 1420.0,
+                        "net_r": 1.42,
+                        "mfe_r": 1.8,
+                        "mae_r": -0.2,
+                        "bars_held": 2,
+                        "active_rung_reached": 2,
+                        "setup_reason": "ORB_SQUEEZE_BO",
+                        "checkpoint": cfg.STRATEGY_CHECKPOINT,
+                    }
+                )
+            (rdir / "trades.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+            )
+            app = create_app(lambda: {}, reports_dir=rdir)
+            resp = app.test_client().get("/api/instrument_lab?symbol=CRUDEOIL")
+            self.assertEqual(resp.status_code, 200)
+            mat = resp.get_json()["selected"]["maturity"]
+            self.assertTrue(mat["boot_edge_confirmed"])
+            self.assertNotEqual(mat["boot_r_p05_s"], "+0.00R")
+            self.assertNotEqual(mat["boot_net_p05_s"], "₹0")
+
+    def test_h4_holidays_no_cross_exchange_leak_and_nse_eq_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            res = InstrumentResolver(cache_dir=Path(td))
+            res._holidays_by_exchange = {
+                "NSE_FO": {date(2027, 1, 26)},
+                "MCX_FO": set(),
+            }
+            res._holidays = {date(2027, 1, 26)}
+            self.assertFalse(res.is_exchange_holiday(date(2027, 1, 26), "MCX_FO"))
+            self.assertEqual(res.holidays_for("MCX_FO"), set())
+            self.assertTrue(res.is_exchange_holiday(date(2027, 1, 26), "NSE_EQ"))
+            self.assertEqual(res.holidays_for("NSE_EQ"), {date(2027, 1, 26)})
+
+    def test_h5_closed_trade_roundtrips_profile_key_and_tick_trail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pm = PositionManager(Path(td))
+            t0 = _ist(2027, 1, 6, 15, 0)
+            trail = ((t0.isoformat(), 100.0, 6000.0), ((t0 + timedelta(seconds=5)).isoformat(), 105.0, 6010.0))
+            ct = m.ClosedTrade(
+                trade_id="TRD_H5",
+                lane=m.Lane.NSE_STOCKS,
+                profile_key="CUSTOM_REL",
+                symbol="RELIANCE",
+                contract_key="NSE_FO|REL_CE",
+                trading_symbol="RELIANCE 1300 CE",
+                side=m.Side.CE,
+                lot_size=250,
+                lots=1,
+                entry_ts=t0,
+                exit_ts=t0 + timedelta(minutes=5),
+                entry_fill=100.0,
+                exit_fill=105.0,
+                initial_opt_risk_pts=10.0,
+                exit_reason="EXIT_RUNG1_FLOOR",
+                gross_pnl_inr=1250.0,
+                charges_inr=90.0,
+                net_pnl_inr=1160.0,
+                net_r=0.464,
+                mfe_r=0.9,
+                mae_r=-0.1,
+                bars_held=1,
+                active_rung_reached=1,
+                tick_trail=trail,
+                tick_size=0.05,
+            )
+            pm._append_closed_trade(ct)
+            rec = json.loads((Path(td) / "trades.jsonl").read_text(encoding="utf-8").strip())
+            self.assertEqual(rec["profile_key"], "CUSTOM_REL")
+            reloaded = m.ClosedTrade.from_record(rec)
+            self.assertEqual(reloaded.profile_key, "CUSTOM_REL")
+            self.assertEqual(reloaded.tick_trail, trail)
+
+    def test_m2_book_price_does_not_fallback_to_micro_stub_ref(self) -> None:
+        from core.pricing import book_price_with_depth
+
+        c = _sample_contract(exchange="MCX_FO", symbol="CRUDEOIL", lot_size=100, tick_size=0.1)
+        q = m.Quote(
+            instrument_key=c.instrument_key,
+            ts=_ist(2027, 1, 6, 16, 0),
+            ltp=10.0,
+            bid=0.05,
+            ask=10.0,
+            bid_depth=(m.DepthLevel(0.05, 500, 1),),
+            ask_depth=(m.DepthLevel(10.0, 500, 1),),
+        )
+        px, _, _ = book_price_with_depth(q, c, m.OrderSide.SELL, 1, is_exit=True)
+        self.assertIsNone(px)
+
+    def test_m3_v3_unsubscribe_clears_needs_snapshot_keys(self) -> None:
+        client = UpstoxV3FeedClient.__new__(UpstoxV3FeedClient)
+        client._subscribed = {"MCX_FO|A"}
+        client._needs_snapshot_keys = {"MCX_FO|A"}
+        client._previous = {}
+        client._ws = None
+        client.connected = False
+        asyncio.run(client.unsubscribe(["MCX_FO|A"]))
+        self.assertNotIn("MCX_FO|A", client._needs_snapshot_keys)
+
+    def test_m4_tick_recorder_flush_writes_before_close(self) -> None:
+        from feed.tick_recorder import TickRecorder
+
+        with tempfile.TemporaryDirectory() as td:
+            rec = TickRecorder(Path(td), flush_interval_sec=60.0)
+            try:
+                q = m.Quote(
+                    instrument_key="MCX_FO|CRUDEOIL_6000_CE",
+                    ts=_ist(2027, 1, 6, 16, 0),
+                    ltp=100.0,
+                    bid=99.9,
+                    ask=100.1,
+                )
+                self.assertTrue(rec.record(q, trade_qty=1, symbol="CRUDEOIL"))
+                rec.flush()
+                files = list(Path(td).rglob("*.jsonl.gz"))
+                self.assertEqual(len(files), 1)
+            finally:
+                rec.close()
+
+    def test_l3_risk_manager_reset_for_day_monotonic(self) -> None:
+        rm = RiskManager()
+        rm.reset_for_day(date(2027, 1, 10))
+        rm._lane_trades["MCX_CRUDE"] = 3
+        rm.reset_for_day(date(2027, 1, 9))
+        self.assertEqual(rm._day, date(2027, 1, 10))
+        self.assertEqual(rm._lane_trades["MCX_CRUDE"], 3)
+
+    def test_l1_5_extra_rungs_validation_rejects_duplicates_and_non_monotonic(self) -> None:
+        bad = SimpleNamespace(**{k: getattr(tp, k) for k in dir(tp) if k.isupper()})
+        bad_profs = {k: dict(v) for k, v in tp.PROFILE_CONFIGS.items()}
+        bad_profs["CRUDEOIL"]["extra_rungs"] = ((0.65, 0.15), (0.65, 0.20))
+        bad.PROFILE_CONFIGS = bad_profs
+        with self.assertRaises(cfg.ConfigValidationError):
+            cfg.validate_config(check_env_exists=False, params_mod=bad)
+
+    def test_l2_4_candle_fetcher_guards_short_candles_and_bad_interval(self) -> None:
+        import io
+        from unittest.mock import patch
+        from feed.candle_fetcher import fetch_v3_candles
+
+        payload = json.dumps({"data": {"candles": [["2027-01-06T09:15:00+05:30", 100, 101]]}}).encode()
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        with (
+            patch("feed.candle_fetcher.read_access_token_readonly", return_value="tok"),
+            patch("feed.candle_fetcher.https_urlopen", return_value=_FakeResp(payload)),
+        ):
+            bars = fetch_v3_candles("NSE_EQ|TEST", "minutes", "bad_int", 1)
+        self.assertEqual(bars, [])
+
+    def test_l2_5_retry_live_honors_retry_after(self) -> None:
+        from feed.upstox_broker_api import retry_live_zero_fallback
+
+        sleeps: list[float] = []
+        attempts = 0
+
+        def _flaky():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                e = RuntimeError("429")
+                setattr(e, "retry_after_sec", 4.5)
+                raise e
+            return {"ok": True}
+
+        res = retry_live_zero_fallback(_flaky, retry_delay_sec=2.0, max_attempts=2, sleep_fn=sleeps.append)
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(sleeps, [4.5])
+
+    def test_l2_7_micro_snapshot_is_read_only(self) -> None:
+        from feed.market_data import _MicroTracker
+
+        tr = _MicroTracker("MCX_FO|TEST")
+        t0 = _ist(2027, 1, 6, 16, 0)
+        q = m.Quote("MCX_FO|TEST", t0, ltp=100.0, bid=99.9, ask=100.1)
+        tr.on_tick(q, 10)
+        before = len(tr._ofi_win)
+        tr.snapshot(now=t0 + timedelta(minutes=10))
+        self.assertEqual(len(tr._ofi_win), before)
+
+    def test_h2_dashboard_retains_state_lock_and_logs_tail(self) -> None:
+        from dashboard.paper_dashboard import create_app
+
+        lock = threading.RLock()
+        app = create_app(lambda: {}, state_lock=lock)
+        self.assertIs(app.dashboard_ctx.state_lock, lock)
+
+    def test_l5_3_shadow_lab_check_clock_exits_enforces_eod(self) -> None:
+        from feed.market_data import MarketDataStore
+
+        with tempfile.TemporaryDirectory() as td:
+            lab = ShadowStrategyLab(
+                ghosts_filename="g.jsonl",
+                state_filename="s.json",
+                reports_dir=Path(td),
+            )
+            md = MarketDataStore()
+            c = _sample_contract(exchange="NSE_FO", symbol="RELIANCE", lot_size=250, tick_size=0.05)
+            t_ent = _ist(2027, 1, 6, 10, 0)
+            q_ent = m.Quote(
+                c.instrument_key, t_ent, ltp=100.0, bid=99.9, ask=100.1,
+                bid_depth=(m.DepthLevel(99.9, 500, 1),),
+                ask_depth=(m.DepthLevel(100.1, 500, 1),),
+                delta=0.5,
+            )
+            sp = lab.spawn_blocked_ghost(
+                filter_reason="EVAPORATING_BID",
+                profile_key="NSE_STOCK",
+                symbol="RELIANCE",
+                side=m.Side.CE,
+                bar_ts=t_ent,
+                underlying_px=1300.0,
+                atr_val=10.0,
+                contract=c,
+                quote=q_ent,
+                now=t_ent,
+                fallback_delta=0.5,
+            )
+            self.assertIsNotNone(sp)
+            t_eod = _ist(2027, 1, 6, 15, 20)
+            q_eod = m.Quote(
+                c.instrument_key, t_eod, ltp=110.0, bid=109.9, ask=110.1,
+                bid_depth=(m.DepthLevel(109.9, 500, 1),),
+                ask_depth=(m.DepthLevel(110.1, 500, 1),),
+            )
+            md.quotes[c.instrument_key] = q_eod
+            closed = lab.check_clock_exits(md, t_eod)
+            self.assertEqual(closed, 1)
+            self.assertEqual(len(lab.open_shadows), 0)
+
+    def test_c1_u5_strategy_greek_lookup_is_nonblocking_and_batched(self) -> None:
+        from strategy.strategy_engine import StrategyEngine
+
+        calls: list[list[str]] = []
+        done = threading.Event()
+
+        class _FakeBroker:
+            def get_option_greek(self, keys, **kwargs):
+                calls.append(list(keys))
+                done.set()
+                return {"data": {k: {"delta": 0.52} for k in keys}}
+
+        with tempfile.TemporaryDirectory() as td:
+            eng = StrategyEngine(
+                market_data=cast(Any, SimpleNamespace()),
+                resolver=cast(Any, SimpleNamespace()),
+                risk_manager=cast(Any, SimpleNamespace()),
+                reports_dir=Path(td),
+                broker_api=_FakeBroker(),
+            )
+            eng._prefetch_option_greeks_async(["MCX_FO|A", "MCX_FO|B"])
+            self.assertTrue(done.wait(timeout=2.0))
+            # Allow cache write to complete
+            deadline = threading.Event()
+            for _ in range(20):
+                with eng._greek_lock:
+                    if "MCX_FO|A" in eng._greek_cache:
+                        break
+                deadline.wait(0.02)
+            self.assertEqual(calls, [["MCX_FO|A", "MCX_FO|B"]])
+            c = _sample_contract(exchange="MCX_FO", symbol="CRUDEOIL", lot_size=100, tick_size=0.1)
+            c_a = SimpleNamespace(instrument_key="MCX_FO|A")
+            q_none = SimpleNamespace(delta=None)
+            self.assertAlmostEqual(
+                eng._resolve_live_delta(cast(Any, c_a), cast(Any, q_none), allow_rest=False) or 0.0,
+                0.52,
+                places=2,
+            )
+
+    def test_h_api_4_normalize_tick_size_all_paise(self) -> None:
+        from feed.instrument_resolver import _normalize_tick_size
+
+        self.assertEqual(_normalize_tick_size(1.0), 0.01)
+        self.assertEqual(_normalize_tick_size(5.0), 0.05)
+        self.assertEqual(_normalize_tick_size(10.0), 0.1)
+        self.assertEqual(_normalize_tick_size(50.0), 0.5)
+        self.assertEqual(_normalize_tick_size(100.0), 1.0)
+        self.assertEqual(_normalize_tick_size(500.0), 5.0)
+        self.assertEqual(_normalize_tick_size(1000.0), 10.0)
+        self.assertIsNone(_normalize_tick_size(0.0, None))
+
+    def test_h_api_2_parse_broker_market_timings(self) -> None:
+        payload = {
+            "status": "success",
+            "data": [
+                {
+                    "exchange": "MCX",
+                    "start_time": int(_ist(2026, 12, 30, 9, 0).timestamp() * 1000),
+                    "end_time": int(_ist(2026, 12, 30, 23, 55).timestamp() * 1000),
+                },
+                {
+                    "exchange": "NSE",
+                    "start_time": int(_ist(2026, 12, 30, 9, 15).timestamp() * 1000),
+                    "end_time": int(_ist(2026, 12, 30, 15, 30).timestamp() * 1000),
+                },
+                {
+                    "exchange": "NFO",
+                    "start_time": int(_ist(2026, 12, 30, 9, 15).timestamp() * 1000),
+                    "end_time": int(_ist(2026, 12, 30, 15, 45).timestamp() * 1000),
+                },
+            ],
+        }
+        wins = clock.parse_broker_market_timings(payload, target_date=date(2026, 12, 30))
+        self.assertEqual(wins["MCX_FO"], (900, 2355))
+        self.assertEqual(wins["NSE_EQ"], (915, 1530))
+        self.assertEqual(wins["NSE_FO"], (915, 1545))
+
+    def test_u1_u8_v3_pb2_decodes_cas_rho_and_iep(self) -> None:
+        client = UpstoxV3FeedClient.__new__(UpstoxV3FeedClient)
+        client._pb2 = __import__("feed.MarketDataFeed_pb2", fromlist=["FeedResponse"])
+        client._subscribed = set()
+        client._needs_snapshot_keys = set()
+        client._previous = {}
+        client._on_market_info = None
+        client.segment_status = {}
+        client.cas_market_status = {}
+        client.pre_open_session_status = {}
+        client.expiring_index_status = {}
+        client.last_market_info_ts = None
+        client.last_tick_ts = None
+        client.out_of_order_frames = 0
+        client.deduped_quotes = 0
+
+        fr = client._pb2.FeedResponse()
+        fr.type = client._pb2.live_feed
+        fr.currentTs = int(_ist(2026, 12, 30, 15, 32).timestamp() * 1000)
+        fr.marketInfo.segmentStatus["MCX_FO"] = client._pb2.NORMAL_OPEN
+        fr.marketInfo.casMarketStatus["NSE_EQ"].status = "OPEN"
+        fr.marketInfo.casMarketStatus["NSE_EQ"].updatedTime = fr.currentTs
+        fr.marketInfo.preOpenSessionStatus["NSE_EQ"].status = "END"
+        fr.marketInfo.expiringIndexStatus["NSE_FO"].status = "ACTIVE"
+        feed_msg = fr.feeds["MCX_FO|TEST_OPT"]
+        mff = feed_msg.fullFeed.marketFF
+        mff.ltpc.ltp = 100.0
+        mff.ltpc.ltt = fr.currentTs
+        mff.ltpc.cp = 95.0
+        mff.ltpc.ctsVwap.value = 98.5
+        mff.optionGreeks.delta = 0.52
+        mff.optionGreeks.rho = 0.14
+        mff.iep = 99.0
+        mff.ieq = 120
+        mff.iiqTotal = 40
+        mff.casEligible = True
+
+        quotes = client.decode_protobuf_frame(fr.SerializeToString())
+        self.assertEqual(len(quotes), 1)
+        q = quotes[0]
+        self.assertAlmostEqual(q.rho or 0.0, 0.14, places=4)
+        self.assertAlmostEqual(q.iep or 0.0, 99.0, places=4)
+        self.assertAlmostEqual(q.cts_vwap or 0.0, 98.5, places=4)
+        self.assertEqual(q.ieq, 120)
+        self.assertEqual(q.iiq_total, 40)
+        self.assertTrue(q.cas_eligible)
+        self.assertEqual(client.cas_market_status["NSE_EQ"]["status"], "OPEN")
+        self.assertEqual(client.pre_open_session_status["NSE_EQ"]["status"], "END")
+        self.assertEqual(client.expiring_index_status["NSE_FO"]["status"], "ACTIVE")
+
+    def test_u7_broker_api_headers_mcx_chain_guard_and_quote_batch(self) -> None:
+        from feed.upstox_broker_api import UpstoxBrokerAPI
+
+        seen_urls: list[str] = []
+
+        def _fake_open(req, timeout):
+            del timeout
+            seen_urls.append(req.full_url)
+            return {"status": "success", "data": {"K": {"last_price": 1.0}}}
+
+        api = UpstoxBrokerAPI(token_provider=lambda: "tok", http_opener=_fake_open)
+        hdrs = api._headers()
+        self.assertIn("User-Agent", hdrs)
+        self.assertTrue(hdrs["User-Agent"])
+        with self.assertRaises(ValueError):
+            api.get_option_chain_v2("MCX_FO|584777", "2027-01-19")
+        keys = [f"NSE_FO|{i}" for i in range(505)]
+        res = api.get_full_quotes_v3(keys, max_attempts=1)
+        self.assertEqual(len(seen_urls), 2)
+        self.assertIn("K", res["data"])
+
+    def test_h_api_1_daemon_brokerage_uses_units_not_lots_for_mcx(self) -> None:
+        import daemon as dm
+
+        calls: list[dict[str, Any]] = []
+        done = threading.Event()
+
+        class _FakeBroker:
+            def get_brokerage(self, **kwargs):
+                calls.append(kwargs)
+                done.set()
+                return {"data": {"charges": {"total": 45.34}}}
+
+        d = dm.ExpansionDaemon.__new__(dm.ExpansionDaemon)
+        d.broker_api = cast(Any, _FakeBroker())
+        d._brokerage_lock = threading.Lock()
+        d._brokerage_cache = {}
+        d._brokerage_inflight = set()
+        d._brokerage_forbidden = False
+        d._brokerage_backoff_until_mono = 0.0
+        c = _sample_contract(exchange="MCX_FO", symbol="CRUDEOIL", lot_size=100, tick_size=0.1)
+        self.assertIsNone(d._get_brokerage_charges(c, "SELL", 1, 100.0))
+        self.assertTrue(done.wait(timeout=2.0))
+        self.assertEqual(calls[0]["quantity"], 100)
+
+
+class TestRRungAntiFabricationInvariants(unittest.TestCase):
+    def test_config_rejects_min_opt_risk_pct_above_4pct_cap(self) -> None:
+        cfg.validate_config(check_env_exists=False)
+        for pkey, prof in cfg.PROFILES.items():
+            self.assertLessEqual(prof.min_opt_risk_pct, 0.04, pkey)
+
+        bad = SimpleNamespace(**{k: getattr(tp, k) for k in dir(tp) if k.isupper()})
+        bad_profs = {k: dict(v) for k, v in tp.PROFILE_CONFIGS.items()}
+        bad_profs["NATGASMINI"]["min_opt_risk_pct"] = 0.06
+        bad.PROFILE_CONFIGS = bad_profs
+        with self.assertRaises(cfg.ConfigValidationError):
+            cfg.validate_config(check_env_exists=False, params_mod=bad)
+
+    def test_positive_rung_floors_always_exceed_be_buf_plus_2_ticks(self) -> None:
+        for pkey, prof in cfg.PROFILES.items():
+            entry = 100.0
+            risk = 5.0
+            tick = 0.05
+            be_buf = 1.25  # Intentionally > 0.25R (1.25) so floor guard must lift it
+            min_expected = entry + be_buf + 2.0 * tick
+            # Check bridge rung (if any), R1, and R2
+            for mfe_r in (0.70, prof.rung1_arm_r + 0.05, prof.rung2_arm_r + 0.05):
+                peak = entry + mfe_r * risk
+                _stage, new_sl, _rung, _exit = evaluate_classic_three_rung(
+                    entry_fill=entry,
+                    peak_bid=peak,
+                    live_bid=peak,
+                    opt_risk_pts=risk,
+                    be_buf_pts=be_buf,
+                    tick_size=tick,
+                    profile=prof,
+                    cur_sl=entry - risk,
+                    active_rung=0,
+                )
+                if mfe_r >= prof.rung1_arm_r or (prof.extra_rungs and mfe_r >= prof.extra_rungs[0][0]):
+                    self.assertGreaterEqual(
+                        new_sl,
+                        min_expected - 1e-9,
+                        f"{pkey} at {mfe_r}R locked {new_sl} < net-positive floor {min_expected}",
+                    )
+
+    def test_strategy_engine_rejects_inflated_1r_floor(self) -> None:
+        from strategy.strategy_engine import StrategyEngine
+
+        with tempfile.TemporaryDirectory() as td:
+            c = _sample_contract(exchange="MCX_FO", symbol="NATGASMINI", lot_size=250, tick_size=0.1)
+            now = _ist(2027, 1, 6, 16, 0)
+            q = m.Quote(
+                instrument_key=c.instrument_key,
+                ts=now,
+                ltp=100.0,
+                bid=99.8,
+                ask=100.0,
+                bid_depth=(m.DepthLevel(99.8, 50),),
+                ask_depth=(m.DepthLevel(100.0, 50),),
+                vtt=500,
+                delta=0.50,
+            )
+            fake_md = SimpleNamespace(
+                latest_quote=lambda k: q if k == c.instrument_key else None,
+                microstructure=lambda k, now=None: SimpleNamespace(
+                    ticks_seen=1, top3_flow_ratio=1.0, ofi_ready=False, ofi_z=0.0,
+                    oi=0, oi_delta_5m=None, oi_delta_15m=None, oi_regime=None,
+                    iv=None, iv_delta_5m=None, iv_5m_ready=False, atp=0.0,
+                    tape_delta_60s=0.0, micro_skew_avg=0.0, tbq_tsq_ratio=None,
+                ),
+            )
+            fake_res = SimpleNamespace(
+                resolve_aligned_expiry=lambda sym, dte, d: date(2027, 1, 20),
+                resolve_strikes=lambda sym, px, side, exp: (c, None),
+                resolve_strike_band=lambda sym, px, side, exp, width=1: [c],
+            )
+            eng = StrategyEngine(
+                market_data=cast(Any, fake_md),
+                resolver=cast(Any, fake_res),
+                risk_manager=cast(Any, SimpleNamespace()),
+                reports_dir=Path(td),
+            )
+            # Tiny ATR = 0.5 -> raw_struct = 0.5 * 1.60 * 0.5 = 0.40 pts vs 1.5% floor = 1.50 pts (3.75x > 1.50x)
+            bar = m.Bar("MCX_FO|NG_FUT", 5, now, 300.0, 301.0, 299.5, 300.5, 1000)
+            snap = SimpleNamespace(atr14=0.5, vwap=300.0, adx14=15.0, er_13=0.2, vol_ratio=1.2)
+            ev, sig, verdict = eng._finalize_entry(
+                "NATGASMINI", "NATGASMINI", m.Side.CE, bar, cast(Any, snap),
+                "ORB_SQUEEZE_BO", "SIG_INF", [], {}, now,
+            )
+            self.assertIsNone(sig)
+            self.assertIsNone(verdict)
+            assert ev is not None
+            self.assertEqual(ev.reason_code, "RISK_FLOOR_INFLATED")
+
+    def test_v7_inr_step_ladder_shadow_variant_mechanics(self) -> None:
+        from shadow.shadow_evaluator import ShadowEvaluator
+
+        with tempfile.TemporaryDirectory() as td:
+            ev = ShadowEvaluator(reports_dir=Path(td))
+            t0 = _ist(2027, 1, 6, 16, 0)
+            # 2 lots CRUDEOIL (200 units): 1 pt = ₹200. Entry = 200.0.
+            # Confirmed peak requires 2 ticks at/above each milestone (min(prev, curr)).
+            # Milestones on 2L:
+            #   init SL: -₹2,000 -> 190.0
+            #   +₹1,000 (205.0) -> SL -₹500 (197.5)
+            #   +₹1,600 (208.0) -> SL +₹600 (203.0)
+            #   +₹2,000 (210.0) -> SL +₹1,000 (205.0)
+            #   +₹3,000 (215.0) -> SL +₹2,000 (210.0)
+            #   +₹4,000 (220.0) -> SL +₹3,500 (217.5)
+            #   +₹4,800 (224.0) -> SL +₹4,300 (221.5)
+            #   pullback to 221.4 -> EXIT_INR_TRAIL
+            bids = [
+                (205.0, 5900.0), (205.0, 5900.0),  # underlying below SL=5960 must NOT stop INR ladder
+                (208.0, 6010.0), (208.0, 6010.0),
+                (210.0, 6020.0), (210.0, 6020.0),
+                (215.0, 6040.0), (215.0, 6040.0),
+                (220.0, 6060.0), (220.0, 6060.0),
+                (224.0, 6080.0), (224.0, 6080.0),
+                (221.4, 6070.0),
+            ]
+            trail = tuple(
+                ((t0 + timedelta(seconds=i * 5)).isoformat(), b, u)
+                for i, (b, u) in enumerate(bids, 1)
+            )
+            trade = m.ClosedTrade(
+                trade_id="TRD_V7_INR",
+                lane=m.Lane.MCX_CRUDE,
+                profile_key="CRUDEOIL",
+                symbol="CRUDEOIL",
+                contract_key="MCX_FO|CRUDEOIL_6000_CE",
+                trading_symbol="CRUDEOIL 6000 CE",
+                side=m.Side.CE,
+                lot_size=100,
+                lots=2,
+                entry_ts=t0,
+                exit_ts=t0 + timedelta(minutes=5),
+                entry_fill=200.0,
+                exit_fill=210.0,
+                initial_opt_risk_pts=25.0,  # Intentionally different from INR ladder's 10.0 pts (-₹2,000)
+                exit_reason="EXIT_RUNG1_FLOOR",
+                gross_pnl_inr=2000.0,
+                charges_inr=90.0,
+                net_pnl_inr=1910.0,
+                net_r=0.382,
+                mfe_r=0.96,
+                mae_r=-0.05,
+                bars_held=1,
+                active_rung_reached=1,
+                underlying_entry=6000.0,
+                underlying_sl=5960.0,
+                tick_trail=trail,
+                tick_size=0.1,
+            )
+            vspec = cfg.SHADOW_VARIANTS["V7_INR_STEP_LADDER"]
+            tracker = ev._build_tracker(trade, "V7_INR_STEP_LADDER", vspec)
+            self.assertAlmostEqual(tracker.cur_sl, 190.0, places=2)
+            self.assertAlmostEqual(tracker.r_pts, 10.0, places=2)
+
+            res, pending = ev._replay_variant_with_state(trade, "V7_INR_STEP_LADDER", vspec)
+            self.assertIsNone(pending)
+            self.assertEqual(res["exit_reason"], "EXIT_INR_TRAIL")
+            # 221.4 minus 2-tick exit slippage (0.2) = 221.2 -> gross +₹4,240
+            self.assertAlmostEqual(float(res["exit_price"]), 221.2, places=2)
+            self.assertGreater(float(res["net_pnl_inr"]), 4000.0)
 
 
 if __name__ == "__main__":

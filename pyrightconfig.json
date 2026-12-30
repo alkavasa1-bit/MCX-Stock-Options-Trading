@@ -1,0 +1,8 @@
+{
+  "exclude": [
+    "**/__pycache__",
+    ".venv",
+    "checkpoints",
+    "feed/MarketDataFeed_pb2.py"
+  ]
+}

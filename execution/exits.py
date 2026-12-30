@@ -7,6 +7,7 @@ import cycles).
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 from core import config as cfg
@@ -17,6 +18,8 @@ from core.pricing import (
     round_to_tick,
     round_up_to_tick,
 )
+
+log = logging.getLogger("expansion.exits")
 
 
 def compute_be_buf_pts(
@@ -247,7 +250,7 @@ def evaluate_classic_three_rung(
     r03_armed = False
     extra_be_armed = False
 
-    r03_arm = float(getattr(profile, "rung03_arm_r", 0.30))
+    r03_arm = float(getattr(profile, "rung03_arm_r", 0.0) or 0.0)
     r03_fl = float(getattr(profile, "rung03_floor_r", -0.30))
     trail_r = float(getattr(profile, "post_rung2_trail_r", 0.0))
     raw_extra = getattr(profile, "extra_rungs", ()) or ()
@@ -255,13 +258,17 @@ def evaluate_classic_three_rung(
     for item in raw_extra:
         try:
             arm_r, fl_r = float(item[0]), float(item[1])
-        except (TypeError, ValueError, IndexError):
+        except (TypeError, ValueError, IndexError) as exc:
+            log.debug("Skipping malformed extra_rungs item %r: %s", item, exc)
             continue
         if arm_r > 0.0:
             sorted_extra.append((arm_r, fl_r))
     sorted_extra.sort(key=lambda pair: pair[0])
 
-    # Rung 0.3: Early loss-reduction shield (+0.30R -> -0.30R)
+    # Guaranteed net-positive minimum lock for any positive floor (charges + exit slip + 2-tick cushion)
+    min_green_lock_pts = be_buf_pts + 2.0 * tick_size
+
+    # Rung 0.3: Early loss-reduction shield (e.g. +0.30R -> -0.30R or positive BE lock)
     if r03_arm > 0.0 and mfe_r >= r03_arm and new_rung < 1:
         if r03_fl < 0.0:
             cand03 = max(tick_size, round_to_tick(entry_fill + r03_fl * opt_risk_pts, tick_size))
@@ -271,8 +278,8 @@ def evaluate_classic_three_rung(
                 r03_armed = True
         else:
             r03_cushion = max(2.0 * tick_size, 0.10 * opt_risk_pts)
-            lock03 = max(be_buf_pts, r03_fl * opt_risk_pts)
-            if peak_bid >= entry_fill + max(be_buf_pts + r03_cushion, lock03 + tick_size):
+            lock03 = max(min_green_lock_pts, r03_fl * opt_risk_pts)
+            if peak_bid >= entry_fill + max(min_green_lock_pts + r03_cushion, lock03 + tick_size):
                 cand03 = round_to_tick(entry_fill + lock03, tick_size)
                 if cand03 > new_sl:
                     new_sl = cand03
@@ -281,22 +288,29 @@ def evaluate_classic_three_rung(
     # Rung 1: Base profit lock (do not gate on new_rung < 1 so pre-R1 extra rungs
     # can never prevent R1 promotion and floor ratchet).
     if mfe_r >= profile.rung1_arm_r:
-        lock_pts = max(be_buf_pts, profile.rung1_floor_r * opt_risk_pts)
+        lock_pts = max(min_green_lock_pts, profile.rung1_floor_r * opt_risk_pts)
         if peak_bid >= entry_fill + lock_pts + tick_size:
             cand1 = round_to_tick(entry_fill + lock_pts, tick_size)
             if cand1 > new_sl:
                 new_sl = cand1
             new_rung = max(new_rung, 1)
 
-    # Rung 2: Runner lock + pure R-multiple Gear-1 trail (0.35R, stepping to 0.25R at >= 2.5R MFE)
+    # Rung 2: Runner lock + pure R-multiple Gear-1 trail (0.35R -> 0.20R >= 2.0R -> 0.15R >= 3.0R MFE)
     if mfe_r >= profile.rung2_arm_r:
-        lock2 = max(be_buf_pts, profile.rung2_floor_r * opt_risk_pts)
+        lock2 = max(min_green_lock_pts, profile.rung2_floor_r * opt_risk_pts)
         if peak_bid >= entry_fill + lock2 + tick_size:
             cand2 = round_to_tick(entry_fill + lock2, tick_size)
             if trail_r > 0.0:
-                tight_mfe = float(getattr(cfg, "POST_RUNG2_TRAIL_TIGHT_MFE_R", 2.50))
-                tight_r = float(getattr(cfg, "POST_RUNG2_TRAIL_TIGHT_R", 0.25))
-                eff_trail_r = min(trail_r, tight_r) if mfe_r >= tight_mfe else trail_r
+                tight_mfe = float(getattr(cfg, "POST_RUNG2_TRAIL_TIGHT_MFE_R", 2.00))
+                tight_r = float(getattr(cfg, "POST_RUNG2_TRAIL_TIGHT_R", 0.20))
+                ultra_mfe = float(getattr(cfg, "POST_RUNG2_TRAIL_ULTRA_MFE_R", 3.00))
+                ultra_r = float(getattr(cfg, "POST_RUNG2_TRAIL_ULTRA_TIGHT_R", 0.15))
+                if mfe_r >= ultra_mfe:
+                    eff_trail_r = min(trail_r, tight_r, ultra_r)
+                elif mfe_r >= tight_mfe:
+                    eff_trail_r = min(trail_r, tight_r)
+                else:
+                    eff_trail_r = trail_r
                 trail_dist = eff_trail_r * opt_risk_pts
                 trail_cand = round_to_tick(peak_bid - trail_dist, tick_size)
                 cand2 = max(cand2, trail_cand)
@@ -304,13 +318,13 @@ def evaluate_classic_three_rung(
                 new_sl = cand2
             new_rung = max(new_rung, 2)
 
-    # Intermediate bridged rungs (monotonic ratchet; positive floors lock profit via
-    # cur_sl >= entry_fill without prematurely advancing active_rung past R1/R2).
+    # Intermediate bridged rungs (monotonic ratchet; positive floors lock strictly
+    # net-positive profit via min_green_lock_pts without advancing active_rung past R1/R2).
     for arm_r, fl_r in sorted_extra:
         if mfe_r < arm_r:
             continue
         if fl_r >= 0.0:
-            lock_ex = max(be_buf_pts, fl_r * opt_risk_pts)
+            lock_ex = max(min_green_lock_pts, fl_r * opt_risk_pts)
             if peak_bid >= entry_fill + lock_ex + tick_size:
                 cand_ex = round_to_tick(entry_fill + lock_ex, tick_size)
                 if cand_ex > new_sl:
@@ -383,14 +397,15 @@ def describe_exit_milestones(
         if trail_r > 0.0
         else profile.rung2_floor_r
     )
-    r1_lock = max(be_buf_pts, profile.rung1_floor_r * rk)
-    r2_lock = max(be_buf_pts, r2_eff_r * rk)
+    min_green_lock = be_buf_pts + 2.0 * tick
+    r1_lock = max(min_green_lock, profile.rung1_floor_r * rk)
+    r2_lock = max(min_green_lock, r2_eff_r * rk)
     if r03_fl_r < 0.0:
         r03_fl = max(tick, round_to_tick(ep + r03_fl_r * rk, tick))
         s03_trg = round_to_tick(ep + r03_arm * rk, tick)
         r03_lbl = f"Rung 0.3 Shield ({r03_fl_r:+.2f}R)"
     else:
-        r03_lock = max(be_buf_pts, r03_fl_r * rk)
+        r03_lock = max(min_green_lock, r03_fl_r * rk)
         r03_fl = round_to_tick(ep + r03_lock, tick)
         s03_trg = round_to_tick(max(ep + r03_arm * rk, ep + r03_lock + tick), tick)
         r03_lbl = "Rung 0.3 BE Shield"
@@ -399,7 +414,7 @@ def describe_exit_milestones(
     tgt_px = round_down_to_tick(ep + r3_target * rk, tick) if r3_target > 0.0 else 0.0
     r1_fl = round_to_tick(ep + r1_lock, tick)
     r2_fl = round_to_tick(ep + r2_lock, tick)
-    r3_fl = round_down_to_tick(ep + max(be_buf_pts, r3_target * rk), tick) if r3_target > 0.0 else 0.0
+    r3_fl = round_down_to_tick(ep + max(min_green_lock, r3_target * rk), tick) if r3_target > 0.0 else 0.0
     hit_map: Dict[str, bool] = {
         "R0.3": (
             is_profit_locked(pos)
@@ -418,13 +433,14 @@ def describe_exit_milestones(
     for item in getattr(profile, "extra_rungs", ()) or ():
         try:
             arm_r, fl_r = float(item[0]), float(item[1])
-        except (TypeError, ValueError, IndexError):
+        except (TypeError, ValueError, IndexError) as exc:
+            log.debug("Skipping malformed extra_rungs milestone %r: %s", item, exc)
             continue
         if arm_r <= 0.0:
             continue
         ex_key = f"R{arm_r:g}"
         if fl_r >= 0.0:
-            ex_lock = max(be_buf_pts, fl_r * rk)
+            ex_lock = max(min_green_lock, fl_r * rk)
             ex_fl = round_to_tick(ep + ex_lock, tick)
             ex_trg = round_to_tick(max(ep + arm_r * rk, ep + ex_lock + tick), tick)
             ex_lbl = (

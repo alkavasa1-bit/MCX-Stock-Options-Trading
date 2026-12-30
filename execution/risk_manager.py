@@ -49,7 +49,7 @@ class RiskManager:
         return str(lane_key or "").upper() in self._manual_lane_paused
 
     def reset_for_day(self, trading_day: date) -> None:
-        if self._day == trading_day:
+        if self._day is not None and trading_day <= self._day:
             return
         self._day = trading_day
         self._lane_pnl.clear()
@@ -308,7 +308,7 @@ def restore_risk_manager(
             if not str(rec.get("exit_ts", "")).startswith(today_iso):
                 continue
             ct = m.ClosedTrade.from_record(rec)
-            risk.record_closed_trade(ct, cfg.PROFILES[ct.profile_key])
+            risk.record_closed_trade(ct, cfg.get_symbol_profile(ct.symbol, ct.profile_key))
             replayed += 1
         except Exception as exc:
             if on_error is not None:

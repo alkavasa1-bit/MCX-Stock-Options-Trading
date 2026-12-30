@@ -118,6 +118,7 @@ class UpstoxV3FeedClient:
         self.state: str = "DISCONNECTED"
         self.token_expired: bool = False
         self.token_type: str = ""
+        self.is_plus_plan: Optional[bool] = None
         self.last_error: str = ""
         self.last_tick_ts: Optional[datetime] = None
         self.last_disconnect_ts: Optional[datetime] = None
@@ -126,6 +127,9 @@ class UpstoxV3FeedClient:
         self.out_of_order_frames: int = 0
         self.deduped_quotes: int = 0
         self.segment_status: Dict[str, str] = {}
+        self.cas_market_status: Dict[str, Dict[str, Any]] = {}
+        self.pre_open_session_status: Dict[str, Dict[str, Any]] = {}
+        self.expiring_index_status: Dict[str, Dict[str, Any]] = {}
         self.last_market_info_ts: Optional[datetime] = None
         self._last_queue_alert_mono: float = 0.0
         self._last_token_alert_mono: float = 0.0
@@ -146,6 +150,17 @@ class UpstoxV3FeedClient:
         else:
             token = read_access_token_readonly(self.env_path)
             self.token_type = ""
+        try:
+            parts = token.split(".")
+            if len(parts) == 3:
+                import base64
+
+                pad = "=" * (-len(parts[1]) % 4)
+                claims = json.loads(base64.urlsafe_b64decode(parts[1] + pad))
+                if "isPlusPlan" in claims:
+                    self.is_plus_plan = bool(claims["isPlusPlan"])
+        except Exception as exc:
+            log.debug("Could not decode JWT plan claim: %s", exc)
         req = https_request(
             WS_AUTH_URL,
             headers={
@@ -291,6 +306,7 @@ class UpstoxV3FeedClient:
             return 0
         for k in drop_keys:
             self._subscribed.discard(k)
+            self._needs_snapshot_keys.discard(k)
             self._previous.pop(k, None)
         ws = self._ws
         if ws is not None and self.connected:
@@ -313,6 +329,7 @@ class UpstoxV3FeedClient:
             "state": self.state,
             "token_expired": self.token_expired,
             "token_type": self.token_type,
+            "is_plus_plan": self.is_plus_plan,
             "token_expiry_sec": seconds_until_token_expiry(now),
             "reconnect_count": self.reconnect_count,
             "out_of_order_frames": self.out_of_order_frames,
@@ -331,6 +348,9 @@ class UpstoxV3FeedClient:
             if self.last_disconnect_ts
             else None,
             "segment_status": dict(self.segment_status),
+            "cas_market_status": dict(self.cas_market_status),
+            "pre_open_session_status": dict(self.pre_open_session_status),
+            "expiring_index_status": dict(self.expiring_index_status),
         }
         if include_keys:
             out["subscribed_keys"] = sorted(self._subscribed)
@@ -339,22 +359,42 @@ class UpstoxV3FeedClient:
     def _update_market_info(self, feed_resp: Any, frame_ts: datetime) -> None:
         if not feed_resp.HasField("marketInfo"):
             return
-        raw_seg = getattr(feed_resp.marketInfo, "segmentStatus", None)
-        if not raw_seg:
-            return
-        parsed: Dict[str, str] = {}
-        enum_cls = getattr(self._pb2, "MarketStatus", None)
-        for seg, status_val in raw_seg.items():
-            if enum_cls is not None:
-                try:
-                    status_name = enum_cls.Name(int(status_val))
-                except Exception:
+        mi = feed_resp.marketInfo
+        changed = False
+        raw_seg = getattr(mi, "segmentStatus", None)
+        if raw_seg:
+            parsed: Dict[str, str] = {}
+            enum_cls = getattr(self._pb2, "MarketStatus", None)
+            for seg, status_val in raw_seg.items():
+                if enum_cls is not None:
+                    try:
+                        status_name = enum_cls.Name(int(status_val))
+                    except Exception:
+                        status_name = str(status_val)
+                else:
                     status_name = str(status_val)
-            else:
-                status_name = str(status_val)
-            parsed[str(seg)] = status_name
-        if parsed:
-            self.segment_status.update(parsed)
+                parsed[str(seg)] = status_name
+            if parsed:
+                self.segment_status.update(parsed)
+                changed = True
+        for field_name, attr_name in (
+            ("casMarketStatus", "cas_market_status"),
+            ("preOpenSessionStatus", "pre_open_session_status"),
+            ("expiringIndexStatus", "expiring_index_status"),
+        ):
+            raw_map = getattr(mi, field_name, None)
+            if raw_map:
+                target = getattr(self, attr_name, None)
+                if not isinstance(target, dict):
+                    target = {}
+                    setattr(self, attr_name, target)
+                for seg, info in raw_map.items():
+                    target[str(seg)] = {
+                        "status": str(getattr(info, "status", "") or ""),
+                        "updated_time": int(getattr(info, "updatedTime", 0) or 0),
+                    }
+                    changed = True
+        if changed:
             self.last_market_info_ts = frame_ts
             if self._on_market_info is not None:
                 try:
@@ -414,17 +454,36 @@ class UpstoxV3FeedClient:
     @staticmethod
     def _extract_greeks(
         holder: Any,
-    ) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
+    ) -> Tuple[
+        Optional[float],
+        Optional[float],
+        Optional[float],
+        Optional[float],
+        Optional[float],
+    ]:
         if not holder.HasField("optionGreeks"):
-            return None, None, None, None
+            return None, None, None, None, None
         g = holder.optionGreeks
         raw_delta = float(g.delta)
+        raw_rho = float(getattr(g, "rho", 0.0) or 0.0)
         return (
             raw_delta if raw_delta != 0.0 else None,
             float(getattr(g, "gamma", 0.0) or 0.0),
             float(getattr(g, "theta", 0.0) or 0.0),
             float(getattr(g, "vega", 0.0) or 0.0),
+            raw_rho if raw_rho != 0.0 else None,
         )
+
+    @staticmethod
+    def _extract_optional_double_wrapper(obj: Any, attr: str) -> Optional[float]:
+        if obj is None or not hasattr(obj, "HasField"):
+            return None
+        try:
+            if obj.HasField(attr):
+                return float(getattr(obj, attr).value)
+        except Exception:
+            return None
+        return None
 
     def _extract_full_feed_fields(self, ff: Any, frame_ts: datetime) -> Dict[str, Any]:
         ff_union = ff.WhichOneof("FullFeedUnion") if hasattr(ff, "WhichOneof") else None
@@ -445,8 +504,10 @@ class UpstoxV3FeedClient:
         )
         if mff is not None:
             raw_iv = float(getattr(mff, "iv", 0.0) or 0.0)
-            delta, gamma, theta, vega = self._extract_greeks(mff)
+            delta, gamma, theta, vega, rho = self._extract_greeks(mff)
             bids, asks = self._extract_market_depth(mff)
+            raw_iep = float(getattr(mff, "iep", 0.0) or 0.0)
+            ltpc_iep = self._extract_optional_double_wrapper(mff.ltpc, "iep")
             return {
                 "ltp": float(mff.ltpc.ltp),
                 "ltt_ms": int(mff.ltpc.ltt),
@@ -462,11 +523,17 @@ class UpstoxV3FeedClient:
                 "gamma": gamma,
                 "theta": theta,
                 "vega": vega,
+                "rho": rho,
                 "bids": bids,
                 "asks": asks,
                 "session_open": session_open,
                 "session_high": session_high,
                 "session_low": session_low,
+                "iep": raw_iep if raw_iep > 0 else ltpc_iep,
+                "cts_vwap": self._extract_optional_double_wrapper(mff.ltpc, "ctsVwap"),
+                "ieq": int(getattr(mff, "ieq", 0) or 0),
+                "iiq_total": int(getattr(mff, "iiqTotal", 0) or 0),
+                "cas_eligible": bool(getattr(mff, "casEligible", False)),
             }
         if iff is not None:
             return {
@@ -476,6 +543,8 @@ class UpstoxV3FeedClient:
                 "session_open": session_open,
                 "session_high": session_high,
                 "session_low": session_low,
+                "iep": self._extract_optional_double_wrapper(iff.ltpc, "iep"),
+                "cts_vwap": self._extract_optional_double_wrapper(iff.ltpc, "ctsVwap"),
             }
         return {
             "session_open": session_open,
@@ -499,7 +568,7 @@ class UpstoxV3FeedClient:
 
     def _extract_first_level_fields(self, flg: Any) -> Dict[str, Any]:
         raw_iv = float(getattr(flg, "iv", 0.0) or 0.0)
-        delta, gamma, theta, vega = self._extract_greeks(flg)
+        delta, gamma, theta, vega, rho = self._extract_greeks(flg)
         bids: List[m.DepthLevel] = []
         asks: List[m.DepthLevel] = []
         if flg.HasField("firstDepth"):
@@ -520,8 +589,11 @@ class UpstoxV3FeedClient:
             "gamma": gamma,
             "theta": theta,
             "vega": vega,
+            "rho": rho,
             "bids": bids,
             "asks": asks,
+            "iep": self._extract_optional_double_wrapper(flg.ltpc, "iep"),
+            "cts_vwap": self._extract_optional_double_wrapper(flg.ltpc, "ctsVwap"),
         }
 
     def _decode_single_feed(
@@ -541,6 +613,8 @@ class UpstoxV3FeedClient:
                 "ltt_ms": int(feed.ltpc.ltt),
                 "ltq": int(getattr(feed.ltpc, "ltq", 0) or 0),
                 "cp": float(getattr(feed.ltpc, "cp", 0.0) or 0.0),
+                "iep": self._extract_optional_double_wrapper(feed.ltpc, "iep"),
+                "cts_vwap": self._extract_optional_double_wrapper(feed.ltpc, "ctsVwap"),
             }
         else:
             fields = {}
@@ -590,10 +664,16 @@ class UpstoxV3FeedClient:
             gamma=fields.get("gamma"),
             theta=fields.get("theta"),
             vega=fields.get("vega"),
+            rho=fields.get("rho"),
             is_snapshot=is_snapshot,
             session_open=float(fields.get("session_open", 0.0)),
             session_high=float(fields.get("session_high", 0.0)),
             session_low=float(fields.get("session_low", 0.0)),
+            iep=fields.get("iep"),
+            cts_vwap=fields.get("cts_vwap"),
+            ieq=int(fields.get("ieq", 0) or 0),
+            iiq_total=int(fields.get("iiq_total", 0) or 0),
+            cas_eligible=bool(fields.get("cas_eligible", False)),
         )
         if (
             prev is None

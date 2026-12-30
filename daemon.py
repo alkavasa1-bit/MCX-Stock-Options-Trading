@@ -46,7 +46,6 @@ from core.pricing import (
     book_price_with_depth,
     compute_order_charges,
     effective_quote_max_age,
-    upstox_order_quantity,
 )
 from core.provenance import (
     assert_paper_only_mode,
@@ -266,7 +265,9 @@ class ExpansionDaemon:
         self.md = MarketDataStore()
         self.risk = RiskManager()
         self.broker_api = UpstoxBrokerAPI()
+        self._brokerage_lock = threading.Lock()
         self._brokerage_cache: Dict[Tuple[str, str, int, float], float] = {}
+        self._brokerage_inflight: Set[Tuple[str, str, int, float]] = set()
         self._brokerage_forbidden: bool = False
         self._brokerage_backoff_until_mono: float = 0.0
         self.execution = ExecutionEngine(brokerage_fn=self._get_brokerage_charges)
@@ -302,9 +303,12 @@ class ExpansionDaemon:
         self._broker_market_telemetry: Dict[str, Any] = {
             "date": None,
             "timings": None,
+            "live_market_windows": {},
             "status": {"NSE": None, "MCX": None},
             "last_checked_ts": None,
         }
+        self._live_market_windows_day: Optional[str] = None
+        self._live_market_windows: Dict[str, Tuple[int, int]] = {}
         self._last_5m_eval_bucket: Dict[
             str, datetime
         ] = {}  # trade_id/shadow_id -> last 5m bucket evaluated
@@ -633,9 +637,14 @@ class ExpansionDaemon:
                         exch,
                         exc,
                     )
+        live_wins = clock.parse_broker_market_timings(timings, target_date=dt.date())
+        if live_wins:
+            self._live_market_windows_day = today_iso
+            self._live_market_windows = dict(live_wins)
         self._broker_market_telemetry = {
             "date": today_iso,
             "timings": timings,
+            "live_market_windows": dict(live_wins) if live_wins else dict(self._live_market_windows),
             "status": statuses,
             "rest_403_circuit_open": self._broker_market_rest_403_day == today_iso,
             "ws_segment_status": dict(getattr(self.feed, "segment_status", None) or {}),
@@ -643,62 +652,162 @@ class ExpansionDaemon:
         }
         return dict(self._broker_market_telemetry)
 
+    def _effective_session_window(
+        self, day: date, exchange: str
+    ) -> Optional[Tuple[int, int]]:
+        """Prefers live Upstox /v2/market/timings/{date} window for `day`, falling back
+        to holiday partial-session window (and static defaults when both are None).
+        """
+        ex = str(exchange or "").upper()
+        if self._live_market_windows_day == day.isoformat() and ex in self._live_market_windows:
+            return self._live_market_windows[ex]
+        return self.resolver.session_window_for(day, ex)
+
+    def _recover_quotes_v3_snapshot(self, instrument_keys: List[str]) -> int:
+        """Seeds initial/reconnect snapshot quotes via Upstox V3 /market-quote/quotes
+        (batches of 500, runs off `_state_lock`) for keys lacking a fresh WS quote.
+        """
+        if not instrument_keys or not hasattr(self.broker_api, "get_full_quotes_v3"):
+            return 0
+        try:
+            resp = self.broker_api.get_full_quotes_v3(
+                instrument_keys, max_attempts=1, timeout_sec=5.0
+            )
+        except Exception as exc:
+            log.debug("V3 quote snapshot recovery skipped (%s)", exc)
+            return 0
+        data = resp.get("data") if isinstance(resp, dict) else None
+        if not isinstance(data, dict) or not data:
+            return 0
+        now_dt = clock.now_ist()
+        seeded = 0
+        with self._state_lock:
+            for item in data.values():
+                if not isinstance(item, dict):
+                    continue
+                ikey = str(item.get("instrument_token") or "").strip()
+                ltp = float(item.get("last_price") or 0.0)
+                if not ikey or ltp <= 0.0:
+                    continue
+                existing = self.md.latest_quote(ikey)
+                if existing is not None and existing.is_fresh(now_dt, cfg.MAX_FEED_AGE_SEC):
+                    continue
+                depth = item.get("depth") if isinstance(item.get("depth"), dict) else {}
+                bids = tuple(
+                    m.DepthLevel(float(lv["price"]), int(lv["quantity"]), int(lv.get("orders") or 0))
+                    for lv in (depth.get("buy") or [])[:5]
+                    if isinstance(lv, dict) and float(lv.get("price") or 0.0) > 0 and int(lv.get("quantity") or 0) > 0
+                )
+                asks = tuple(
+                    m.DepthLevel(float(lv["price"]), int(lv["quantity"]), int(lv.get("orders") or 0))
+                    for lv in (depth.get("sell") or [])[:5]
+                    if isinstance(lv, dict) and float(lv.get("price") or 0.0) > 0 and int(lv.get("quantity") or 0) > 0
+                )
+                ohlc = item.get("ohlc") if isinstance(item.get("ohlc"), dict) else {}
+                q = m.Quote(
+                    instrument_key=ikey,
+                    ts=now_dt,
+                    ltp=ltp,
+                    bid=bids[0].price if bids else 0.0,
+                    ask=asks[0].price if asks else 0.0,
+                    bid_depth=bids,
+                    ask_depth=asks,
+                    vtt=int(item.get("volume") or 0),
+                    oi=int(float(item.get("oi") or 0.0)),
+                    cp=float(item.get("prev_close_price") or 0.0),
+                    atp=float(item.get("average_price") or 0.0),
+                    tbq=int(item.get("total_buy_quantity") or 0),
+                    tsq=int(item.get("total_sell_quantity") or 0),
+                    is_snapshot=True,
+                    session_open=float(ohlc.get("open") or 0.0),
+                    session_high=float(ohlc.get("high") or 0.0),
+                    session_low=float(ohlc.get("low") or 0.0),
+                    iep=float(item["indicative_equilibrium_price"]) if item.get("indicative_equilibrium_price") is not None else None,
+                    ieq=int(item.get("indicative_equilibrium_quantity") or 0),
+                    iiq_total=int(item.get("indicative_imbalance_quantity_total") or 0),
+                    cas_eligible=bool(item.get("cas_eligible", False)),
+                )
+                if self.md.seed_snapshot(q):
+                    seeded += 1
+        return seeded
+
     def _get_brokerage_charges(
         self, contract: m.Contract, side: str, lots: int, price: float
     ) -> Optional[float]:
-        """Fetches exact total order charges from Upstox v2 /charges/brokerage API
-        with per-session cache and 403 circuit-breaker.
+        """Returns cached Upstox v2 /charges/brokerage total without blocking `_state_lock`.
+        On cache miss, dispatches a deduped background thread refresh so callers immediately
+        fall back to local statutory math and avoid stalling the event loop or Flask threads.
         """
-        if self._brokerage_forbidden or lots <= 0 or price <= 0:
+        if lots <= 0 or price <= 0:
             return None
+        # Live-verified: GET /v2/charges/brokerage computes turnover as quantity * price
+        # even for MCX_FO (qty=1 lot undercounted CTT/txn/GST by 100x; qty=lot_size matched exactly).
+        qty = int(lots) * int(contract.lot_size)
+        side_u = side.upper()
+        cache_key = (contract.instrument_key, side_u, qty, round(float(price), 2))
         now_m = time.monotonic()
-        if now_m < self._brokerage_backoff_until_mono:
-            return None
-        qty = upstox_order_quantity(contract.exchange, int(lots), int(contract.lot_size))
-        cache_key = (contract.instrument_key, side.upper(), qty, round(float(price), 2))
-        cached = self._brokerage_cache.get(cache_key)
-        if cached is not None:
-            return cached
-        try:
+        with self._brokerage_lock:
+            cached = self._brokerage_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            if (
+                self._brokerage_forbidden
+                or now_m < self._brokerage_backoff_until_mono
+                or cache_key in self._brokerage_inflight
+            ):
+                return None
+            self._brokerage_inflight.add(cache_key)
+
+        def _fetch_bg() -> None:
             try:
-                resp = self.broker_api.get_brokerage(
-                    instrument_token=contract.instrument_key,
-                    quantity=qty,
-                    product="I",
-                    transaction_type=side.upper(),
-                    price=float(price),
-                    max_attempts=1,
-                    timeout_sec=2.0,
+                try:
+                    resp = self.broker_api.get_brokerage(
+                        instrument_token=contract.instrument_key,
+                        quantity=qty,
+                        product="I",
+                        transaction_type=side_u,
+                        price=float(price),
+                        max_attempts=1,
+                        timeout_sec=2.0,
+                    )
+                except TypeError:
+                    resp = self.broker_api.get_brokerage(
+                        instrument_token=contract.instrument_key,
+                        quantity=qty,
+                        product="I",
+                        transaction_type=side_u,
+                        price=float(price),
+                    )
+                data = resp.get("data", {}) if isinstance(resp, dict) else {}
+                charges = data.get("charges", {}) if isinstance(data, dict) else {}
+                total = charges.get("total") if isinstance(charges, dict) else None
+                if total is not None and float(total) >= 0:
+                    val = round(float(total), 2)
+                    with self._brokerage_lock:
+                        if len(self._brokerage_cache) > 512:
+                            self._brokerage_cache.clear()
+                        self._brokerage_cache[cache_key] = val
+            except BrokerForbiddenError:
+                with self._brokerage_lock:
+                    self._brokerage_forbidden = True
+                log.warning(
+                    "Upstox /v2/charges/brokerage returned HTTP 403; disabling live brokerage lookups for session"
                 )
-            except TypeError:
-                resp = self.broker_api.get_brokerage(
-                    instrument_token=contract.instrument_key,
-                    quantity=qty,
-                    product="I",
-                    transaction_type=side.upper(),
-                    price=float(price),
+            except Exception as exc:
+                with self._brokerage_lock:
+                    self._brokerage_backoff_until_mono = time.monotonic() + 60.0
+                log.debug(
+                    "Upstox brokerage lookup failed for %s (60s backoff): %s",
+                    contract.instrument_key,
+                    exc,
                 )
-            data = resp.get("data", {}) if isinstance(resp, dict) else {}
-            charges = data.get("charges", {}) if isinstance(data, dict) else {}
-            total = charges.get("total") if isinstance(charges, dict) else None
-            if total is not None and float(total) >= 0:
-                val = round(float(total), 2)
-                if len(self._brokerage_cache) > 512:
-                    self._brokerage_cache.clear()
-                self._brokerage_cache[cache_key] = val
-                return val
-        except BrokerForbiddenError:
-            self._brokerage_forbidden = True
-            log.warning(
-                "Upstox /v2/charges/brokerage returned HTTP 403; disabling live brokerage lookups for session"
-            )
-        except Exception as exc:
-            self._brokerage_backoff_until_mono = now_m + 60.0
-            log.debug(
-                "Upstox brokerage lookup failed for %s (60s backoff): %s",
-                contract.instrument_key,
-                exc,
-            )
+            finally:
+                with self._brokerage_lock:
+                    self._brokerage_inflight.discard(cache_key)
+
+        threading.Thread(
+            target=_fetch_bg, name="brokerage_prefetch", daemon=True
+        ).start()
         return None
 
     def build_dashboard_state(self) -> Dict[str, Any]:
@@ -742,7 +851,7 @@ class ExpansionDaemon:
             return "Earnings blackout", 3
         if snap.bars_count < 15 or snap.atr14 <= 0:
             return "Warming up", 4
-        max_vwap_atr = float(getattr(cfg, "MAX_ENTRY_VWAP_DIST_ATR", 2.25))
+        max_vwap_atr = 2.25
         if vwap_dist_atr is not None and abs(vwap_dist_atr) > max_vwap_atr:
             return f"Extended ({vwap_dist_atr:+.1f} ATR)", 2
         min_vol = float(getattr(prof, "min_vol_ratio", 0.60))
@@ -760,7 +869,7 @@ class ExpansionDaemon:
         now_ist = clock.now_ist()
         open_list = []
         for p in list(self.positions.open_positions.values()):
-            prof = cfg.PROFILES[p.profile_key]
+            prof = cfg.get_symbol_profile(p.symbol, p.profile_key)
             q_opt = self.md.latest_quote(p.contract.instrument_key)
             sized_bid = (
                 book_price(q_opt, p.contract, m.OrderSide.SELL, p.lots, is_exit=True)
@@ -779,12 +888,18 @@ class ExpansionDaemon:
             est_sell = compute_order_charges(
                 p.contract.exchange, "SELL", p.total_units, ltp_opt or p.entry_fill
             )["total"]
+            book_walk = (
+                max(0.0, float(q_opt.bid) - float(sized_bid))
+                if (q_opt and q_opt.bid > 0 and sized_bid is not None and sized_bid > 0)
+                else 0.0
+            )
             be_buf = exits.compute_be_buf_pts(
                 p.entry_charges_inr,
                 est_sell,
                 p.total_units,
                 p.tick_size,
                 lots=p.lots,
+                book_walk_pts=book_walk,
             )
             milestones = exits.describe_exit_milestones(p, prof, be_buf)
             unr_inr = round((ltp_opt - p.entry_fill) * p.total_units, 2)
@@ -911,29 +1026,29 @@ class ExpansionDaemon:
         lane_status = {
             "MCX_CRUDE": self.risk.lane_status(
                 m.Lane.MCX_CRUDE,
-                cfg.PROFILES["CRUDEOIL"],
+                cfg.get_symbol_profile("CRUDEOIL", "CRUDEOIL"),
                 now=now_ist,
                 open_count=open_by_lane["MCX_CRUDE"],
                 is_holiday=self.resolver.is_exchange_holiday(
-                    now_ist.date(), cfg.PROFILES["CRUDEOIL"].exchange
+                    now_ist.date(), cfg.get_symbol_profile("CRUDEOIL", "CRUDEOIL").exchange
                 ),
             ),
             "MCX_NATGAS": self.risk.lane_status(
                 m.Lane.MCX_NATGAS,
-                cfg.PROFILES["NATGASMINI"],
+                cfg.get_symbol_profile("NATGASMINI", "NATGASMINI"),
                 now=now_ist,
                 open_count=open_by_lane["MCX_NATGAS"],
                 is_holiday=self.resolver.is_exchange_holiday(
-                    now_ist.date(), cfg.PROFILES["NATGASMINI"].exchange
+                    now_ist.date(), cfg.get_symbol_profile("NATGASMINI", "NATGASMINI").exchange
                 ),
             ),
             "NSE_STOCKS": self.risk.lane_status(
                 m.Lane.NSE_STOCKS,
-                cfg.PROFILES["NSE_STOCK"],
+                cfg.get_symbol_profile("", "NSE_STOCK"),
                 now=now_ist,
                 open_count=open_by_lane["NSE_STOCKS"],
                 is_holiday=self.resolver.is_exchange_holiday(
-                    now_ist.date(), cfg.PROFILES["NSE_STOCK"].exchange
+                    now_ist.date(), cfg.get_symbol_profile("", "NSE_STOCK").exchange
                 ),
             ),
         }
@@ -965,7 +1080,11 @@ class ExpansionDaemon:
         n_chg = (
             None
             if market_closed
-            else self.md.intraday_change_pct(cfg.NIFTY_SPOT_KEY, 15)
+            else (
+                ((n_ltp - n_q.cp) / n_q.cp) * 100.0
+                if (n_q and n_q.cp > 0 and n_ltp > 0)
+                else self.md.intraday_change_pct(cfg.NIFTY_SPOT_KEY, 15)
+            )
         )
         nifty_ticker = {
             "symbol": "NIFTY 50",
@@ -985,7 +1104,7 @@ class ExpansionDaemon:
 
         if self._underlying_map:
             for ukey, (prof_key, sym) in list(self._underlying_map.items()):
-                prof = cfg.PROFILES[prof_key]
+                prof = cfg.get_symbol_profile(sym, prof_key)
                 snap = self.md.snapshot(ukey, prof.signal_timeframe_min)
                 uq = self.md.latest_quote(ukey)
                 ltp = (
@@ -1000,7 +1119,11 @@ class ExpansionDaemon:
                 chg_pct = (
                     None
                     if market_closed
-                    else self.md.intraday_change_pct(ukey, prof.signal_timeframe_min)
+                    else (
+                        ((ltp - uq.cp) / uq.cp) * 100.0
+                        if (uq and uq.cp > 0 and ltp > 0)
+                        else self.md.intraday_change_pct(ukey, prof.signal_timeframe_min)
+                    )
                 )
                 rs_pct = (
                     None
@@ -1229,7 +1352,7 @@ class ExpansionDaemon:
             ) + tuple(
                 ("NSE_STOCK", s, m.Lane.NSE_STOCKS.value) for s in cfg.STOCK_UNIVERSE
             ):
-                prof = cfg.PROFILES[prof_key]
+                prof = cfg.get_symbol_profile(s, prof_key)
                 radar.append(
                     default_radar_row(
                         sym,
@@ -1331,6 +1454,10 @@ class ExpansionDaemon:
             except Exception as exc:
                 log.warning("Shadow state persist before restart failed: %s", exc)
             try:
+                self.micro_shadow_lab.persist_state()
+            except Exception as exc:
+                log.warning("Micro shadow state persist before restart failed: %s", exc)
+            try:
                 self.shadow.persist_state()
             except Exception as exc:
                 log.warning(
@@ -1417,7 +1544,7 @@ class ExpansionDaemon:
         new_symbol_to_ukey: Dict[str, str] = {}
         new_symbol_to_futkey: Dict[str, str] = {}
         sub_keys: List[str] = [cfg.NIFTY_SPOT_KEY]
-        stock_prof = cfg.PROFILES["NSE_STOCK"]
+        stock_prof = cfg.get_symbol_profile("", "NSE_STOCK")
         stf = stock_prof.signal_timeframe_min
         stock_entries: List[tuple[str, str]] = []
         mcx_entries: List[tuple[str, str, str, cfg.AssetProfile]] = []
@@ -1451,8 +1578,8 @@ class ExpansionDaemon:
                 if not fut:
                     continue
                 _, fkey, _, _, _ = fut
-                prof = cfg.PROFILES[prof_key]
                 sym_name = mcx_sym if prof_key == "CRUDEOIL" else "NATGASMINI"
+                prof = cfg.get_symbol_profile(sym_name, prof_key)
                 new_underlying_map[fkey] = (prof_key, sym_name)
                 new_symbol_to_ukey[sym_name] = fkey
                 new_symbol_to_futkey[sym_name] = fkey
@@ -1578,7 +1705,7 @@ class ExpansionDaemon:
         self, sub_keys: List[str], today: date, today_iso: str, now_ist: datetime
     ) -> None:
         for ukey, (prof_key, sym) in list(self._underlying_map.items()):
-            prof = cfg.PROFILES[prof_key]
+            prof = cfg.get_symbol_profile(sym, prof_key)
             snap_u = self.md.snapshot(ukey, prof.signal_timeframe_min)
             ref_px = snap_u.last_bar.close if snap_u.last_bar else 0.0
             exp = (
@@ -1725,7 +1852,7 @@ class ExpansionDaemon:
                 now=now_ist,
             )
             self._seed_stock_series(
-                stock_entries, cfg.PROFILES["NSE_STOCK"], candle_cache, today, now_ist
+                stock_entries, cfg.get_symbol_profile("", "NSE_STOCK"), candle_cache, today, now_ist
             )
             self._seed_mcx_series(mcx_entries, candle_cache, today, now_ist)
             self._seed_option_bands_and_open_keys(sub_keys, today, today_iso, now_ist)
@@ -1786,7 +1913,7 @@ class ExpansionDaemon:
             pos.pending_exit_reason = exit_reason
             self.positions.persist_open_positions()
         eff_reason = pos.pending_exit_reason or exit_reason
-        profile = cfg.PROFILES[pos.profile_key]
+        profile = cfg.get_symbol_profile(pos.symbol, pos.profile_key)
         exit_max_age = (
             effective_quote_max_age(q) if q is not None else float(cfg.MAX_FEED_AGE_SEC)
         )
@@ -1864,7 +1991,7 @@ class ExpansionDaemon:
         u_key = self._symbol_to_ukey.get(symbol, "")
         if not u_key:
             return False, None
-        prof = cfg.PROFILES[profile_key]
+        prof = cfg.get_symbol_profile(symbol, profile_key)
         u_snap = self.md.snapshot(u_key, prof.signal_timeframe_min)
         u_q = self.md.latest_quote(u_key)
         u_ltp = (
@@ -2008,7 +2135,7 @@ class ExpansionDaemon:
                     else 0.0
                 )
                 opt_micro = self.md.microstructure(pos.contract.instrument_key, now=now)
-                prof = cfg.PROFILES[pos.profile_key]
+                prof = cfg.get_symbol_profile(pos.symbol, pos.profile_key)
                 qty_mult = 1 if prof.exchange == "MCX_FO" else pos.contract.lot_size
                 top_bid = quote.bid if quote.bid > 0 else quote.ltp
                 top_bid_qty = quote.bid_depth[0].qty if quote.bid_depth else 0
@@ -2166,7 +2293,7 @@ class ExpansionDaemon:
             if moved_frac < move_pct_thresh or (now_m - last_mono) < cooldown_sec:
                 return
 
-        u_prof = cfg.PROFILES[u_prof_key]
+        u_prof = cfg.get_symbol_profile(u_sym, u_prof_key)
         u_exp = (
             self.resolver.resolve_aligned_expiry(
                 u_sym, u_prof.min_dte_trading_days, now.date()
@@ -2386,8 +2513,23 @@ class ExpansionDaemon:
         self, bar: m.Bar, now: datetime, sub_to_add: List[str]
     ) -> None:
         prof_key, sym = self._underlying_map[bar.instrument_key]
-        prof = cfg.PROFILES[prof_key]
+        prof = cfg.get_symbol_profile(sym, prof_key)
         if bar.timeframe_min != prof.signal_timeframe_min:
+            return
+        seg_map = getattr(self.feed, "segment_status", None) or {}
+        seg_state = seg_map.get(prof.exchange)
+        if seg_state and str(seg_state).upper() != "NORMAL_OPEN":
+            self.strategy._emit(
+                m.DecisionEvent(
+                    now,
+                    m.Lane(prof.lane),
+                    sym,
+                    bar.ts,
+                    m.DecisionStatus.REJECTED_ELIGIBILITY,
+                    "SEGMENT_NOT_OPEN",
+                    detail=f"{prof.exchange}={seg_state}",
+                )
+            )
             return
         close_age = (
             now - bar.ts - timedelta(minutes=bar.timeframe_min)
@@ -2475,7 +2617,10 @@ class ExpansionDaemon:
                         and not clock.is_exchange_market_open(
                             "NSE_EQ",
                             now,
-                            session_window=self.resolver.session_window_for(
+                            is_holiday=self.resolver.is_exchange_holiday(
+                                now.date(), "NSE_EQ"
+                            ),
+                            session_window=self._effective_session_window(
                                 now.date(), "NSE_EQ"
                             ),
                         )
@@ -2591,6 +2736,7 @@ class ExpansionDaemon:
             if stale_keys:
                 await self.feed.unsubscribe(stale_keys)
             await self.feed.subscribe(sub_keys, mode="full")
+            await asyncio.to_thread(self._recover_quotes_v3_snapshot, sub_keys)
         except Exception as exc:
             log.error("Daily rollover bootstrap failed: %s", exc)
         finally:
@@ -2616,13 +2762,13 @@ class ExpansionDaemon:
         self.micro_shadow_lab.check_clock_exits(self.md, now)
         self.shadow.check_clock_exits(self.md, now)
 
-        nse_prof = cfg.PROFILES["NSE_STOCK"]
+        nse_prof = cfg.get_symbol_profile("", "NSE_STOCK")
         nse_eod_hm = (
             nse_prof.eod_flatten_hhmm_summer
             if clock.is_us_dst(now)
             else nse_prof.eod_flatten_hhmm_winter
         )
-        nse_win = self.resolver.session_window_for(now.date(), "NSE_FO")
+        nse_win = self._effective_session_window(now.date(), "NSE_FO")
         if nse_win is not None:
             nse_eod_hm = min(nse_eod_hm, clock._add_hhmm_minutes(nse_win[1], -15))
         if hm >= nse_eod_hm and self._nse_shadow_flattened_day != today_iso:
@@ -2654,7 +2800,7 @@ class ExpansionDaemon:
                 )
 
         mcx_eod_hm = mcx_eod_flatten_hhmm(now)
-        mcx_win = self.resolver.session_window_for(now.date(), "MCX_FO")
+        mcx_win = self._effective_session_window(now.date(), "MCX_FO")
         if mcx_win is not None:
             mcx_eod_hm = min(mcx_eod_hm, clock._add_hhmm_minutes(mcx_win[1], -15))
         if (
@@ -2854,6 +3000,7 @@ class ExpansionDaemon:
                     self._bootstrap_instruments_and_candles
                 )
                 await self.feed.subscribe(sub_keys, mode="full")
+                await asyncio.to_thread(self._recover_quotes_v3_snapshot, sub_keys)
             except Exception as exc:
                 with self._state_lock:
                     self._bootstrap_needs_retry = True

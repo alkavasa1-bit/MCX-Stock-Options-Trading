@@ -122,10 +122,13 @@ def _make_stub_resolver(symbol: str, exchange: str, strikes: List[float]):
 class TestSymbolAndMicroProfiles(unittest.TestCase):
     def test_symbol_profile_overlay_and_unbiased_micro_profiles(self) -> None:
         cfg.validate_config(check_env_exists=False)
-        self.assertEqual(cfg.SYMBOL_PROFILES, {})
-        # Overlay merges cleanly without breaking lane default
-        base = cfg.PROFILES["NSE_STOCK"]
-        self.assertEqual(cfg.get_symbol_profile("RELIANCE", "NSE_STOCK"), base)
+        # All 8 NSE stocks carry explicit per-instrument R-rung overlays
+        for sym in cfg.STOCK_UNIVERSE:
+            self.assertIn(sym, cfg.SYMBOL_PROFILES)
+        self.assertEqual(cfg.get_symbol_profile("SUNPHARMA", "NSE_STOCK").rung3_target_r, 0.0)
+        self.assertEqual(cfg.get_symbol_profile("LT", "NSE_STOCK").rung3_target_r, 0.0)
+        self.assertEqual(cfg.get_symbol_profile("INFY", "NSE_STOCK").rung3_target_r, 1.90)
+        self.assertEqual(cfg.get_symbol_profile("ICICIBANK", "NSE_STOCK").rung3_target_r, 1.50)
 
         bad_params = SimpleNamespace(**{k: getattr(tp, k) for k in dir(tp) if k.isupper()})
         bad_params.MICRO_SYMBOL_PROFILES = {

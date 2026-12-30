@@ -371,10 +371,11 @@ _VARIANT_LABELS = {
     "V2_R_GEAR1_TRAIL": "Gear 1 Pure R-Trail (0.35R → 0.25R, R3 3.5R)",
     "V3_R_TIGHT_TRAIL": "Tight R-Trail 0.25R (R3 3.5R)",
     "V4_MID_BE_070": "Cost-Aware BE Shield (+0.70R → +0.20R)",
-    "V7_STRUCTURAL_R": "Unclamped Structural R-Ladder (Live SL)",
+    "V7_INR_STEP_LADDER": "Pure INR Fixed-Step Ladder (0% ATR, Uncapped Trail)",
     "V8_R045_SHIELD": "R0.45 Loss Shield (+0.45R → -0.35R)",
-    "V9_BRIDGE_115": "Mid Bridge Rung (+0.65R→0.15R, +1.15R→0.70R)",
+    "V9_BRIDGE_115": "Mid Bridge Rung (+0.65R→0.25R, +1.15R→0.70R)",
     # Legacy labels retained strictly for historical shadow_trades.jsonl display
+    "V7_STRUCTURAL_R": "Unclamped Structural R-Ladder [Legacy]",
     "V4_MID_BE_055": "BE Shield Only (+0.55R → +0.05R) [Legacy]",
     "V5_MID_LOCK_115": "Mid Lock Only (+1.15R → +0.60R) [Legacy]",
     "V6_MID_COMBO": "Bridged Combo (+0.55R & +1.15R) [Legacy]",
@@ -383,9 +384,27 @@ _VARIANT_LABELS = {
 }
 
 
+def safe_float(val: Any, default: float = 0.0) -> float:
+    """Canonical finite-float parser shared across analytics and dashboard."""
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def num_sign(val: float, eps: float = 0.5) -> int:
+    """Canonical tri-state sign helper shared across dashboard modules."""
+    if val > eps:
+        return 1
+    if val < -eps:
+        return -1
+    return 0
+
+
 def fmt_inr(val: float, signed: bool = False) -> str:
     """Canonical INR integer formatter shared across analytics and dashboard."""
-    n = round(float(val or 0.0))
+    n = round(safe_float(val, 0.0))
     abs_s = f"{abs(n):,}"
     if n < 0:
         return f"-₹{abs_s}"

@@ -40,11 +40,6 @@ class _CandleRateLimiter:
         self._sec_ts: Deque[float] = deque()
         self._win_ts: Deque[float] = deque()
 
-    def reset(self) -> None:
-        with self._lock:
-            self._sec_ts.clear()
-            self._win_ts.clear()
-
     def acquire(self) -> bool:
         """Waits for per-second pacing if needed. Returns False if 30-min budget is
         exhausted so callers abort cleanly instead of breaching Upstox quotas.
@@ -120,7 +115,8 @@ def fetch_v3_candles(
                     candles_raw if isinstance(candles_raw, list) else []
                 )
                 for c in candles:
-                    raw_map[str(c[0])] = c
+                    if isinstance(c, (list, tuple)) and len(c) >= 6:
+                        raw_map[str(c[0])] = c
                 break
             except urllib.error.HTTPError as exc:
                 try:
@@ -163,10 +159,23 @@ def fetch_v3_candles(
                 )
                 break
 
-    tf_min = int(interval) if unit == "minutes" else 1440
+    if unit == "minutes":
+        try:
+            tf_min = int(interval)
+        except (TypeError, ValueError):
+            log.warning(
+                "Invalid candle interval=%r for %s; defaulting tf_min=1",
+                interval,
+                instrument_key,
+            )
+            tf_min = 1
+    else:
+        tf_min = 1440
     bars: List[m.Bar] = []
     for k in sorted(raw_map.keys()):
         c = raw_map[k]
+        if not isinstance(c, (list, tuple)) or len(c) < 6:
+            continue
         raw_ts = datetime.fromisoformat(str(c[0]))
         ts = clock.to_ist(raw_ts)
         bars.append(

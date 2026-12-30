@@ -244,7 +244,7 @@ class PositionManager:
             and sig.underlying_sl > 0
             and sig.profile_key in cfg.PROFILES
         ):
-            prof = cfg.PROFILES[sig.profile_key]
+            prof = cfg.get_symbol_profile(sig.symbol, sig.profile_key)
             u_sl_dist = abs(sig.underlying_price - sig.underlying_sl)
             orig_struct_pts = float(telem.get("structural_risk_pts") or 0.0)
             struct_u_sl_dist = (
@@ -287,7 +287,11 @@ class PositionManager:
                 )
             telem["opt_risk_pts"] = eff_opt_risk_pts
             telem["risk_clamp_mode"] = clamp_mode
-        prof_for_floor = cfg.PROFILES.get(sig.profile_key)
+        prof_for_floor = (
+            cfg.get_symbol_profile(sig.symbol, sig.profile_key)
+            if sig.profile_key in cfg.PROFILES
+            else None
+        )
         min_opt_pct = float(
             getattr(prof_for_floor, "min_opt_risk_pct", cfg.MIN_OPT_RISK_PCT)
             if prof_for_floor is not None
@@ -458,7 +462,7 @@ class PositionManager:
         pos = self.open_positions.get(trade_id)
         if pos is None or live_bid <= 0:
             return None
-        profile = cfg.PROFILES[pos.profile_key]
+        profile = cfg.get_symbol_profile(pos.symbol, pos.profile_key)
         replay_bid = live_bid if executable_bid is None else executable_bid
         if pos.tick_trail_complete and replay_bid > 0:
             keep_dup = max(2, int(profile.opt_stop_confirm_ticks))
@@ -585,7 +589,7 @@ class PositionManager:
         pos = self.open_positions.get(trade_id)
         if pos is None:
             return None
-        profile = cfg.PROFILES[pos.profile_key]
+        profile = cfg.get_symbol_profile(pos.symbol, pos.profile_key)
         pos.bars_held += 1
         pos.bars_since_peak = int(getattr(pos, "bars_since_peak", 0)) + 1
 
@@ -596,7 +600,7 @@ class PositionManager:
 
         dead_max_bars = int(getattr(cfg, "DEAD_TRADE_MAX_BARS", 6))
         stag_bars = int(getattr(cfg, "STAGNATION_BARS_SINCE_PEAK", 4))
-        dead_max_peak_r = float(getattr(cfg, "DEAD_TRADE_MAX_PEAK_R", 0.35))
+        dead_max_peak_r = float(getattr(cfg, "DEAD_TRADE_MAX_PEAK_R", 0.50))
         if (
             not exits.is_profit_locked(pos)
             and not holding_trend
@@ -618,7 +622,7 @@ class PositionManager:
         pos = self.open_positions.get(trade_id)
         if pos is None:
             return None
-        profile = cfg.PROFILES[pos.profile_key]
+        profile = cfg.get_symbol_profile(pos.symbol, pos.profile_key)
         hm = clock.hhmm(now)
         is_summer = clock.is_us_dst(now)
         eod_hm = (
@@ -877,6 +881,7 @@ class PositionManager:
         rec = {
             "trade_id": t.trade_id,
             "lane": t.lane.value,
+            "profile_key": t.profile_key,
             "symbol": t.symbol,
             "contract_key": t.contract_key,
             "trading_symbol": t.trading_symbol,
@@ -903,6 +908,7 @@ class PositionManager:
             "active_rung_reached": t.active_rung_reached,
             "setup_reason": t.setup_reason,
             "shadow_tags": list(t.shadow_tags),
+            "tick_trail": [list(pt) for pt in t.tick_trail],
             "entry_telemetry": dict(t.entry_telemetry),
             **provenance_fields(
                 entry_params_snapshot=t.entry_telemetry.get("entry_params_snapshot")

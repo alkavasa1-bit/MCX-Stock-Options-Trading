@@ -31,7 +31,11 @@ from core.io_utils import (
 )
 from core import models as m
 from core.pricing import compute_order_charges
-from dashboard.analytics import compute_trade_giveback
+from dashboard.analytics import (
+    compute_trade_giveback,
+    num_sign as _sign,
+    safe_float as _sf,
+)
 from dashboard.forensics import (
     build_forensics_payload,
     fmt_hold,
@@ -81,21 +85,6 @@ def get_parse_errors() -> int:
     with _PARSE_ERRORS_LOCK:
         return int(_PARSE_ERRORS)
 
-
-def _sf(val: Any, default: float = 0.0) -> float:
-    try:
-        f = float(val)
-        return f if math.isfinite(f) else default
-    except (TypeError, ValueError):
-        return default
-
-
-def _sign(val: float, eps: float = 0.5) -> int:
-    if val > eps:
-        return 1
-    if val < -eps:
-        return -1
-    return 0
 
 
 def _sanitize_json(obj: Any) -> Any:
@@ -199,7 +188,8 @@ def _snapshot_code_mtimes(root: Optional[Path] = None) -> Dict[str, float]:
     for fp in _iter_code_files(base):
         try:
             snap[fp.relative_to(base).as_posix()] = fp.stat().st_mtime
-        except OSError:
+        except OSError as exc:
+            log.debug("Skipping stat for %s: %s", fp, exc)
             continue
     return snap
 
@@ -212,7 +202,8 @@ def _detect_code_changes(
     for fp in _iter_code_files(base):
         try:
             cur = fp.stat().st_mtime
-        except OSError:
+        except OSError as exc:
+            log.debug("Skipping change-check stat for %s: %s", fp, exc)
             continue
         rel = fp.relative_to(base).as_posix()
         prev = boot_mtimes.get(rel)
@@ -243,7 +234,7 @@ def _load_open_positions_from_file(rdir: Path) -> List[Dict[str, Any]]:
             milestones: Dict[str, Any] = {}
             if pos.profile_key in cfg.PROFILES:
                 try:
-                    prof = cfg.PROFILES[pos.profile_key]
+                    prof = cfg.get_symbol_profile(pos.symbol, pos.profile_key)
                     est_sell = compute_order_charges(
                         c.exchange, "SELL", total_units, live_bid or pos.entry_fill
                     )["total"]
@@ -301,9 +292,9 @@ def _build_lane_status_from_trades(
         for k in ("MCX_CRUDE", "MCX_NATGAS", "NSE_STOCKS")
     }
     return {
-        "MCX_CRUDE": risk.lane_status(m.Lane.MCX_CRUDE, cfg.PROFILES["CRUDEOIL"], now=now_ist, open_count=by_ln["MCX_CRUDE"], is_holiday=is_holiday),
-        "MCX_NATGAS": risk.lane_status(m.Lane.MCX_NATGAS, cfg.PROFILES["NATGASMINI"], now=now_ist, open_count=by_ln["MCX_NATGAS"], is_holiday=is_holiday),
-        "NSE_STOCKS": risk.lane_status(m.Lane.NSE_STOCKS, cfg.PROFILES["NSE_STOCK"], now=now_ist, open_count=by_ln["NSE_STOCKS"], is_holiday=is_holiday),
+        "MCX_CRUDE": risk.lane_status(m.Lane.MCX_CRUDE, cfg.get_symbol_profile("CRUDEOIL", "CRUDEOIL"), now=now_ist, open_count=by_ln["MCX_CRUDE"], is_holiday=is_holiday),
+        "MCX_NATGAS": risk.lane_status(m.Lane.MCX_NATGAS, cfg.get_symbol_profile("NATGASMINI", "NATGASMINI"), now=now_ist, open_count=by_ln["MCX_NATGAS"], is_holiday=is_holiday),
+        "NSE_STOCKS": risk.lane_status(m.Lane.NSE_STOCKS, cfg.get_symbol_profile("", "NSE_STOCK"), now=now_ist, open_count=by_ln["NSE_STOCKS"], is_holiday=is_holiday),
     }
 
 
@@ -472,7 +463,6 @@ def _build_live_view(
                 "pnl_s": fmt_inr(dpnl),
                 "pnl_sign": _sign(dpnl),
                 "trades_s": f"{int(ls.get('trades_today') or 0)} trades",
-                "open_cnt": int(ls.get("open_count") or 0),
                 "paused": paused,
                 "status": "PAUSED" if paused else (locked_rsn or "ACTIVE"),
                 "status_tone": "warn" if paused else ("neg" if locked_rsn else "pos"),
@@ -593,6 +583,7 @@ class _DashboardCtx:
     lane_pause_handler: Optional[Callable[[str, bool], Dict[str, Any]]]
     flatten_handler: Optional[Callable[[str, str], Dict[str, Any]]]
     flatten_all_handler: Optional[Callable[[str], Dict[str, Any]]]
+    state_lock: Optional[threading.RLock] = None
     cache_lock: threading.Lock = field(default_factory=threading.Lock)
     build_lock: threading.Lock = field(default_factory=threading.Lock)
     sse_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -1027,9 +1018,18 @@ def _route_api_instrument_lab_apply(ctx: _DashboardCtx):
     body = request.get_json(silent=True) or {}
     action = str(body.get("action") or "").strip()
     symbol = str(body.get("symbol") or "CRUDEOIL").strip().upper()
-    res = apply_instrument_lab_action(action, body)
+    lock = ctx.state_lock
+    if lock is not None:
+        with lock:
+            res = apply_instrument_lab_action(action, body)
+    else:
+        res = apply_instrument_lab_action(action, body)
     if not res.get("ok"):
         return jsonify(_sanitize_json(res)), 400
+    try:
+        ctx.boot_mtimes["trading_params.py"] = (PKG_DIR / "trading_params.py").stat().st_mtime
+    except OSError as exc:
+        log.debug("Failed refreshing trading_params.py boot mtime: %s", exc)
     ctx.invalidate_state_cache()
     res["lab"] = build_instrument_lab_payload(
         _read_jsonl_all,
@@ -1109,8 +1109,14 @@ def _route_api_logs(ctx: _DashboardCtx):
     lines: List[str] = []
     if log_path.is_file():
         try:
-            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-60:]
-        except Exception:
+            with log_path.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - 65536), os.SEEK_SET)
+                tail_bytes = fh.read()
+            lines = tail_bytes.decode("utf-8", errors="replace").splitlines()[-60:]
+        except OSError as exc:
+            log.debug("Failed reading daemon log tail %s: %s", log_path, exc)
             lines = []
     return jsonify(
         _sanitize_json(
@@ -1183,7 +1189,6 @@ def create_app(
     state_lock: Optional[threading.RLock] = None,
 ) -> Flask:
     """Creates the local Flask 3-tab Dumb-Glass Live Desk, Forensics & Instrument Lab app."""
-    del state_lock
     app = Flask(
         __name__,
         template_folder=str(DASH_DIR / "templates"),
@@ -1216,6 +1221,7 @@ def create_app(
         lane_pause_handler=lane_pause_handler,
         flatten_handler=flatten_handler,
         flatten_all_handler=flatten_all_handler,
+        state_lock=state_lock,
     )
 
     for path, ep, fn in (
@@ -1267,10 +1273,10 @@ def _standalone_state_provider(rdir: Optional[Path] = None) -> Dict[str, Any]:
     open_pos = _load_open_positions_from_file(target_rdir)
     lane_status = _build_lane_status_from_trades(target_rdir, now_ist, open_pos)
     radar = [
-        default_radar_row("CRUDEOIL", "CRUDEOIL", "MCX_CRUDE", "MCX_FO", cfg.PROFILES["CRUDEOIL"].signal_timeframe_min, "Standby"),
-        default_radar_row("NATGASMINI", "NATGASMINI", "MCX_NATGAS", "MCX_FO", cfg.PROFILES["NATGASMINI"].signal_timeframe_min, "Standby"),
+        default_radar_row("CRUDEOIL", "CRUDEOIL", "MCX_CRUDE", "MCX_FO", cfg.get_symbol_profile("CRUDEOIL", "CRUDEOIL").signal_timeframe_min, "Standby"),
+        default_radar_row("NATGASMINI", "NATGASMINI", "MCX_NATGAS", "MCX_FO", cfg.get_symbol_profile("NATGASMINI", "NATGASMINI").signal_timeframe_min, "Standby"),
     ] + [
-        default_radar_row(s, "NSE_STOCK", "NSE_STOCKS", "NSE_FO", cfg.PROFILES["NSE_STOCK"].signal_timeframe_min, "Standby")
+        default_radar_row(s, "NSE_STOCK", "NSE_STOCKS", "NSE_FO", cfg.get_symbol_profile(s, "NSE_STOCK").signal_timeframe_min, "Standby")
         for s in cfg.STOCK_UNIVERSE
     ]
     return {

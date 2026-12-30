@@ -7,7 +7,7 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/opt/homebrew/bin/python3</string>
+        <string>/Users/raj/Desktop/MCX &amp; Stock Options Trading/.venv/bin/python</string>
         <string>/Users/raj/Desktop/MCX &amp; Stock Options Trading/daemon.py</string>
     </array>
 
@@ -23,7 +23,7 @@
         <key>PYTHONDONTWRITEBYTECODE</key>
         <string>1</string>
         <key>PYTHONPATH</key>
-        <string>/Users/raj/Desktop/MCX &amp; Stock Options Trading/.venv/lib/python3.15/site-packages:/Users/raj/Desktop/MCX &amp; Stock Options Trading</string>
+        <string>/Users/raj/Desktop/MCX &amp; Stock Options Trading</string>
         <key>PATH</key>
         <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     </dict>

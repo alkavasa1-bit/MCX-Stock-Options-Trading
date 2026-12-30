@@ -17,7 +17,7 @@ from core.io_utils import (
     append_jsonl_locked,
     atomic_write_json,
     atomic_write_text,
-    get_path_lock,
+    file_lock,
 )
 from core import models as m
 from core.pricing import (
@@ -90,7 +90,7 @@ class _PendingExitVariant:
         return self.r_pts
 
     def _profile(self) -> cfg.AssetProfile:
-        return cfg.PROFILES[self.profile_key]
+        return cfg.get_symbol_profile(self.symbol, self.profile_key)
 
 
     def _check_stop(
@@ -193,7 +193,8 @@ class _PendingExitVariant:
             for item in raw_ex:
                 try:
                     norm_ex.append((float(item[0]), float(item[1])))
-                except (TypeError, ValueError, IndexError):
+                except (TypeError, ValueError, IndexError) as exc:
+                    log.debug("Skipping malformed variant extra_rungs item %r: %s", item, exc)
                     continue
             scalar_ovs["extra_rungs"] = tuple(norm_ex)
         if scalar_ovs:
@@ -294,7 +295,7 @@ class _PendingExitVariant:
         self.bars_since_peak += 1
         dead_max_bars = int(getattr(cfg, "DEAD_TRADE_MAX_BARS", 6))
         stag_bars = int(getattr(cfg, "STAGNATION_BARS_SINCE_PEAK", 4))
-        dead_max_peak_r = float(getattr(cfg, "DEAD_TRADE_MAX_PEAK_R", 0.35))
+        dead_max_peak_r = float(getattr(cfg, "DEAD_TRADE_MAX_PEAK_R", 0.50))
         if (
             live_bid > 0
             and not self.is_profit_locked()
@@ -320,6 +321,94 @@ class _PendingExitVariant:
             max(self.tick_size, round_to_tick(px - slip_pts, self.tick_size)), 4
         )
 
+    def _inr_ladder_spec(self) -> Dict[str, Any]:
+        ladders = self.vspec.get("ladders") or {}
+        if not isinstance(ladders, dict):
+            return {}
+        sym_u = str(self.symbol or "").upper()
+        if sym_u in ladders and isinstance(ladders[sym_u], dict):
+            return ladders[sym_u]
+        if self.profile_key in ladders and isinstance(ladders[self.profile_key], dict):
+            return ladders[self.profile_key]
+        return ladders.get("NSE_STOCK", {}) if isinstance(ladders.get("NSE_STOCK"), dict) else {}
+
+    def _step_inr_step_ladder(
+        self,
+        bid: float,
+        ts_iso: str,
+        underlying_ltp: float,
+        tick: float,
+    ) -> Optional[Tuple[float, str, str]]:
+        spec = self._inr_ladder_spec()
+        prev_b, _conf_pk = self._update_confirmed_peak(bid)
+        units = max(1, int(self.units))
+        lots = max(1, int(self.lots))
+        peak_gain_inr = (self.peak - self.entry_fill) * float(units)
+        raw_steps = spec.get("steps") or ()
+        steps: List[Tuple[float, float]] = []
+        for item in raw_steps:
+            try:
+                steps.append((float(item[0]) * lots, float(item[1]) * lots))
+            except (TypeError, ValueError, IndexError):
+                continue
+        steps.sort(key=lambda pair: pair[0])
+
+        best_floor_inr: Optional[float] = None
+        reached_top = False
+        for arm_inr, fl_inr in steps:
+            if peak_gain_inr >= arm_inr:
+                best_floor_inr = fl_inr if best_floor_inr is None else max(best_floor_inr, fl_inr)
+        if steps and peak_gain_inr >= steps[-1][0]:
+            reached_top = True
+            step_inc = float(spec.get("step_inc_inr", 0.0) or 0.0) * lots
+            if step_inc > 0.0:
+                extra_steps = int((peak_gain_inr - steps[-1][0]) // step_inc)
+                if extra_steps > 0:
+                    trail_floor_inr = steps[-1][1] + extra_steps * step_inc
+                    best_floor_inr = (
+                        trail_floor_inr
+                        if best_floor_inr is None
+                        else max(best_floor_inr, trail_floor_inr)
+                    )
+
+        if best_floor_inr is not None:
+            cand_sl = round_to_tick(self.entry_fill + (best_floor_inr / float(units)), tick)
+            if best_floor_inr > 0.0:
+                min_green_px = round_to_tick(
+                    self.entry_fill + self.be_buf_pts + 2.0 * tick, tick
+                )
+                cand_sl = max(cand_sl, min_green_px)
+            cand_sl = max(tick, cand_sl)
+            if cand_sl > self.cur_sl:
+                self.cur_sl = cand_sl
+            if reached_top and self.cur_sl >= self.entry_fill:
+                self.active_rung = max(self.active_rung, 2)
+                self.exit_stage = "INR_TRAIL"
+            elif best_floor_inr > 0.0 or self.cur_sl >= self.entry_fill:
+                self.active_rung = max(self.active_rung, 1)
+                self.exit_stage = "INR_LOCK"
+            else:
+                self.exit_stage = "INR_SHIELD"
+
+        if self._check_stop(
+            bid,
+            self.cur_sl,
+            self.is_profit_locked(),
+            prev_b,
+            underlying_ltp=underlying_ltp,
+        ):
+            if self.active_rung >= 2:
+                exit_rsn = "EXIT_INR_TRAIL"
+            elif self.active_rung >= 1 or self.is_profit_locked():
+                exit_rsn = "EXIT_INR_LOCK"
+            elif self.exit_stage == "INR_SHIELD":
+                exit_rsn = "EXIT_INR_SHIELD"
+            else:
+                exit_rsn = "EXIT_INR_SL"
+            exit_px = self._apply_exit_slippage(bid, exit_rsn)
+            return (exit_px, ts_iso, exit_rsn)
+        return None
+
     def step_tick(
         self,
         bid: float,
@@ -339,6 +428,8 @@ class _PendingExitVariant:
             return self._step_classic_3rung(
                 bid, ts_iso, underlying_ltp, profile, tick, opt_micro=opt_micro
             )
+        if self.mode == "INR_STEP_LADDER":
+            return self._step_inr_step_ladder(bid, ts_iso, underlying_ltp, tick)
         return None
 
     def build_result(
@@ -422,7 +513,7 @@ class ShadowEvaluator:
     def _build_tracker(
         self, trade: m.ClosedTrade, variant_id: str, vspec: Dict[str, Any]
     ) -> _PendingExitVariant:
-        profile = cfg.PROFILES[trade.profile_key]
+        profile = cfg.get_symbol_profile(trade.symbol, trade.profile_key)
         tick = trade.tick_size or (0.10 if profile.lane == "MCX_CRUDE" else 0.05)
         exchange = profile.exchange
         r_pts = trade.initial_opt_risk_pts
@@ -448,10 +539,23 @@ class ShadowEvaluator:
         )
         # Keep initial hard SL aligned to live initial_opt_risk_pts so use_structural_r
         # isolates R-rung scaling distortion without changing initial downside risk.
+        mode = str(vspec.get("mode", "BASELINE"))
         cur_sl = max(
             tick, round_to_tick(trade.entry_fill - trade.initial_opt_risk_pts, tick)
         )
-        mode = str(vspec.get("mode", "BASELINE"))
+        if mode == "INR_STEP_LADDER" and units > 0:
+            ladders = vspec.get("ladders") or {}
+            spec = (
+                ladders.get(str(trade.symbol).upper())
+                or ladders.get(trade.profile_key)
+                or ladders.get("NSE_STOCK")
+                or {}
+            ) if isinstance(ladders, dict) else {}
+            init_sl_per_lot = float(spec.get("init_sl_inr", 0.0) or 0.0)
+            if init_sl_per_lot < 0.0:
+                sl_pts = abs(init_sl_per_lot) * max(1, int(trade.lots)) / float(units)
+                cur_sl = max(tick, round_to_tick(trade.entry_fill - sl_pts, tick))
+                r_pts = max(tick, sl_pts)
 
         return _PendingExitVariant(
             trade_id=trade.trade_id,
@@ -770,6 +874,7 @@ class ShadowEvaluator:
         for key, pv in list(self.pending_variants.items()):
             if (
                 pv.symbol != symbol
+                or pv.mode == "INR_STEP_LADDER"
                 or pv.is_profit_locked()
                 or pv.underlying_sl <= 0
                 or pv.side not in ("CE", "PE")
@@ -939,8 +1044,7 @@ class ShadowEvaluator:
         if not self._shadow_file.is_file() or not updates_by_trade:
             return
         try:
-            lock = get_path_lock(self._shadow_file)
-            with lock:
+            with file_lock(self._shadow_file):
                 if not self._shadow_file.is_file():
                     return
                 lines = self._shadow_file.read_text(encoding="utf-8").splitlines()

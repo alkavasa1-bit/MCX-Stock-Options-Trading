@@ -96,15 +96,21 @@ class ShadowPosition:
 class ShadowStrategyLab:
     """Runs passive blocked-filter ghosts (Pillar B) in parallel with the paper desk."""
 
-    def __init__(self, reports_dir: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        reports_dir: Optional[Path] = None,
+        *,
+        ghosts_filename: str = "shadow_ghosts.jsonl",
+        state_filename: str = "open_shadows.json",
+    ) -> None:
         self.reports_dir = reports_dir or cfg.REPORTS_DIR
         self.reports_dir.mkdir(parents=True, exist_ok=True)
-        self._ghosts_file = self.reports_dir / "shadow_ghosts.jsonl"
+        self._ghosts_file = self.reports_dir / str(ghosts_filename)
         self.open_shadows: Dict[str, ShadowPosition] = {}
         self._day: Optional[date] = None
         self._daily_counts: Dict[Tuple[str, str], int] = {}
         self._seen_signals: Set[str] = set()
-        self._state_file = self.reports_dir / "open_shadows.json"
+        self._state_file = self.reports_dir / str(state_filename)
         if self._state_file.is_file():
             self._restore_state()
 
@@ -298,6 +304,40 @@ class ShadowStrategyLab:
         self.persist_state()
         return pos
 
+    def spawn_micro_shadow(
+        self,
+        setup_name: str,
+        profile_key: str,
+        symbol: str,
+        side: m.Side,
+        underlying_px: float,
+        atr_val: float,
+        contract: m.Contract,
+        quote: m.Quote,
+        now: datetime,
+        *,
+        detail: str = "",
+        fallback_delta: Optional[float] = None,
+    ) -> Optional[ShadowPosition]:
+        """Tracks a frozen parallel-shadow entry from strategy/micro_engine.py."""
+        tag = f"MICRO:{setup_name}:{side.value}"
+        return self._spawn_shadow(
+            category="MICRO",
+            tag=tag,
+            profile_key=profile_key,
+            symbol=symbol,
+            side=side,
+            underlying_px=underlying_px,
+            atr_val=atr_val,
+            contract=contract,
+            quote=quote,
+            now=now,
+            detail=detail,
+            fallback_delta=fallback_delta,
+            bar_ts=now,
+            setup_reason=setup_name,
+        )
+
     def spawn_blocked_ghost(
         self,
         filter_reason: str,
@@ -382,9 +422,12 @@ class ShadowStrategyLab:
             "session_bucket": pos.session_bucket,
             "profile_key": pos.profile_key,
             "symbol": pos.symbol,
+            "contract_key": pos.contract.instrument_key,
             "trading_symbol": pos.contract.trading_symbol,
             "side": pos.contract.side.value,
             "lots": pos.lots,
+            "lot_size": pos.contract.lot_size,
+            "tick_size": pos.contract.tick_size,
             "entry_ts": pos.entry_ts.isoformat(),
             "exit_ts": now.isoformat(),
             "entry_fill": pos.entry_fill,

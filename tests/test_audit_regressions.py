@@ -336,15 +336,17 @@ class TestP1AndP2AuditFixes(unittest.TestCase):
             )
             self.assertAlmostEqual(rec["gross_pnl_inr"], expected_gross, places=2)
 
-    def test_p1_4_provenance_hashes_17_modules(self) -> None:
-        self.assertEqual(len(provenance.HASHED_CODE_FILES), 17)
+    def test_p1_4_provenance_hashes_19_modules(self) -> None:
+        self.assertEqual(len(provenance.HASHED_CODE_FILES), 19)
         for required in (
             "daemon.py",
             "core/models.py",
             "feed/instrument_resolver.py",
             "feed/candle_fetcher.py",
+            "feed/tick_recorder.py",
             "shadow/shadow_evaluator.py",
             "shadow/shadow_lab.py",
+            "strategy/micro_engine.py",
         ):
             self.assertIn(required, provenance.HASHED_CODE_FILES)
         digest = provenance.compute_code_sha256_12()

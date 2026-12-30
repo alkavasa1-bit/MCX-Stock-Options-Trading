@@ -548,6 +548,11 @@ class PositionManager:
                 pos, replay_bid, now, opt_micro=opt_micro
             )
             shadow_exit_triggered = bool(newly_shadow)
+        if opt_micro is not None and replay_bid > 0:
+            if exits.evaluate_shadow_ofi_profit_lock(
+                pos, replay_bid, now, opt_micro=opt_micro, profile=profile
+            ):
+                shadow_exit_triggered = True
 
         if (
             pos.active_rung != prev_rung
@@ -686,6 +691,24 @@ class PositionManager:
                     else (pos.underlying_entry - u_ex)
                 )
                 telem["u_move_in_trade_atr"] = round(signed_u / float(u_atr), 3)
+
+        raw_ofi_lock = telem.get("shadow_ofi_lock")
+        if isinstance(raw_ofi_lock, dict):
+            trig_bid = float(raw_ofi_lock.get("trigger_bid") or 0.0)
+            if trig_bid > 0.0:
+                cf_gross = round((trig_bid - pos.entry_fill) * pos.total_units, 2)
+                cf_sell_chg = compute_order_charges(
+                    pos.contract.exchange, "SELL", pos.total_units, trig_bid
+                )["total"]
+                cf_total_chg = round(pos.entry_charges_inr + cf_sell_chg, 2)
+                cf_net = round(cf_gross - cf_total_chg, 2)
+                ofi_cf = dict(raw_ofi_lock)
+                ofi_cf["cf_gross_pnl_inr"] = cf_gross
+                ofi_cf["cf_charges_inr"] = cf_total_chg
+                ofi_cf["cf_net_pnl_inr"] = cf_net
+                ofi_cf["actual_net_pnl_inr"] = net
+                ofi_cf["alpha_inr"] = round(cf_net - net, 2)
+                telem["shadow_ofi_lock"] = ofi_cf
 
         raw_shadow_exits = telem.get("mcx_shadow_exits")
         if (

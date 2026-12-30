@@ -350,7 +350,7 @@ _LANE_DISPLAY = {
 
 FILTER_DISPLAY: Dict[str, str] = {
     "EVAPORATING_BID": "Thin Bid Book (5-Tick Flow)",
-    "EXHAUSTION_EXTENDED": "Extended / Exhausted (5m Drift ≥0.35R)",
+    "EXHAUSTION_EXTENDED": "Extended / Exhausted (5m Drift ≥0.50R)",
     "ER13_EXHAUSTED": "ER(13) Exhausted (≥0.40)",
     "OI_QUADRANT_HOSTILE": "Hostile OI Quadrant (MCX + NSE)",
     "NO_1M_IGNITION": "EMA Pullback Missing 1m Ignition",
@@ -360,6 +360,7 @@ FILTER_DISPLAY: Dict[str, str] = {
     "COUNTER_NIFTY_WEAK_RS": "Counter-NIFTY Weak RS",
     "SPRD_TIGHT_SHADOW": "Tight Spread (1.0%)",
     "MCX_BOOK_FLOW_DEAD_BAND": "MCX Balanced Book Band",
+    "FEE_DRAG_HIGH": "High Fee Drag (>12% of 1R)",
     "MCX_OI_QUADRANT_HOSTILE": "Hostile OI Quadrant (Legacy MCX)",
 }
 
@@ -370,6 +371,8 @@ _VARIANT_LABELS = {
     "V3_R_TIGHT_TRAIL": "Tight R-Trail 0.25R (R3 3.5R)",
     "V4_MID_BE_070": "Cost-Aware BE Shield (+0.70R → +0.20R)",
     "V7_STRUCTURAL_R": "Unclamped Structural R-Ladder (Live SL)",
+    "V8_R045_SHIELD": "R0.45 Loss Shield (+0.45R → -0.35R)",
+    "V9_BRIDGE_115": "Mid Bridge Rung (+0.65R→0.15R, +1.15R→0.70R)",
     # Legacy labels retained strictly for historical shadow_trades.jsonl display
     "V4_MID_BE_055": "BE Shield Only (+0.55R → +0.05R) [Legacy]",
     "V5_MID_LOCK_115": "Mid Lock Only (+1.15R → +0.60R) [Legacy]",

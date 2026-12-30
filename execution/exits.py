@@ -11,7 +11,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core import config as cfg
 from core import models as m
-from core.pricing import compute_order_charges, round_down_to_tick, round_to_tick
+from core.pricing import (
+    compute_order_charges,
+    round_down_to_tick,
+    round_to_tick,
+    round_up_to_tick,
+)
 
 
 def compute_be_buf_pts(
@@ -23,14 +28,60 @@ def compute_be_buf_pts(
     lots: int = 1,
     book_walk_pts: float = 0.0,
 ) -> float:
-    """Single source of truth for exact cost-aware breakeven buffer
-    (round-trip charges + real depth book-walk).
+    """Single source of truth for exact cost-aware breakeven buffer:
+    round-trip charges + depth book-walk + additive exit SL slippage buffer,
+    rounded UP to the nearest valid tick so BE floors never round down into a loss.
     """
     del lots
     rt_chg = max(0.0, float(entry_charges_inr) + float(est_sell_charges_inr))
     chg_pts = rt_chg / max(1, int(total_units))
     walk_pts = max(0.0, float(book_walk_pts))
-    return max(2.0 * float(tick_size), chg_pts + walk_pts)
+    t = max(0.0, float(tick_size))
+    slip_ticks = max(0, int(getattr(cfg, "PAPER_SLIPPAGE_TICKS_EXIT_SL", 2)))
+    slip_pts = float(slip_ticks) * t
+    raw_buf = chg_pts + walk_pts + slip_pts
+    if t > 0.0:
+        return round_up_to_tick(max(2.0 * t, raw_buf), t)
+    return raw_buf
+
+
+def evaluate_ofi_profit_lock(
+    entry_fill: float,
+    peak_bid: float,
+    opt_risk_pts: float,
+    opt_ofi_z: Optional[float],
+    top3_flow_ratio: Optional[float],
+    evap_ratio: float,
+    cur_sl: float,
+    tick_size: float,
+    *,
+    arm_r: Optional[float] = None,
+    ofi_thresh: float = -0.50,
+    trail_r: float = 0.25,
+    ofi_ready: bool = True,
+) -> Optional[float]:
+    """Pure profit-lock helper: returns a tightened SL price when MFE >= arm_r and live
+    option orderbook flow turns hostile (negative OFI z-score + thin top-3 bid/ask ratio).
+    """
+    if opt_risk_pts <= 0.0 or entry_fill <= 0.0 or peak_bid <= entry_fill or tick_size <= 0.0:
+        return None
+    if not ofi_ready or opt_ofi_z is None or top3_flow_ratio is None:
+        return None
+    eff_arm = (
+        float(getattr(cfg, "OFI_PROFIT_LOCK_ARM_R", 0.90))
+        if arm_r is None
+        else float(arm_r)
+    )
+    mfe_r = (peak_bid - entry_fill) / opt_risk_pts
+    if mfe_r < eff_arm:
+        return None
+    if float(opt_ofi_z) >= float(ofi_thresh) or float(top3_flow_ratio) >= float(evap_ratio):
+        return None
+    raw_sl = min(peak_bid - tick_size, peak_bid - float(trail_r) * opt_risk_pts)
+    if raw_sl <= tick_size:
+        return None
+    cand = round_to_tick(raw_sl, tick_size)
+    return cand if cand > cur_sl + 1e-9 else None
 
 
 def is_profit_locked(pos: Any) -> bool:
@@ -578,4 +629,54 @@ def evaluate_mcx_shadow_exits(
     if newly_triggered:
         telem["mcx_shadow_exits"] = existing
     return newly_triggered
+
+
+def evaluate_shadow_ofi_profit_lock(
+    pos: Any,
+    live_bid: float,
+    now: Any,
+    *,
+    opt_micro: Optional[Any],
+    profile: cfg.AssetProfile,
+    arm_r: Optional[float] = None,
+) -> bool:
+    """Read-only shadow counterfactual logger for EXIT_OFI_PROFIT_LOCK across all 10
+    instruments. Records the first trigger into pos.entry_telemetry["shadow_ofi_lock"]
+    without ever mutating current_opt_sl or live exits.
+    """
+    if live_bid <= 0.0 or opt_micro is None:
+        return False
+    telem = getattr(pos, "entry_telemetry", None)
+    if not isinstance(telem, dict) or isinstance(telem.get("shadow_ofi_lock"), dict):
+        return False
+    cand_sl = evaluate_ofi_profit_lock(
+        entry_fill=float(getattr(pos, "entry_fill", 0.0)),
+        peak_bid=float(getattr(pos, "peak_bid", 0.0)),
+        opt_risk_pts=float(getattr(pos, "opt_risk_pts", 0.0)),
+        opt_ofi_z=getattr(opt_micro, "ofi_z", None),
+        top3_flow_ratio=getattr(opt_micro, "top3_flow_ratio", None),
+        evap_ratio=float(getattr(profile, "evaporating_bid_ratio", 0.40)),
+        cur_sl=float(getattr(pos, "current_opt_sl", 0.0)),
+        tick_size=float(getattr(pos, "tick_size", 0.05)),
+        arm_r=arm_r,
+        ofi_ready=bool(getattr(opt_micro, "ofi_ready", False)),
+    )
+    if cand_sl is None:
+        return False
+    ts_iso = now.isoformat() if hasattr(now, "isoformat") else str(now)
+    telem["shadow_ofi_lock"] = {
+        "trigger_ts": ts_iso,
+        "trigger_bid": round(float(live_bid), 4),
+        "tightened_sl": round(float(cand_sl), 4),
+        "mfe_r": round(float(getattr(pos, "mfe_r", 0.0)), 4),
+        "opt_ofi_z": round(float(getattr(opt_micro, "ofi_z", 0.0)), 3),
+        "top3_flow_ratio": round(float(getattr(opt_micro, "top3_flow_ratio", 0.0)), 3),
+        "arm_r": round(
+            float(getattr(cfg, "OFI_PROFIT_LOCK_ARM_R", 0.90))
+            if arm_r is None
+            else float(arm_r),
+            2,
+        ),
+    }
+    return True
 

@@ -140,6 +140,43 @@ class AssetProfile:
     extra_rungs: Tuple[Tuple[float, float], ...] = ()
 
 
+@dataclass(frozen=True)
+class MicroSymbolProfile:
+    """Explicit frozen-shadow parameter profile for V5.1 strategy/micro_engine.py.
+
+    Isolated from AssetProfile so live v4.9 behavior stays completely unchanged
+    while both micro cartridges run in parallel frozen shadow across all 10 symbols.
+    """
+
+    symbol: str
+    entry_start_hhmm: int
+    entry_end_hhmm: int
+    min_opt_ofi_z: float = 0.45
+    max_opt_drift_5m_r: float = 0.50
+    evap_ratio: float = 0.40
+    break_hold_sec: float = 8.0
+    break_hold_ticks: int = 2
+    break_buf_atr_frac: float = 0.08
+    max_break_exc_atr: float = 0.60
+    sweep_min_exc_atr: float = 0.05
+    sweep_max_exc_atr: float = 0.75
+    sweep_reclaim_buf_atr: float = 0.02
+    sweep_reclaim_sec: float = 90.0
+    oi_wall_min_dist_pct: float = 0.003
+    ofi_profit_lock_arm_r: float = 0.90
+    dead_trade_sec: int = 240
+    max_fee_drag_pct_1r: float = 12.0
+    require_cvd_180s_ready: bool = True
+    eval_interval_sec: float = 2.0
+    allowed_micro_setups: Tuple[str, ...] = (
+        "MICRO_LEVEL_IGNITION",
+        "MICRO_SWEEP_REVERSAL",
+    )
+
+
+_VALID_MICRO_SETUPS = frozenset({"MICRO_LEVEL_IGNITION", "MICRO_SWEEP_REVERSAL"})
+
+
 def _build_profiles(params_mod: Any = tp) -> Dict[str, AssetProfile]:
     return {
         name: AssetProfile(**vals) for name, vals in params_mod.PROFILE_CONFIGS.items()
@@ -148,6 +185,45 @@ def _build_profiles(params_mod: Any = tp) -> Dict[str, AssetProfile]:
 
 PARAMS_LOCK = threading.RLock()
 PROFILES: Dict[str, AssetProfile] = _build_profiles(tp)
+
+
+def get_symbol_profile(symbol: str, fallback_key: str = "") -> AssetProfile:
+    """Resolves AssetProfile for `symbol`, overlaying any explicit `SYMBOL_PROFILES[symbol]`
+    fields on top of the lane default (`PROFILES[fallback_key]`) without breaking legacy keys.
+    """
+    from dataclasses import replace as dc_replace
+
+    sym_u = str(symbol or "").upper()
+    with PARAMS_LOCK:
+        if fallback_key and fallback_key in PROFILES:
+            base = PROFILES[fallback_key]
+        elif sym_u in PROFILES:
+            base = PROFILES[sym_u]
+        else:
+            base = PROFILES["NSE_STOCK"]
+        overrides = (getattr(tp, "SYMBOL_PROFILES", None) or {}).get(sym_u)
+        if not isinstance(overrides, dict) or not overrides:
+            return base
+        return dc_replace(base, **overrides)
+
+
+def get_micro_profile(symbol: str) -> MicroSymbolProfile:
+    """Resolves explicit V5.1 MicroSymbolProfile hypothesis for `symbol`."""
+    sym_u = str(symbol or "").upper()
+    with PARAMS_LOCK:
+        base_map = getattr(tp, "MICRO_SYMBOL_PROFILES", None) or {}
+        raw = dict(base_map.get(sym_u) or {})
+        fallback_prof = PROFILES[sym_u] if sym_u in PROFILES else PROFILES["NSE_STOCK"]
+        win = raw.pop("entry_window", None)
+        if win is not None and len(win) == 2:
+            raw.setdefault("entry_start_hhmm", int(win[0]))
+            raw.setdefault("entry_end_hhmm", int(win[1]))
+        else:
+            raw.setdefault("entry_start_hhmm", int(fallback_prof.entry_start_hhmm))
+            raw.setdefault("entry_end_hhmm", int(fallback_prof.entry_end_hhmm))
+        raw.setdefault("evap_ratio", float(fallback_prof.evaporating_bid_ratio))
+        raw.setdefault("symbol", sym_u)
+        return MicroSymbolProfile(**raw)
 
 
 def reload_params() -> None:
@@ -269,6 +345,16 @@ def _validate_entry_limits(pm: Any) -> None:
     if not (0.0 < sprd_100 < sprd_150 <= 0.20):
         raise ConfigValidationError(
             f"Invalid SPRD_TIGHT_SHADOW bounds ({sprd_100}, {sprd_150})"
+        )
+    max_fee_drag = float(getattr(pm, "MAX_FEE_DRAG_PCT_1R", 12.0))
+    if not (1.0 <= max_fee_drag <= 100.0):
+        raise ConfigValidationError(
+            f"MAX_FEE_DRAG_PCT_1R must be a percentage in [1.0, 100.0], got {max_fee_drag}"
+        )
+    ofi_lock_arm = float(getattr(pm, "OFI_PROFIT_LOCK_ARM_R", 0.90))
+    if not (0.25 <= ofi_lock_arm <= 5.0):
+        raise ConfigValidationError(
+            f"OFI_PROFIT_LOCK_ARM_R must be in [0.25, 5.0], got {ofi_lock_arm}"
         )
 
 
@@ -429,4 +515,69 @@ def validate_config(
             if s_hm >= e_hm:
                 raise ConfigValidationError(
                     f"SYMBOL_ENTRY_WINDOWS[{sym}] start {s_hm} must be < end {e_hm}"
+                )
+    _validate_symbol_and_micro_profiles(pm, profs, known_syms)
+
+
+def _validate_symbol_and_micro_profiles(
+    pm: Any, profs: Dict[str, AssetProfile], known_syms: set[str]
+) -> None:
+    from dataclasses import replace as dc_replace
+
+    sym_profs = getattr(pm, "SYMBOL_PROFILES", None)
+    if isinstance(sym_profs, dict):
+        for sym, ov in sym_profs.items():
+            sym_u = str(sym).upper()
+            if sym_u not in known_syms:
+                raise ConfigValidationError(
+                    f"SYMBOL_PROFILES contains unknown symbol {sym!r}"
+                )
+            if not isinstance(ov, dict):
+                raise ConfigValidationError(
+                    f"SYMBOL_PROFILES[{sym}] must be a dict overlay"
+                )
+            base_key = sym_u if sym_u in profs else "NSE_STOCK"
+            merged = dc_replace(profs[base_key], **ov)
+            _validate_profile_core(f"SYMBOL_PROFILES[{sym}]", merged)
+            _validate_profile_exits(f"SYMBOL_PROFILES[{sym}]", merged)
+            _validate_profile_bounds(f"SYMBOL_PROFILES[{sym}]", merged)
+
+    micro_profs = getattr(pm, "MICRO_SYMBOL_PROFILES", None)
+    if isinstance(micro_profs, dict):
+        for sym, cfg_d in micro_profs.items():
+            sym_u = str(sym).upper()
+            if sym_u not in known_syms:
+                raise ConfigValidationError(
+                    f"MICRO_SYMBOL_PROFILES contains unknown symbol {sym!r}"
+                )
+            if not isinstance(cfg_d, dict):
+                raise ConfigValidationError(
+                    f"MICRO_SYMBOL_PROFILES[{sym}] must be a dict"
+                )
+            win = cfg_d.get("entry_window")
+            if win is not None:
+                if not isinstance(win, (tuple, list)) or len(win) != 2 or int(win[0]) >= int(win[1]):
+                    raise ConfigValidationError(
+                        f"MICRO_SYMBOL_PROFILES[{sym}].entry_window must be (start < end), got {win!r}"
+                    )
+            fee_cap = float(cfg_d.get("max_fee_drag_pct_1r", 12.0))
+            if not (1.0 <= fee_cap <= 100.0):
+                raise ConfigValidationError(
+                    f"MICRO_SYMBOL_PROFILES[{sym}].max_fee_drag_pct_1r must be in [1, 100], got {fee_cap}"
+                )
+            setups = cfg_d.get("allowed_micro_setups")
+            if setups is not None:
+                if not setups:
+                    raise ConfigValidationError(
+                        f"MICRO_SYMBOL_PROFILES[{sym}].allowed_micro_setups must be non-empty"
+                    )
+                for sn in setups:
+                    if sn not in _VALID_MICRO_SETUPS:
+                        raise ConfigValidationError(
+                            f"MICRO_SYMBOL_PROFILES[{sym}] has invalid micro setup {sn!r}"
+                        )
+            evap_r = float(cfg_d.get("evap_ratio", 0.40))
+            if not (0.0 <= evap_r < 1.0):
+                raise ConfigValidationError(
+                    f"MICRO_SYMBOL_PROFILES[{sym}].evap_ratio must be in [0, 1), got {evap_r}"
                 )

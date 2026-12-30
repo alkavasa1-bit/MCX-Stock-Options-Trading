@@ -4,6 +4,7 @@ OFF), orthogonal v4.9 setups, and automatic trade provenance tracking.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 import logging
 import math
@@ -2331,6 +2332,7 @@ class StrategyEngine:
             )
 
         max_sprd_r = float(getattr(cfg, "MAX_FRICTION_SPREAD_R", 0.20))
+        max_fee_drag_pct = float(getattr(cfg, "MAX_FEE_DRAG_PCT_1R", 12.0))
         total_1r_inr = sig.opt_risk_pts * verdict.lots * chosen_contract.lot_size
         spread_frac = (
             (chosen_quote.abs_spread / sig.opt_risk_pts)
@@ -2360,6 +2362,48 @@ class StrategyEngine:
                 None,
                 verdict,
             )
+
+        if self._apply_filter(
+            "FEE_DRAG_HIGH",
+            profile_key,
+            fee_drag_pct_1r > max_fee_drag_pct,
+            chosen_shadow_tags,
+        ):
+            self._maybe_spawn_ghost(
+                "FEE_DRAG_HIGH",
+                profile_key,
+                symbol,
+                side,
+                bar,
+                snap,
+                now,
+                contract=chosen_contract,
+                quote=chosen_quote,
+                fallback_delta=sig.delta_used,
+                setup_reason=sig.setup_reason,
+            )
+            return (
+                self._emit(
+                    m.DecisionEvent(
+                        now,
+                        lane,
+                        symbol,
+                        bar.ts,
+                        m.DecisionStatus.REJECTED_RISK,
+                        "FEE_DRAG_HIGH",
+                        detail=(
+                            f"fee_drag_pct_1r={fee_drag_pct_1r:.2f}% > "
+                            f"{max_fee_drag_pct:.1f}%"
+                        ),
+                        signal_id=sig_id,
+                        shadow_tags=tuple(chosen_shadow_tags),
+                    )
+                ),
+                None,
+                verdict,
+            )
+        if tuple(chosen_shadow_tags) != sig.shadow_tags:
+            sig = replace(sig, shadow_tags=tuple(chosen_shadow_tags))
 
         live_q = self.md.latest_quote(chosen_contract.instrument_key)
         chase_pts = max_chase_pts(

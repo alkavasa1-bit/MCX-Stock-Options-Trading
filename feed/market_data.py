@@ -53,11 +53,14 @@ class MicrostructureSnapshot:
     instrument_key: str
     ticks_seen: int = 0
     ofi_60s: float = 0.0
+    ofi_180s: float = 0.0
     ofi_z: float = 0.0
     tape_delta_15s: float = 0.0
     tape_delta_60s: float = 0.0
+    tape_delta_180s: float = 0.0
     last_trade_qty: int = 0
     cvd: float = 0.0
+    cvd_delta_180s: float = 0.0
     micro_price: float = 0.0
     micro_skew_avg: float = 0.0
     atp: float = 0.0
@@ -72,6 +75,8 @@ class MicrostructureSnapshot:
     iv_delta_5m: float = 0.0
     iv_5m_ready: bool = False
     ofi_ready: bool = False
+    ofi_180s_ready: bool = False
+    cvd_180s_ready: bool = False
 
 
 class _MicroTracker:
@@ -98,8 +103,10 @@ class _MicroTracker:
         self.last_iv: Optional[float] = None
         self._ofi_win: Deque[Tuple[float, float]] = deque()
         self._ofi_hist: Deque[float] = deque(maxlen=120)
-        self._ofi_buckets: Deque[Tuple[int, float]] = deque(maxlen=180)
+        self._ofi_buckets: Deque[Tuple[int, float]] = deque(maxlen=240)
+        # _tape_win is anchored to trade_ts; _cvd_win is anchored to quote receipt ts
         self._tape_win: Deque[Tuple[float, float]] = deque()
+        self._cvd_win: Deque[Tuple[float, float]] = deque()
         self._skew_win: Deque[float] = deque(maxlen=10)
         self._top3_flow_win: Deque[float] = deque(maxlen=5)
         self._oi_win: Deque[Tuple[float, int]] = deque()
@@ -161,6 +168,7 @@ class _MicroTracker:
             if signed != 0.0:
                 self.cvd += signed
                 self._tape_win.append((q.trade_ts.timestamp(), signed))
+                self._cvd_win.append((q.ts.timestamp(), signed))
         if q.ltp > 0:
             self._prev_ltp = q.ltp
 
@@ -208,8 +216,9 @@ class _MicroTracker:
             self.last_iv = q.iv
             self._iv_win.append((ts_s, q.iv))
 
-        self._prune_window(self._ofi_win, ts_s - 60.0)
-        self._prune_window(self._tape_win, ts_s - 60.0)
+        self._prune_window(self._ofi_win, ts_s - 180.0)
+        self._prune_window(self._tape_win, ts_s - 180.0)
+        self._prune_window(self._cvd_win, ts_s - 180.0)
         self._prune_window(self._oi_win, ts_s - 300.0)
         self._prune_window(self._iv_win, ts_s - 300.0)
         self._prune_window(self._oi_win_15m, ts_s - 900.0)
@@ -245,22 +254,44 @@ class _MicroTracker:
     def snapshot(self, now: Optional[datetime] = None) -> MicrostructureSnapshot:
         ref_s = now.timestamp() if now is not None else None
         if ref_s is not None:
-            self._prune_window(self._ofi_win, ref_s - 60.0)
-            self._prune_window(self._tape_win, ref_s - 60.0)
+            self._prune_window(self._ofi_win, ref_s - 180.0)
+            self._prune_window(self._tape_win, ref_s - 180.0)
+            self._prune_window(self._cvd_win, ref_s - 180.0)
             self._prune_window(self._oi_win, ref_s - 300.0)
             self._prune_window(self._iv_win, ref_s - 300.0)
             self._prune_window(self._oi_win_15m, ref_s - 900.0)
             self._prune_window(self._px_win_15m, ref_s - 900.0)
-        ofi_60 = sum(v for _, v in self._ofi_win)
-        tape_60 = sum(v for _, v in self._tape_win)
+        ofi_anchor = (
+            ref_s
+            if ref_s is not None
+            else (self._ofi_win[-1][0] if self._ofi_win else 0.0)
+        )
+        ofi_60 = sum(v for t_s, v in self._ofi_win if t_s >= ofi_anchor - 60.0)
+        ofi_180 = sum(v for _, v in self._ofi_win)
         anchor_t = (
             ref_s
             if ref_s is not None
             else (self._tape_win[-1][0] if self._tape_win else 0.0)
         )
+        tape_cutoff_60 = anchor_t - 60.0 if self._tape_win else 0.0
         tape_cutoff_15 = anchor_t - 15.0 if self._tape_win else 0.0
+        tape_180 = sum(v for _, v in self._tape_win)
+        tape_60 = sum(v for t_s, v in self._tape_win if t_s >= tape_cutoff_60)
         tape_15 = sum(v for t_s, v in self._tape_win if t_s >= tape_cutoff_15)
-        ofi_ready = bool(len(self._ofi_hist) >= 5 and self._ofi_win)
+        cvd_180 = sum(v for _, v in self._cvd_win)
+        ofi_ready = bool(
+            len(self._ofi_hist) >= 5
+            and any(t_s >= ofi_anchor - 60.0 for t_s, _ in self._ofi_win)
+        )
+        ofi_180s_ready = bool(
+            len(self._ofi_hist) >= 5
+            and len(self._ofi_win) >= 2
+            and (self._ofi_win[-1][0] - self._ofi_win[0][0]) >= 60.0
+        )
+        cvd_180s_ready = bool(
+            len(self._cvd_win) >= 2
+            and (self._cvd_win[-1][0] - self._cvd_win[0][0]) >= 60.0
+        )
         ofi_z = 0.0
         if ofi_ready and self._ofi_buckets:
             win_anchor = ref_s if ref_s is not None else self._ofi_win[-1][0]
@@ -308,11 +339,14 @@ class _MicroTracker:
             instrument_key=self.instrument_key,
             ticks_seen=self.ticks_seen,
             ofi_60s=round(ofi_60, 2),
+            ofi_180s=round(ofi_180, 2),
             ofi_z=round(ofi_z, 2),
             tape_delta_15s=round(tape_15, 2),
             tape_delta_60s=round(tape_60, 2),
+            tape_delta_180s=round(tape_180, 2),
             last_trade_qty=self.last_trade_qty,
             cvd=round(self.cvd, 2),
+            cvd_delta_180s=round(cvd_180, 2),
             micro_price=round(self.last_micro_px, 4),
             micro_skew_avg=round(skew_avg, 3),
             atp=round(self.last_atp, 2),
@@ -327,6 +361,8 @@ class _MicroTracker:
             iv_delta_5m=round(iv_d5, 4),
             iv_5m_ready=iv_5m_ready,
             ofi_ready=ofi_ready,
+            ofi_180s_ready=ofi_180s_ready,
+            cvd_180s_ready=cvd_180s_ready,
         )
 
 
@@ -852,6 +888,11 @@ class MarketDataStore:
         if tr is None:
             return MicrostructureSnapshot(instrument_key=instrument_key)
         return tr.snapshot(now=now)
+
+    def last_trade_qty(self, instrument_key: str) -> int:
+        """O(1) lookup of the latest tick's traded quantity without building a snapshot."""
+        tr = self._micro.get(instrument_key)
+        return int(tr.last_trade_qty) if tr is not None else 0
 
     def price_ago(
         self,

@@ -1,6 +1,6 @@
 """Automatic trade provenance tracking and paper-only runtime guard.
 
-Computes deterministic SHA-256 hashes over all 17 active decision/config/feed/risk/
+Computes deterministic SHA-256 hashes over all 19 active decision/config/feed/risk/
 execution/shadow/orchestrator modules (`code_sha256_12`) and canonical active
 `trading_params` constants (`params_hash`), stamps all 5 JSONL loggers, and writes
 startup session manifests plus append-only config-change ledger entries.
@@ -36,7 +36,9 @@ HASHED_CODE_FILES: Tuple[str, ...] = (
     "feed/instrument_resolver.py",
     "feed/candle_fetcher.py",
     "feed/market_data.py",
+    "feed/tick_recorder.py",
     "feed/v3_feed.py",
+    "strategy/micro_engine.py",
     "strategy/strategy_engine.py",
     "execution/risk_manager.py",
     "execution/exits.py",
@@ -121,13 +123,13 @@ def _compute_code_hashes_cached(
 def compute_code_file_hashes(
     pkg_root: Optional[Path] = None,
 ) -> Dict[str, str]:
-    """Returns {rel_path: sha256_12} for all 17 active modules (stat-cached)."""
+    """Returns {rel_path: sha256_12} for all 19 active modules (stat-cached)."""
     _, file_hashes = _compute_code_hashes_cached(pkg_root=pkg_root)
     return file_hashes
 
 
 def compute_code_sha256_12(pkg_root: Optional[Path] = None) -> str:
-    """Deterministic 12-char SHA-256 digest across all 17 active modules (stat-cached)."""
+    """Deterministic 12-char SHA-256 digest across all 19 active modules (stat-cached)."""
     digest, _ = _compute_code_hashes_cached(pkg_root=pkg_root)
     return digest
 
@@ -201,6 +203,8 @@ def active_params_payload() -> Dict[str, Any]:
             getattr(tp, "MAX_CHASE_PREM_PCT_BY_LANE", {})
         ),
         "MAX_CHASE_R_FRAC": float(getattr(tp, "MAX_CHASE_R_FRAC", 0.15)),
+        "MAX_FEE_DRAG_PCT_1R": float(getattr(tp, "MAX_FEE_DRAG_PCT_1R", 12.0)),
+        "OFI_PROFIT_LOCK_ARM_R": float(getattr(tp, "OFI_PROFIT_LOCK_ARM_R", 0.90)),
         "MIN_OPT_RISK_PCT": float(getattr(tp, "MIN_OPT_RISK_PCT", 0.08)),
         "PROFIT_LOCK_CONFIRM_TICKS": int(
             getattr(tp, "PROFIT_LOCK_CONFIRM_TICKS", 1)
@@ -233,6 +237,13 @@ def active_params_payload() -> Dict[str, Any]:
             getattr(tp, "PAPER_SLIPPAGE_TICKS_EXIT_TARGET", 1)
         ),
         "SHADOW_VARIANTS": dict(getattr(tp, "SHADOW_VARIANTS", {})),
+        "MICRO_SHADOW_ENABLED": bool(getattr(tp, "MICRO_SHADOW_ENABLED", False)),
+        "SYMBOL_PROFILES": {
+            k: dict(v) for k, v in (getattr(tp, "SYMBOL_PROFILES", {}) or {}).items()
+        },
+        "MICRO_SYMBOL_PROFILES": {
+            k: dict(v) for k, v in (getattr(tp, "MICRO_SYMBOL_PROFILES", {}) or {}).items()
+        },
     }
 
 

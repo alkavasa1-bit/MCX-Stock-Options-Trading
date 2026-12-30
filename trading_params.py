@@ -199,6 +199,10 @@ ACCOUNT_CAPITAL_RS = 150_000.0
 MIN_OPT_RISK_PCT = 0.08
 # Retail friction threshold (spread telemetry)
 MAX_FRICTION_SPREAD_R = 0.20
+# Fee-drag threshold in percent (0-100 scale, matching fee_drag_pct_1r telemetry)
+MAX_FEE_DRAG_PCT_1R = 12.0
+# Read-only shadow trigger threshold for EXIT_OFI_PROFIT_LOCK
+OFI_PROFIT_LOCK_ARM_R = 0.90
 
 # =============================================================================
 # 6. MICROSTRUCTURE & ORTHOGONAL FILTER GOVERNANCE
@@ -244,6 +248,7 @@ FILTER_ACTION: Dict[str, str] = {
     "COUNTER_NIFTY_WEAK_RS":   "SHADOW",
     "SPRD_TIGHT_SHADOW":       "SHADOW",
     "MCX_BOOK_FLOW_DEAD_BAND": "SHADOW",
+    "FEE_DRAG_HIGH":           "SHADOW",
 }
 
 FILTER_ACTION_BY_PROFILE: Dict[str, Dict[str, str]] = {
@@ -257,6 +262,7 @@ FILTER_ACTION_BY_PROFILE: Dict[str, Dict[str, str]] = {
         "CLIMAX_BODY_BAR": "SHADOW",
         "IV_SPIKE_PRE5M": "SHADOW",
         "MCX_BOOK_FLOW_DEAD_BAND": "SHADOW",
+        "FEE_DRAG_HIGH": "SHADOW",
     },
     "NATGASMINI": {
         "EVAPORATING_BID": "LIVE",
@@ -268,6 +274,7 @@ FILTER_ACTION_BY_PROFILE: Dict[str, Dict[str, str]] = {
         "CLIMAX_BODY_BAR": "SHADOW",
         "IV_SPIKE_PRE5M": "SHADOW",
         "MCX_BOOK_FLOW_DEAD_BAND": "SHADOW",
+        "FEE_DRAG_HIGH": "SHADOW",
     },
     "NSE_STOCK": {
         "EVAPORATING_BID": "LIVE",
@@ -279,6 +286,7 @@ FILTER_ACTION_BY_PROFILE: Dict[str, Dict[str, str]] = {
         "CLIMAX_BODY_BAR": "SHADOW",
         "IV_SPIKE_PRE5M": "SHADOW",
         "MCX_BOOK_FLOW_DEAD_BAND": "OFF",
+        "FEE_DRAG_HIGH": "SHADOW",
     },
 }
 
@@ -452,5 +460,135 @@ SHADOW_VARIANTS: Dict[str, Dict[str, object]] = {
     "V7_STRUCTURAL_R": {
         "mode": "CLASSIC_3RUNG",
         "use_structural_r": True,
+    },
+    # Unconfounded V5.1 R-ladder shadow hypotheses (do not alter live profiles)
+    "V8_R045_SHIELD": {
+        "mode": "CLASSIC_3RUNG",
+        "rung03_arm_r": 0.45,
+        "rung03_floor_r": -0.35,
+    },
+    "V9_BRIDGE_115": {
+        "mode": "CLASSIC_3RUNG",
+        "extra_rungs": ((0.65, 0.15), (1.15, 0.70)),
+    },
+}
+
+# =============================================================================
+# 9. V5.1 PER-SYMBOL OVERLAY & PARALLEL FROZEN-SHADOW MICRO PROFILES
+# =============================================================================
+# Live AssetProfile overrides stay empty until Phase 3 proves an out-of-sample winner
+# (keeps live v4.9 cleanly isolated for honest A/B comparison and protects UI AST edits).
+SYMBOL_PROFILES: Dict[str, Dict[str, object]] = {}
+
+# Toggle parallel frozen-shadow evaluation of strategy/micro_engine.py (never places orders)
+MICRO_SHADOW_ENABLED = True
+
+# Explicit numeric frozen-shadow hypotheses across ALL 10 instruments.
+# Both cartridges run on every symbol so Phase 3 tests them unbiased out-of-sample.
+_BOTH_MICRO_CARTRIDGES: Tuple[str, ...] = (
+    "MICRO_LEVEL_IGNITION",
+    "MICRO_SWEEP_REVERSAL",
+)
+
+MICRO_SYMBOL_PROFILES: Dict[str, Dict[str, object]] = {
+    "CRUDEOIL": {
+        "entry_window": (1600, 2045),
+        "min_opt_ofi_z": 0.45,
+        "max_opt_drift_5m_r": 0.50,
+        "evap_ratio": 0.35,
+        "dead_trade_sec": 240,
+        "max_fee_drag_pct_1r": 10.0,
+        "ofi_profit_lock_arm_r": 0.90,
+        "allowed_micro_setups": _BOTH_MICRO_CARTRIDGES,
+    },
+    "NATGASMINI": {
+        "entry_window": (1600, 2030),
+        "min_opt_ofi_z": 0.45,
+        "max_opt_drift_5m_r": 0.50,
+        "evap_ratio": 0.35,
+        "dead_trade_sec": 180,
+        "max_fee_drag_pct_1r": 12.0,
+        "ofi_profit_lock_arm_r": 0.90,
+        "allowed_micro_setups": _BOTH_MICRO_CARTRIDGES,
+    },
+    "SUNPHARMA": {
+        "entry_window": (930, 1300),
+        "min_opt_ofi_z": 0.45,
+        "max_opt_drift_5m_r": 0.50,
+        "evap_ratio": 0.40,
+        "dead_trade_sec": 240,
+        "max_fee_drag_pct_1r": 12.0,
+        "ofi_profit_lock_arm_r": 0.90,
+        "allowed_micro_setups": _BOTH_MICRO_CARTRIDGES,
+    },
+    "LT": {
+        "entry_window": (930, 1300),
+        "min_opt_ofi_z": 0.45,
+        "max_opt_drift_5m_r": 0.50,
+        "evap_ratio": 0.40,
+        "dead_trade_sec": 240,
+        "max_fee_drag_pct_1r": 12.0,
+        "ofi_profit_lock_arm_r": 0.90,
+        "allowed_micro_setups": _BOTH_MICRO_CARTRIDGES,
+    },
+    "RELIANCE": {
+        "entry_window": (1100, 1445),
+        "min_opt_ofi_z": 0.45,
+        "max_opt_drift_5m_r": 0.50,
+        "evap_ratio": 0.40,
+        "dead_trade_sec": 240,
+        "max_fee_drag_pct_1r": 12.0,
+        "ofi_profit_lock_arm_r": 0.90,
+        "allowed_micro_setups": _BOTH_MICRO_CARTRIDGES,
+    },
+    "INFY": {
+        "entry_window": (1030, 1300),
+        "min_opt_ofi_z": 0.45,
+        "max_opt_drift_5m_r": 0.45,
+        "evap_ratio": 0.40,
+        "dead_trade_sec": 240,
+        "max_fee_drag_pct_1r": 12.0,
+        "ofi_profit_lock_arm_r": 0.65,
+        "allowed_micro_setups": _BOTH_MICRO_CARTRIDGES,
+    },
+    "M&M": {
+        "entry_window": (1030, 1430),
+        "min_opt_ofi_z": 0.45,
+        "max_opt_drift_5m_r": 0.50,
+        "evap_ratio": 0.45,
+        "dead_trade_sec": 240,
+        "max_fee_drag_pct_1r": 12.0,
+        "ofi_profit_lock_arm_r": 0.90,
+        "allowed_micro_setups": _BOTH_MICRO_CARTRIDGES,
+    },
+    "ICICIBANK": {
+        "entry_window": (1130, 1300),
+        "min_opt_ofi_z": 0.45,
+        "max_opt_drift_5m_r": 0.50,
+        "evap_ratio": 0.40,
+        "dead_trade_sec": 180,
+        "max_fee_drag_pct_1r": 12.0,
+        "ofi_profit_lock_arm_r": 0.90,
+        "allowed_micro_setups": _BOTH_MICRO_CARTRIDGES,
+    },
+    "HDFCBANK": {
+        "entry_window": (1000, 1255),
+        "min_opt_ofi_z": 0.45,
+        "max_opt_drift_5m_r": 0.50,
+        "evap_ratio": 0.45,
+        "dead_trade_sec": 180,
+        "max_fee_drag_pct_1r": 12.0,
+        "ofi_profit_lock_arm_r": 0.90,
+        "allowed_micro_setups": _BOTH_MICRO_CARTRIDGES,
+    },
+    "BHARTIARTL": {
+        "entry_window": (930, 1200),
+        "min_opt_ofi_z": 0.45,
+        "max_opt_drift_5m_r": 0.50,
+        "evap_ratio": 0.40,
+        "dead_trade_sec": 180,
+        "max_fee_drag_pct_1r": 12.0,
+        "ofi_profit_lock_arm_r": 0.90,
+        "allowed_micro_setups": _BOTH_MICRO_CARTRIDGES,
     },
 }

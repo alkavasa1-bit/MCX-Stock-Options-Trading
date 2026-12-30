@@ -60,6 +60,7 @@ from execution.risk_manager import RiskManager, restore_risk_manager
 from feed.candle_fetcher import fetch_v3_candles
 from feed.instrument_resolver import InstrumentResolver
 from feed.market_data import IndicatorSnapshot, MarketDataStore
+from feed.tick_recorder import TickRecorder
 from feed.upstox_broker_api import BrokerForbiddenError, UpstoxBrokerAPI
 from feed.v3_feed import UpstoxV3FeedClient
 from shadow.shadow_evaluator import ShadowEvaluator
@@ -67,6 +68,7 @@ from shadow.shadow_lab import (
     ShadowStrategyLab,
     summarize_shadow_ghosts,
 )
+from strategy.micro_engine import MicroEngine
 from strategy.strategy_engine import StrategyEngine
 
 # Re-export shared clock helpers for backward compatibility
@@ -271,6 +273,15 @@ class ExpansionDaemon:
         self.positions = PositionManager()
         self.shadow = ShadowEvaluator()
         self.shadow_lab = ShadowStrategyLab()
+        self.micro_shadow_lab = ShadowStrategyLab(
+            ghosts_filename="shadow_micro_trades.jsonl",
+            state_filename="open_shadow_micro.json",
+        )
+        self.micro_engine = MicroEngine(
+            self.md,
+            self.resolver,
+            shadow_lab=self.micro_shadow_lab,
+        )
         self.strategy = StrategyEngine(
             self.md,
             self.resolver,
@@ -285,6 +296,9 @@ class ExpansionDaemon:
         self._symbol_to_ukey: Dict[str, str] = {}
         self._symbol_to_futkey: Dict[str, str] = {}
         self._subscribed_keys: Set[str] = set()
+        self._opt_key_meta: Dict[str, Tuple[str, float]] = {}
+        self._last_presub_mono: Dict[str, float] = {}
+        self._last_presub_spot: Dict[str, float] = {}
         self._broker_market_telemetry: Dict[str, Any] = {
             "date": None,
             "timings": None,
@@ -324,6 +338,7 @@ class ExpansionDaemon:
         self.bar_close_late_count: int = 0
         self.bar_close_late_post_reconnect: int = 0
 
+        self.tick_recorder = TickRecorder(on_alert=self._emit_feed_alert)
         self.feed = UpstoxV3FeedClient(
             self.tick_queue,
             on_alert=self._emit_feed_alert,
@@ -339,6 +354,20 @@ class ExpansionDaemon:
         with self._state_lock:
             for k in dropped_keys:
                 self._subscribed_keys.discard(k)
+                self._opt_key_meta.pop(k, None)
+
+    def _symbol_for_key(self, instrument_key: str) -> str:
+        """O(1) symbol lookup for raw tick-recorder bucketing."""
+        u_info = self._underlying_map.get(instrument_key)
+        if u_info is not None:
+            return u_info[1]
+        opt_info = self._opt_key_meta.get(instrument_key)
+        if opt_info is not None:
+            return opt_info[0]
+        for sym, fkey in self._symbol_to_futkey.items():
+            if fkey == instrument_key:
+                return f"{sym}_FUT"
+        return instrument_key
 
     @staticmethod
     def _emit_feed_alert(title: str, msg: str, lvl: str) -> None:
@@ -354,6 +383,8 @@ class ExpansionDaemon:
                 keys.add(p.contract.instrument_key)
             for sp in list(self.shadow_lab.open_shadows.values()):
                 keys.add(sp.contract.instrument_key)
+            for msp in list(self.micro_shadow_lab.open_shadows.values()):
+                keys.add(msp.contract.instrument_key)
             keys.update(self.shadow.active_contract_keys())
             return keys
 
@@ -1566,6 +1597,7 @@ class ExpansionDaemon:
                     sym, ref_px, opt_side, exp, width=3
                 ):
                     sub_keys.append(oc.instrument_key)
+                    self._opt_key_meta[oc.instrument_key] = (sym, float(oc.strike))
                     self.md.ensure_series(oc.instrument_key, 5)
         for pos in self.positions.open_positions.values():
             sub_keys.append(pos.contract.instrument_key)
@@ -1578,6 +1610,11 @@ class ExpansionDaemon:
             self.md.ensure_series(shadow.contract.instrument_key, 5)
             if shadow.entry_ts.date() < today:
                 shadow.pending_exit_reason = shadow.pending_exit_reason or "EXIT_EOD"
+        for mshadow in self.micro_shadow_lab.open_shadows.values():
+            sub_keys.append(mshadow.contract.instrument_key)
+            self.md.ensure_series(mshadow.contract.instrument_key, 5)
+            if mshadow.entry_ts.date() < today:
+                mshadow.pending_exit_reason = mshadow.pending_exit_reason or "EXIT_EOD"
         self.shadow.flatten_all(
             "EXIT_EOD", self.md, now_ist, before_day=today_iso, force_mark=True
         )
@@ -1697,6 +1734,10 @@ class ExpansionDaemon:
             keep_set = set(unique_keys)
             stale_keys = sorted(self._subscribed_keys - keep_set)
             self._subscribed_keys = keep_set
+            for k in stale_keys:
+                self._opt_key_meta.pop(k, None)
+            self._last_presub_mono.clear()
+            self._last_presub_spot.clear()
             self.md.prune_instruments(keep_set)
 
         log.info(
@@ -1885,45 +1926,46 @@ class ExpansionDaemon:
             if rsn:
                 self._execute_exit(tid, rsn, now)
 
-        for sid, sp in list(self.shadow_lab.open_shadows.items()):
-            if bucket <= sp.entry_ts or (now - sp.entry_ts).total_seconds() < 240.0:
-                continue
-            if (
-                sp.last_5m_eval_bucket_iso == bucket_iso
-                or self._last_5m_eval_bucket.get(sid) == bucket
-            ):
-                continue
-            self._last_5m_eval_bucket[sid] = bucket
-            sp.last_5m_eval_bucket_iso = bucket_iso
-            q = self.md.latest_quote(sp.contract.instrument_key)
-            q_max_age = (
-                effective_quote_max_age(q)
-                if q is not None
-                else float(cfg.MAX_FEED_AGE_SEC)
-            )
-            if q is not None and q.is_fresh(now, q_max_age):
-                s_bid = (
-                    q.bid
-                    if q.bid > 0
-                    else (book_price(q, sp.contract, m.OrderSide.SELL, sp.lots, is_exit=True) or 0.0)
+        for lab in (self.shadow_lab, self.micro_shadow_lab):
+            for sid, sp in list(lab.open_shadows.items()):
+                if bucket <= sp.entry_ts or (now - sp.entry_ts).total_seconds() < 240.0:
+                    continue
+                if (
+                    sp.last_5m_eval_bucket_iso == bucket_iso
+                    or self._last_5m_eval_bucket.get(sid) == bucket
+                ):
+                    continue
+                self._last_5m_eval_bucket[sid] = bucket
+                sp.last_5m_eval_bucket_iso = bucket_iso
+                q = self.md.latest_quote(sp.contract.instrument_key)
+                q_max_age = (
+                    effective_quote_max_age(q)
+                    if q is not None
+                    else float(cfg.MAX_FEED_AGE_SEC)
                 )
-            else:
-                s_bid = sp.last_live_bid if (sp.last_live_bid or 0.0) > 0 else 0.0
-            live_iv = self.md.microstructure(sp.contract.instrument_key, now=now).iv
-            holding_trend, u_ofi_z = self._underlying_trend_context(
-                sp.symbol, sp.profile_key, sp.contract.side, now
-            )
-            closed_sh = self.shadow_lab.on_5m_bar_close(
-                sp.contract.instrument_key,
-                s_bid,
-                now,
-                live_iv=live_iv,
-                shadow_id=sid,
-                holding_trend=holding_trend,
-                u_ofi_z=u_ofi_z,
-            )
-            for rec in closed_sh:
-                self._last_5m_eval_bucket.pop(rec.get("shadow_id", ""), None)
+                if q is not None and q.is_fresh(now, q_max_age):
+                    s_bid = (
+                        q.bid
+                        if q.bid > 0
+                        else (book_price(q, sp.contract, m.OrderSide.SELL, sp.lots, is_exit=True) or 0.0)
+                    )
+                else:
+                    s_bid = sp.last_live_bid if (sp.last_live_bid or 0.0) > 0 else 0.0
+                live_iv = self.md.microstructure(sp.contract.instrument_key, now=now).iv
+                holding_trend, u_ofi_z = self._underlying_trend_context(
+                    sp.symbol, sp.profile_key, sp.contract.side, now
+                )
+                closed_sh = lab.on_5m_bar_close(
+                    sp.contract.instrument_key,
+                    s_bid,
+                    now,
+                    live_iv=live_iv,
+                    shadow_id=sid,
+                    holding_trend=holding_trend,
+                    u_ofi_z=u_ofi_z,
+                )
+                for rec in closed_sh:
+                    self._last_5m_eval_bucket.pop(rec.get("shadow_id", ""), None)
 
         self.shadow.on_5m_bar_close(
             now, self.md, trend_ctx_fn=self._underlying_trend_context
@@ -2018,11 +2060,13 @@ class ExpansionDaemon:
                 self._manage_underlying_sl_tick(tid, pos, quote, now)
 
     def _manage_shadow_positions_on_tick(self, quote: m.Quote, now: datetime) -> None:
-        if self.shadow_lab.open_shadows:
+        for lab in (self.shadow_lab, self.micro_shadow_lab):
+            if not lab.open_shadows:
+                continue
             shadow_bid = 0.0
             u_ltp_sh = 0.0
             sh_micro = None
-            for sp in self.shadow_lab.open_shadows.values():
+            for sp in lab.open_shadows.values():
                 if sp.contract.instrument_key == quote.instrument_key:
                     u_key = self._symbol_to_ukey.get(sp.symbol, "")
                     u_q = self.md.latest_quote(u_key)
@@ -2041,7 +2085,7 @@ class ExpansionDaemon:
                     )
                     sh_micro = self.md.microstructure(sp.contract.instrument_key, now=now)
                     break
-            closed_sh = self.shadow_lab.on_tick(
+            closed_sh = lab.on_tick(
                 quote.instrument_key,
                 shadow_bid,
                 u_ltp_sh,
@@ -2053,7 +2097,7 @@ class ExpansionDaemon:
                 self._last_5m_eval_bucket.pop(rec.get("shadow_id", ""), None)
             if quote.instrument_key in self._underlying_map:
                 _, u_sym_sh = self._underlying_map[quote.instrument_key]
-                closed_u_sh = self.shadow_lab.on_underlying_tick(
+                closed_u_sh = lab.on_underlying_tick(
                     u_sym_sh, quote.ltp, self.md, now
                 )
                 for rec in closed_u_sh:
@@ -2090,7 +2134,16 @@ class ExpansionDaemon:
             self.shadow.on_underlying_tick(u_sym_pv, quote.ltp, self.md, now)
 
     def _presubscribe_drifting_strikes(
-        self, quote: m.Quote, now: datetime, sub_to_add: List[str]
+        self,
+        quote: m.Quote,
+        now: datetime,
+        sub_to_add: List[str],
+        sub_to_drop: Optional[List[str]] = None,
+        *,
+        cooldown_sec: float = 30.0,
+        move_pct_thresh: float = 0.003,
+        max_opt_keys_per_sym: int = 18,
+        evict_width: int = 5,
     ) -> None:
         trade_age = (now - quote.trade_ts).total_seconds()
         if not (
@@ -2102,6 +2155,17 @@ class ExpansionDaemon:
         ):
             return
         u_prof_key, u_sym = self._underlying_map[quote.instrument_key]
+        if quote.ltp <= 0:
+            return
+
+        now_m = time.monotonic()
+        last_spot = self._last_presub_spot.get(u_sym, 0.0)
+        last_mono = self._last_presub_mono.get(u_sym)
+        if last_spot > 0.0 and last_mono is not None:
+            moved_frac = abs(quote.ltp - last_spot) / last_spot
+            if moved_frac < move_pct_thresh or (now_m - last_mono) < cooldown_sec:
+                return
+
         u_prof = cfg.PROFILES[u_prof_key]
         u_exp = (
             self.resolver.resolve_aligned_expiry(
@@ -2112,16 +2176,78 @@ class ExpansionDaemon:
                 u_sym, u_prof.min_dte_trading_days, now.date()
             )
         )
-        if u_exp is None or quote.ltp <= 0:
+        if u_exp is None:
             return
+
+        self._last_presub_mono[u_sym] = now_m
+        self._last_presub_spot[u_sym] = float(quote.ltp)
+
+        keep_keys: Set[str] = set()
+        for opt_side in (m.Side.CE, m.Side.PE):
+            for oc in self.resolver.resolve_strike_band(
+                u_sym, quote.ltp, opt_side, u_exp, width=evict_width
+            ):
+                if oc is not None:
+                    keep_keys.add(oc.instrument_key)
+
+        priority_keys = self._priority_instrument_keys()
+        sym_opt_keys = [
+            (k, meta[1])
+            for k, meta in list(self._opt_key_meta.items())
+            if meta[0] == u_sym and k in self._subscribed_keys
+        ]
+        evicted_keys: List[str] = []
+        for k, _strike in sym_opt_keys:
+            if k not in priority_keys and k not in keep_keys:
+                evicted_keys.append(k)
+        remaining = [
+            (k, strike)
+            for k, strike in sym_opt_keys
+            if k not in evicted_keys and k not in priority_keys
+        ]
+        target_new: List[m.Contract] = []
         for opt_side in (m.Side.CE, m.Side.PE):
             for oc in self.resolver.resolve_strike_band(
                 u_sym, quote.ltp, opt_side, u_exp, width=3
             ):
                 if oc is not None and oc.instrument_key not in self._subscribed_keys:
-                    self._subscribed_keys.add(oc.instrument_key)
-                    self.md.ensure_series(oc.instrument_key, 5)
-                    sub_to_add.append(oc.instrument_key)
+                    target_new.append(oc)
+
+        active_non_held_after = len(remaining) + len(target_new)
+        if active_non_held_after > max_opt_keys_per_sym:
+            target_new_keys = {oc.instrument_key for oc in target_new}
+            candidates_to_shed = sorted(
+                remaining,
+                key=lambda item: (item[0] in target_new_keys, -abs(item[1] - quote.ltp)),
+            )
+            excess = active_non_held_after - max_opt_keys_per_sym
+            for k, _strike in candidates_to_shed:
+                if excess <= 0:
+                    break
+                evicted_keys.append(k)
+                excess -= 1
+
+        if evicted_keys:
+            for k in evicted_keys:
+                self._subscribed_keys.discard(k)
+                self._opt_key_meta.pop(k, None)
+            if sub_to_drop is not None:
+                sub_to_drop.extend(evicted_keys)
+
+        non_held_now = sum(
+            1
+            for k, meta in self._opt_key_meta.items()
+            if meta[0] == u_sym and k in self._subscribed_keys and k not in priority_keys
+        )
+        for oc in sorted(target_new, key=lambda c: abs(c.strike - quote.ltp)):
+            if non_held_now >= max_opt_keys_per_sym:
+                break
+            if oc.instrument_key not in self._subscribed_keys:
+                self._subscribed_keys.add(oc.instrument_key)
+                self._opt_key_meta[oc.instrument_key] = (u_sym, float(oc.strike))
+                self.md.ensure_series(oc.instrument_key, 5)
+                sub_to_add.append(oc.instrument_key)
+                non_held_now += 1
 
     def _subscribe_bar_strikes(
         self,
@@ -2146,6 +2272,7 @@ class ExpansionDaemon:
             for oc in self.resolver.resolve_strikes(sym, ref_close, opt_side, exp):
                 if oc is not None and oc.instrument_key not in self._subscribed_keys:
                     self._subscribed_keys.add(oc.instrument_key)
+                    self._opt_key_meta[oc.instrument_key] = (sym, float(oc.strike))
                     self.md.ensure_series(oc.instrument_key, 5)
                     sub_to_add.append(oc.instrument_key)
 
@@ -2325,10 +2452,16 @@ class ExpansionDaemon:
                 now = clock.now_ist()
                 self.update_feed_pause_guard(now)
                 sub_to_add: List[str] = []
+                sub_to_drop: List[str] = []
 
                 with self._state_lock:
                     if quote.is_snapshot:
-                        self.md.seed_snapshot(quote)
+                        if self.md.seed_snapshot(quote):
+                            self.tick_recorder.record(
+                                quote,
+                                trade_qty=0,
+                                symbol=self._symbol_for_key(quote.instrument_key),
+                            )
                         continue
                     if not quote.is_fresh(now, cfg.MAX_FEED_AGE_SEC):
                         self.dropped_stale_ticks = (
@@ -2349,9 +2482,34 @@ class ExpansionDaemon:
                     ):
                         continue
                     closed_bars = self.md.on_tick(quote)
+                    self.tick_recorder.record(
+                        quote,
+                        trade_qty=self.md.last_trade_qty(quote.instrument_key),
+                        symbol=self._symbol_for_key(quote.instrument_key),
+                    )
                     self._manage_open_positions_on_tick(quote, now)
                     self._manage_shadow_positions_on_tick(quote, now)
-                    self._presubscribe_drifting_strikes(quote, now, sub_to_add)
+                    if (
+                        getattr(cfg, "MICRO_SHADOW_ENABLED", False)
+                        and quote.instrument_key in self._underlying_map
+                        and not self.feed_paused
+                        and self.feed.connected
+                    ):
+                        try:
+                            m_prof_key, m_sym = self._underlying_map[quote.instrument_key]
+                            self.micro_engine.on_underlying_tick(
+                                m_prof_key,
+                                m_sym,
+                                quote.instrument_key,
+                                quote,
+                                now,
+                                fut_key=self._symbol_to_futkey.get(m_sym),
+                            )
+                        except Exception as exc:
+                            log.debug("MicroEngine shadow evaluation error: %s", exc)
+                    self._presubscribe_drifting_strikes(
+                        quote, now, sub_to_add, sub_to_drop
+                    )
                     if any(b.timeframe_min == 5 for b in closed_bars):
                         self._evaluate_5m_clock_guards(now)
                     for bar in closed_bars:
@@ -2364,6 +2522,8 @@ class ExpansionDaemon:
                         self._last_ui_notify_m = now_m
                         self._dashboard_notify()
 
+                if sub_to_drop:
+                    await self.feed.unsubscribe(list(dict.fromkeys(sub_to_drop)))
                 if sub_to_add:
                     await self.feed.subscribe(
                         list(dict.fromkeys(sub_to_add)), mode="full"
@@ -2440,6 +2600,7 @@ class ExpansionDaemon:
         if (
             self.positions.open_positions
             or self.shadow_lab.open_shadows
+            or self.micro_shadow_lab.open_shadows
             or self.shadow.pending_variants
         ):
             self._evaluate_5m_clock_guards(now)
@@ -2452,6 +2613,7 @@ class ExpansionDaemon:
                 )
                 self._execute_exit(tid, rsn, now, force_mark=expired_prior)
         self.shadow_lab.check_clock_exits(self.md, now)
+        self.micro_shadow_lab.check_clock_exits(self.md, now)
         self.shadow.check_clock_exits(self.md, now)
 
         nse_prof = cfg.PROFILES["NSE_STOCK"]
@@ -2475,14 +2637,18 @@ class ExpansionDaemon:
             n_nse = self.shadow_lab.flatten_all(
                 "EXIT_EOD", self.md, now, lane_filter=m.Lane.NSE_STOCKS, force_mark=True
             )
+            n_nse_m = self.micro_shadow_lab.flatten_all(
+                "EXIT_EOD", self.md, now, lane_filter=m.Lane.NSE_STOCKS, force_mark=True
+            )
             n_nse_pv = self.shadow.flatten_all(
                 "EXIT_EOD", self.md, now, lane_filter=m.Lane.NSE_STOCKS, force_mark=True
             )
             self._nse_shadow_flattened_day = today_iso
-            if n_nse or n_nse_pv:
+            if n_nse or n_nse_m or n_nse_pv:
                 log.info(
-                    "Flattened %d NSE Shadow Lab + %d post-exit variants at %04d IST",
+                    "Flattened %d NSE Shadow Lab + %d micro + %d post-exit variants at %04d IST",
                     n_nse,
+                    n_nse_m,
                     n_nse_pv,
                     nse_eod_hm,
                 )
@@ -2510,6 +2676,12 @@ class ExpansionDaemon:
                 )
                 for ln in mcx_lanes
             )
+            n_mcx_m = sum(
+                self.micro_shadow_lab.flatten_all(
+                    "EXIT_EOD", self.md, now, lane_filter=ln, force_mark=True
+                )
+                for ln in mcx_lanes
+            )
             n_mcx_pv = sum(
                 self.shadow.flatten_all(
                     "EXIT_EOD", self.md, now, lane_filter=ln, force_mark=True
@@ -2517,10 +2689,11 @@ class ExpansionDaemon:
                 for ln in mcx_lanes
             )
             self._mcx_shadow_flattened_day = today_iso
-            if n_mcx or n_mcx_pv:
+            if n_mcx or n_mcx_m or n_mcx_pv:
                 log.info(
-                    "Flattened %d MCX Shadow Lab + %d post-exit variants at EOD",
+                    "Flattened %d MCX Shadow Lab + %d micro + %d post-exit variants at EOD",
                     n_mcx,
+                    n_mcx_m,
                     n_mcx_pv,
                 )
 
@@ -2531,10 +2704,13 @@ class ExpansionDaemon:
         for tid in list(self.positions.open_positions.keys()):
             self._execute_exit(tid, "EXIT_EOD", now, force_mark=True)
         self.shadow_lab.flatten_all("EXIT_EOD", self.md, now, force_mark=True)
+        self.micro_shadow_lab.flatten_all("EXIT_EOD", self.md, now, force_mark=True)
         self.shadow.flatten_all("EXIT_EOD", self.md, now, force_mark=True)
         self.positions.persist_open_positions()
         self.shadow_lab.persist_state()
+        self.micro_shadow_lab.persist_state()
         self.shadow.persist_state()
+        self.tick_recorder.flush()
         summary_path = self.write_daily_summary(now)
         self._eod_summary_written_day = today_iso
         log.info(
@@ -2606,6 +2782,7 @@ class ExpansionDaemon:
                     has_active_work = bool(
                         self.positions.open_positions
                         or self.shadow_lab.open_shadows
+                        or self.micro_shadow_lab.open_shadows
                     )
                 if sub_to_add:
                     await self.feed.subscribe(
@@ -2731,7 +2908,9 @@ class ExpansionDaemon:
         with self._state_lock:
             self.positions.persist_open_positions()
             self.shadow_lab.persist_state()
+            self.micro_shadow_lab.persist_state()
             self.shadow.persist_state()
+        self.tick_recorder.close()
         reason = self._stop_reason or "UNEXPECTED_STOP"
         log.info("Expansion daemon stopped cleanly (reason=%s).", reason)
         if reason not in (

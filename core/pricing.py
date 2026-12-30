@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 import math
 from typing import Dict, Optional
 
@@ -27,6 +27,16 @@ def round_down_to_tick(price: float, tick_size: float) -> float:
     p = Decimal(str(price)) + Decimal("1e-9")
     t = Decimal(str(tick_size))
     ticks = (p / t).quantize(Decimal("1"), rounding=ROUND_FLOOR)
+    return float(max(t, ticks * t).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
+
+
+def round_up_to_tick(price: float, tick_size: float) -> float:
+    """Ceils price to the nearest valid tick (with 1e-9 epsilon for exact multiples)."""
+    if not (math.isfinite(price) and math.isfinite(tick_size)) or tick_size <= 0:
+        raise ValueError(f"Invalid price={price}, tick_size={tick_size}")
+    p = Decimal(str(price)) - Decimal("1e-9")
+    t = Decimal(str(tick_size))
+    ticks = (p / t).quantize(Decimal("1"), rounding=ROUND_CEILING)
     return float(max(t, ticks * t).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
 
 
@@ -276,3 +286,65 @@ def compute_opt_risk_pts(
         min(delta_used * u_sl_dist, profile.max_opt_risk_pct * ref_price),
     )
     return round_to_tick(raw_r, tick_size)
+
+
+def score_strike_candidate(
+    contract: m.Contract,
+    quote: m.Quote,
+    *,
+    delta: Optional[float],
+    underlying_ltp: float,
+    oi_wall_ahead: Optional[float] = None,
+    lot_size_mult: int = 1,
+) -> float:
+    """Dimensionless strike ranking score safe across asset price scales and missing Greeks.
+
+    Combines relative-spread cost, top-5 ask depth, delta sweet-spot (~0.55),
+    1%-move convexity-to-spread efficiency (when gamma is available), daily theta
+    burn ratio (when theta is available), and optional OI-wall pin penalty.
+    """
+    qty_mult = max(1, int(lot_size_mult))
+    depth_lots = quote.top5_ask_qty / float(qty_mult)
+    rel_sp = float(quote.rel_spread) if math.isfinite(quote.rel_spread) else 1.0
+    score = -25.0 * rel_sp + 0.25 * math.log1p(max(0.0, depth_lots))
+
+    if delta is not None and math.isfinite(delta):
+        d = abs(float(delta))
+        score -= 2.0 * abs(d - 0.55)
+        if d < 0.35:
+            score -= 1.5
+
+    mid = float(quote.mid)
+    tick = max(0.01, float(contract.tick_size))
+    if (
+        quote.gamma is not None
+        and math.isfinite(quote.gamma)
+        and quote.gamma > 0.0
+        and underlying_ltp > 0.0
+        and mid > 0.0
+    ):
+        conv_1pct = 0.5 * float(quote.gamma) * ((0.01 * float(underlying_ltp)) ** 2)
+        sp_pts = max(rel_sp * mid, tick)
+        score += 0.15 * min(5.0, conv_1pct / sp_pts)
+
+    if (
+        quote.theta is not None
+        and math.isfinite(quote.theta)
+        and quote.theta < 0.0
+        and mid > 0.0
+    ):
+        score -= 0.50 * min(1.0, abs(float(quote.theta)) / max(mid, 1.0))
+
+    if (
+        oi_wall_ahead is not None
+        and math.isfinite(oi_wall_ahead)
+        and oi_wall_ahead > 0.0
+        and underlying_ltp > 0.0
+    ):
+        wall = float(oi_wall_ahead)
+        if contract.side == m.Side.CE and underlying_ltp <= wall <= contract.strike:
+            score -= 0.35 if abs(contract.strike - wall) <= 1e-6 else 0.20
+        elif contract.side == m.Side.PE and contract.strike <= wall <= underlying_ltp:
+            score -= 0.35 if abs(contract.strike - wall) <= 1e-6 else 0.20
+
+    return round(score, 4)

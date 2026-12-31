@@ -367,7 +367,11 @@ def _format_leaderboard_row(
         "flags": flags,
         "muted": muted,
         "fric_s": fmt_pct(stats["fric_per_win"], 0) if stats["fric_per_win"] is not None else "—",
-        "cap_gb_s": f"{stats['capture_pct']:.0f}% / {gb_pct:.0f}%",
+        "cap_gb_s": (
+            "—"
+            if (stats["peak_inr"] <= 0 or (stats["wins"] == 0 and stats["giveback_inr"] <= 0 and stats["net"] <= 0))
+            else f"{stats['capture_pct']:.0f}% / {gb_pct:.0f}%"
+        ),
         "verdict": stats["verdict"],
         "verdict_tone": stats["verdict_tone"],
         "drawer": {
@@ -707,7 +711,7 @@ def _build_shadow_bakeoff(
         delta = pnet - paired_live_net
         beat_pct = (beats / pn) * 100.0 if pn else 0.0
         total_days = len(day_v)
-        day_wins = sum(1 for d in day_v if day_v[d] >= day_l[d] - 0.5)
+        day_wins = sum(1 for d in day_v if day_v[d] > day_l[d] + 0.5)
         day_win_pct = (day_wins / total_days) * 100.0 if total_days else 0.0
         is_legacy = vk not in active_var_keys
         promote_ready = bool((not is_legacy) and vk != "V0_BASELINE" and pn >= 15 and delta > 500 and day_win_pct >= 60.0)
@@ -736,6 +740,7 @@ def _build_shadow_bakeoff(
                 "gb_s": fmt_inr(pgb, signed=False),
                 "net_s": fmt_inr(pnet),
                 "net_sign": _sign(pnet),
+                "paired_live_net_s": fmt_inr(paired_live_net),
                 "delta_s": fmt_inr(delta),
                 "delta_sign": _sign(delta),
                 "delta_val": round(delta, 2),
@@ -1165,7 +1170,7 @@ def _build_action_cards(
     setup_rows: List[Dict[str, Any]],
     exit_rows: List[Dict[str, Any]],
     ghost_rows: List[Dict[str, Any]],
-    shadow_variant_totals: Dict[str, float],
+    shadow_bakeoff: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
     cards: List[Dict[str, Any]] = []
     live_setups, _paused, active_variants, live_filters, tracked_filters = _active_trading_state()
@@ -1202,22 +1207,26 @@ def _build_action_cards(
                 }
             )
 
-    active_sh_totals = {
-        k: v for k, v in (shadow_variant_totals or {}).items()
-        if k in active_variants
-    }
-    if overall["n"] >= 5 and active_sh_totals:
-        best_v, best_v_net = max(active_sh_totals.items(), key=lambda kv: kv[1])
-        delta = best_v_net - overall["net"]
+    active_sh = [
+        b for b in (shadow_bakeoff or [])
+        if not b.get("is_live")
+        and not b.get("is_legacy")
+        and b.get("variant") in active_variants
+        and int(b.get("n") or 0) >= 5
+    ]
+    if overall["n"] >= 5 and active_sh:
+        promotable = [b for b in active_sh if b.get("promote_ready")]
+        best_b = max(promotable or active_sh, key=lambda b: float(b.get("delta_val") or 0.0))
+        delta = float(best_b.get("delta_val") or 0.0)
         if delta > 750:
             cards.append(
                 {
                     "tag": "EXIT",
                     "tone": "pos",
-                    "title": f"Exit Upgrade: {best_v}",
+                    "title": f"Exit Upgrade: {best_b['variant']}",
                     "detail": (
-                        f"Outperforms live exits by {fmt_inr(delta)} "
-                        f"({fmt_inr(best_v_net)} vs {fmt_inr(overall['net'])})."
+                        f"Outperforms live exits by {best_b['delta_s']} across {best_b['n']} paired trades "
+                        f"({best_b['net_s']} vs {best_b.get('paired_live_net_s', '—')} live)."
                     ),
                 }
             )
@@ -1464,21 +1473,7 @@ def build_forensics_payload(
         "excluded_tags": excluded_tags,
     }
 
-    # Shadow exit variant totals & 5-row bake-off on active filtered trades
-    shadow_variant_totals: Dict[str, float] = {}
-    for vk in variant_keys:
-        vals = []
-        for r in filtered:
-            variants_map = r["_variants"]
-            vd = variants_map.get(vk)
-            if not isinstance(vd, dict) or not _is_valid_shadow_variant(vd):
-                continue
-            if vk != "V0_BASELINE" and not _is_valid_shadow_variant(variants_map.get("V0_BASELINE")):
-                continue
-            vals.append(_sf(vd.get("net_pnl_inr")))
-        if vals:
-            shadow_variant_totals[vk] = sum(vals)
-
+    # Paired shadow exit bake-off on active filtered trades
     shadow_bakeoff = _build_shadow_bakeoff(filtered, variant_keys=variant_keys)
 
     n = overall["n"]
@@ -1618,7 +1613,7 @@ def build_forensics_payload(
     heatmap = _build_heatmap(baseline_rows, bucket_u, muted_slots=ex_slots)
     verdict_strip = _build_verdict_strip(filtered, shadow_bakeoff, ghost_rows)
     actions = _build_action_cards(
-        overall, setup_rows, exit_rows, ghost_rows, shadow_variant_totals
+        overall, setup_rows, exit_rows, ghost_rows, shadow_bakeoff
     )
     micro_buckets = _build_micro_buckets(filtered)
 

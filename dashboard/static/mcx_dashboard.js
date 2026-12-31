@@ -691,7 +691,7 @@
         sub: "Mark-to-bid unrealized net P&L",
       },
       {
-        label: "V4.9 Primary Baseline",
+        label: "Primary Live Baseline",
         value: sm.base_net_s || "₹0",
         sign: sm.base_net_sign || 0,
         pill: `${sm.base_n || 0} Trades`,
@@ -1206,9 +1206,9 @@
             `<tr class="${h.is_current ? "active-row" : ""}">` +
             `<td><strong>${esc(h.date)}</strong><span class="sub-txt">${esc(h.config_hash)}</span></td>` +
             `<td class="muted">${esc(h.checkpoint)}</td>` +
-            `<td>${esc(h.diff_summary)}</td>` +
-            `<td class="muted">${esc(h.before_s)}</td>` +
-            `<td>${esc(h.after_s)}</td>` +
+            `<td class="wrap-cell">${esc(h.diff_summary)}</td>` +
+            `<td class="muted wrap-cell-sm">${esc(h.before_s)}</td>` +
+            `<td class="wrap-cell-sm">${esc(h.after_s)}</td>` +
             `<td class="num ${signCls(h.after_net_sign)}"><strong>${esc(h.after_net_s)}</strong></td>` +
             `<td><span class="pill ${tonePill(h.status_tone)}">${esc(h.status)}</span></td>` +
             `</tr>`

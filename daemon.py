@@ -1352,7 +1352,7 @@ class ExpansionDaemon:
             ) + tuple(
                 ("NSE_STOCK", s, m.Lane.NSE_STOCKS.value) for s in cfg.STOCK_UNIVERSE
             ):
-                prof = cfg.get_symbol_profile(s, prof_key)
+                prof = cfg.get_symbol_profile(sym, prof_key)
                 radar.append(
                     default_radar_row(
                         sym,

@@ -1173,5 +1173,106 @@ class TestRRungAntiFabricationInvariants(unittest.TestCase):
             self.assertGreater(float(res["net_pnl_inr"]), 4000.0)
 
 
+class TestDashboardAuditFixes20261231(unittest.TestCase):
+    def test_forensics_action_cards_use_paired_bakeoff_delta(self) -> None:
+        from dashboard.forensics import _build_action_cards
+
+        overall = {"n": 276, "net": -47362.0}
+        shadow_bakeoff = [
+            {"variant": "LIVE", "is_live": True, "is_legacy": False, "n": 276, "delta_val": 0.0},
+            {
+                "variant": "V4_MID_BE_070",
+                "is_live": False,
+                "is_legacy": False,
+                "n": 3,
+                "net_s": "+₹3,900",
+                "paired_live_net_s": "+₹1,594",
+                "delta_s": "+₹2,306",
+                "delta_val": 2306.0,
+                "promote_ready": False,
+            },
+            {
+                "variant": "V3_R_TIGHT_TRAIL",
+                "is_live": False,
+                "is_legacy": False,
+                "n": 33,
+                "net_s": "-₹5,800",
+                "paired_live_net_s": "-₹13,933",
+                "delta_s": "+₹8,133",
+                "delta_val": 8133.0,
+                "promote_ready": True,
+            },
+        ]
+        cards = _build_action_cards(overall, [], [], [], shadow_bakeoff)
+        exit_cards = [c for c in cards if c["tag"] == "EXIT"]
+        self.assertEqual(len(exit_cards), 1)
+        self.assertIn("V3_R_TIGHT_TRAIL", exit_cards[0]["title"])
+        self.assertIn("+₹8,133", exit_cards[0]["detail"])
+        self.assertIn("33 paired trades", exit_cards[0]["detail"])
+        self.assertNotIn("47,362", exit_cards[0]["detail"])
+
+    def test_shadow_bakeoff_ties_not_counted_as_winning_days(self) -> None:
+        from dashboard.forensics import _build_shadow_bakeoff
+
+        rows = [
+            {
+                "date": "2026-12-29",
+                "_actual_net": -500.0,
+                "_actual_net_r": -0.5,
+                "_actual_gb_inr": 0.0,
+                "_mfe_r": 0.1,
+                "_one_r": 1000.0,
+                "_variants": {
+                    "V0_BASELINE": {"net_pnl_inr": -500.0, "net_r": -0.5, "exit_reason": "EXIT_OPT_SL"},
+                    "V8_R045_SHIELD": {"net_pnl_inr": -500.0, "net_r": -0.5, "exit_reason": "EXIT_OPT_SL"},
+                },
+            }
+        ]
+        bake = _build_shadow_bakeoff(rows, variant_keys=("V0_BASELINE", "V8_R045_SHIELD"))
+        by_v = {b["variant"]: b for b in bake}
+        self.assertEqual(by_v["V0_BASELINE"]["day_win_pct_s"], "0% (0/1d)")
+        self.assertEqual(by_v["V8_R045_SHIELD"]["day_win_pct_s"], "0% (0/1d)")
+
+    def test_phase3_gate_row_preserves_none_as_dash(self) -> None:
+        from dashboard.paper_dashboard import _format_phase3_gate_row
+
+        row = _format_phase3_gate_row(
+            "MCX_CRUDE|MICRO_LEVEL_IGNITION",
+            {
+                "n": 3,
+                "min_n": 60,
+                "wins": 1,
+                "win_rate_pct": 33.3,
+                "net_pnl_inr": -1334.0,
+                "slippage_1_5x_net_inr": -1500.0,
+                "slippage_1_5x_mean_r": -0.5,
+                "fee_drag_pct": 18.0,
+                "top1_share_pct": None,
+                "ex_top2_net_inr": None,
+                "h1_mean_r": None,
+                "h2_mean_r": None,
+                "half_split_pass": False,
+                "bootstrap": {"prob_pos_pct": 12.0},
+                "verdict": "HOLD_INSUFFICIENT_SAMPLE",
+                "kill_reasons": [],
+            },
+        )
+        self.assertEqual(row["top1_s"], "—")
+        self.assertEqual(row["ex_top2_s"], "—")
+        self.assertEqual(row["ex_top2_sign"], 0)
+        self.assertEqual(row["half_split_s"], "—")
+
+    def test_instrument_lab_excludes_nse_filter_from_mcx_profiles(self) -> None:
+        from dashboard.instrument_lab import _profile_filters_map
+
+        crude_f = _profile_filters_map("CRUDEOIL")
+        ng_f = _profile_filters_map("NATGASMINI")
+        nse_f = _profile_filters_map("NSE_STOCK")
+        self.assertNotIn("COUNTER_NIFTY_WEAK_RS", crude_f)
+        self.assertNotIn("COUNTER_NIFTY_WEAK_RS", ng_f)
+        self.assertIn("COUNTER_NIFTY_WEAK_RS", nse_f)
+        self.assertNotIn("MCX_BOOK_FLOW_DEAD_BAND", nse_f)
+
+
 if __name__ == "__main__":
     unittest.main()

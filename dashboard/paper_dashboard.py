@@ -779,10 +779,13 @@ def _format_phase3_gate_row(key: str, ev: Dict[str, Any]) -> Dict[str, Any]:
     net_inr = _sf(ev.get("net_pnl_inr"))
     slip15_inr = _sf(ev.get("slippage_1_5x_net_inr"))
     slip15_r = _sf(ev.get("slippage_1_5x_mean_r"))
-    ex_top2 = _sf(ev.get("ex_top2_net_inr"))
+    fee_drag_raw = ev.get("fee_drag_pct")
+    top1_raw = ev.get("top1_share_pct")
+    ex_top2_raw = ev.get("ex_top2_net_inr")
     boot = ev.get("bootstrap") if isinstance(ev.get("bootstrap"), dict) else {}
-    h1_r = _sf(ev.get("h1_mean_r"))
-    h2_r = _sf(ev.get("h2_mean_r"))
+    boot_prob_raw = boot.get("prob_pos_pct")
+    h1_raw = ev.get("h1_mean_r")
+    h2_raw = ev.get("h2_mean_r")
     verdict = str(ev.get("verdict") or "HOLD_INSUFFICIENT_SAMPLE")
     reasons = ev.get("kill_reasons") or []
     return {
@@ -798,13 +801,17 @@ def _format_phase3_gate_row(key: str, ev: Dict[str, Any]) -> Dict[str, Any]:
         "slip15_net_s": fmt_inr(slip15_inr) if n > 0 else "—",
         "slip15_sign": _sign(slip15_inr),
         "slip15_r_s": fmt_r(slip15_r) if n > 0 else "—",
-        "fee_drag_s": fmt_pct(_sf(ev.get("fee_drag_pct")), 1) if n > 0 else "—",
-        "top1_s": fmt_pct(_sf(ev.get("top1_share_pct")), 1) if n > 0 else "—",
-        "ex_top2_s": fmt_inr(ex_top2) if n > 0 else "—",
-        "ex_top2_sign": _sign(ex_top2),
-        "half_split_s": f"{h1_r:+.2f}R / {h2_r:+.2f}R" if n >= 2 else "—",
+        "fee_drag_s": fmt_pct(_sf(fee_drag_raw), 1) if (n > 0 and fee_drag_raw is not None) else "—",
+        "top1_s": fmt_pct(_sf(top1_raw), 1) if (n > 0 and top1_raw is not None) else "—",
+        "ex_top2_s": fmt_inr(_sf(ex_top2_raw)) if (n > 0 and ex_top2_raw is not None) else "—",
+        "ex_top2_sign": _sign(_sf(ex_top2_raw)) if (n > 0 and ex_top2_raw is not None) else 0,
+        "half_split_s": (
+            f"{_sf(h1_raw):+.2f}R / {_sf(h2_raw):+.2f}R"
+            if (h1_raw is not None and h2_raw is not None)
+            else "—"
+        ),
         "half_split_ok": bool(ev.get("half_split_pass")),
-        "prob_pos_s": fmt_pct(_sf(boot.get("prob_pos_pct")), 0) if n > 0 else "—",
+        "prob_pos_s": fmt_pct(_sf(boot_prob_raw), 0) if (n > 0 and boot_prob_raw is not None) else "—",
         "verdict": verdict,
         "verdict_tone": _phase3_verdict_tone(verdict),
         "reasons_s": ", ".join(str(r) for r in reasons) if reasons else "—",

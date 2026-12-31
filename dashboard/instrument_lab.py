@@ -77,11 +77,23 @@ def _all_instruments() -> List[Tuple[str, str, str]]:
     return out
 
 
+_PROFILE_EXCLUDED_FILTERS: Dict[str, frozenset] = {
+    "CRUDEOIL": frozenset({"COUNTER_NIFTY_WEAK_RS"}),
+    "NATGASMINI": frozenset({"COUNTER_NIFTY_WEAK_RS"}),
+    "NSE_STOCK": frozenset({"MCX_BOOK_FLOW_DEAD_BAND"}),
+}
+
+
 def _profile_filters_map(prof_key: str) -> Dict[str, str]:
     base = dict(getattr(cfg, "FILTER_ACTION", {}) or {})
     overrides = (getattr(cfg, "FILTER_ACTION_BY_PROFILE", {}) or {}).get(prof_key) or {}
     base.update(overrides)
-    return {str(k): str(v).upper() for k, v in sorted(base.items())}
+    excluded = _PROFILE_EXCLUDED_FILTERS.get(prof_key, frozenset())
+    return {
+        str(k): str(v).upper()
+        for k, v in sorted(base.items())
+        if str(k) not in excluded
+    }
 
 
 def _symbol_allowed_setups(sym: str, prof_key: str) -> Tuple[List[str], List[str], List[str]]:

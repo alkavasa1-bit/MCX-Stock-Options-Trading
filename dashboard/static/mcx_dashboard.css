@@ -320,6 +320,7 @@ tr.muted-row td:first-child strong { text-decoration: line-through; }
 
 /* Waterfall Strip */
 .f-wf-strip { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+.f-wf-strip.cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .wf-box {
   background: var(--s1); border: 1px solid var(--border); border-radius: 10px;
   padding: 13px 15px; display: flex; flex-direction: column; justify-content: space-between; gap: 4px;
@@ -330,7 +331,7 @@ tr.muted-row td:first-child strong { text-decoration: line-through; }
 }
 .wf-box .k { font-size: 10.5px; font-weight: 600; color: var(--subtle); text-transform: uppercase; letter-spacing: 0.04em; }
 .wf-box .v { font-size: 19px; font-weight: 700; letter-spacing: -0.025em; line-height: 1.15; margin-top: 2px; }
-.wf-box .s { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wf-box .s { font-size: 11px; color: var(--muted); white-space: normal; line-height: 1.35; }
 
 .cap-bar {
   width: 100%; height: 6px; border-radius: 999px; background: var(--s3);
@@ -369,11 +370,12 @@ tr.muted-row td:first-child strong { text-decoration: line-through; }
 
 /* Leaks 2-Col & Micro Buckets */
 .f-two-col { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 14px; }
+.f-two-col th, .f-two-col td { padding: 8px 10px; font-size: 12px; }
 .f-bucket-grid {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(440px, 1fr));
   gap: 12px; padding: 14px 16px;
 }
-.f-bucket-box { background: var(--s2); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+.f-bucket-box { background: var(--s2); border: 1px solid var(--border); border-radius: 10px; overflow-x: auto; }
 .f-bucket-title {
   padding: 8px 12px; font-size: 11.5px; font-weight: 600; color: var(--text);
   background: var(--s3); border-bottom: 1px solid var(--border);
@@ -478,6 +480,10 @@ tr.muted-row td:first-child strong { text-decoration: line-through; }
 .lab-main th, .lab-main td { padding: 8px 10px; }
 .lab-main td.num .btn-xs { margin-left: 0; }
 .lab-main .f-two-col { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.lab-filters-tbl th, .lab-filters-tbl td { padding: 7px 7px; font-size: 11.5px; }
+.lab-filters-tbl .sub-txt { display: block; margin-left: 0; margin-top: 1px; font-size: 10px; }
+td.wrap-cell { white-space: normal; min-width: 160px; max-width: 300px; line-height: 1.35; }
+td.wrap-cell-sm { white-space: normal; min-width: 110px; max-width: 190px; line-height: 1.35; }
 
 .lab-legacy-drop {
   border-top: 1px solid var(--border);
@@ -529,6 +535,7 @@ tr.muted-row td:first-child strong { text-decoration: line-through; }
   .lab-roster { max-height: 240px; }
   .lab-cfg-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .f-wf-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .f-wf-strip.cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .f-actions-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .drawer-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .tb-mid { display: none; }

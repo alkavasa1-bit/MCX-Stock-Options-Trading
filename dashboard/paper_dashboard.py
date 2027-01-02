@@ -110,10 +110,17 @@ def _check_csrf(csrf_token: str) -> tuple[dict[str, Any], int] | None:
     referer = (request.headers.get("Referer") or "").strip()
     sec_fetch = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
     host_origin = request.host_url.rstrip("/")
-    origin_is_same = origin == host_origin
+    allowed_origins = {host_origin}
+    if request.remote_addr in ("127.0.0.1", "::1"):
+        fwd_proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        fwd_host = (request.headers.get("X-Forwarded-Host") or request.host or "").split(",")[0].strip()
+        if fwd_proto in ("http", "https") and fwd_host:
+            allowed_origins.add(f"{fwd_proto}://{fwd_host}".rstrip("/"))
+    origin_is_same = origin in allowed_origins
     origin_is_foreign = bool(origin) and origin != "null" and not origin_is_same
-    referer_is_same = (referer == host_origin) or referer.startswith(
-        (host_origin + "/", host_origin + "?", host_origin + "#")
+    referer_is_same = any(
+        referer == ao or referer.startswith((ao + "/", ao + "?", ao + "#"))
+        for ao in allowed_origins
     )
     referer_is_foreign = bool(referer) and not referer_is_same
     sec_is_cross = sec_fetch == "cross-site"
@@ -133,7 +140,7 @@ def _check_csrf(csrf_token: str) -> tuple[dict[str, Any], int] | None:
         return None
     log.warning(
         "CSRF rejected %s %s: token_ok=%s token_len=%d same_origin=%s "
-        "origin=%r referer=%r host_origin=%r sec_fetch=%r",
+        "origin=%r referer=%r host_origin=%r allowed=%r sec_fetch=%r",
         request.method,
         request.path,
         token_ok,
@@ -142,12 +149,18 @@ def _check_csrf(csrf_token: str) -> tuple[dict[str, Any], int] | None:
         origin,
         referer,
         host_origin,
+        sorted(allowed_origins),
         sec_fetch,
+    )
+    err_msg = (
+        "Forbidden: missing or invalid X-Titanium-Token (reload page to refresh token)"
+        if not token_ok
+        else "Forbidden: same-origin check failed for X-Titanium-Token request"
     )
     return (
         {
             "ok": False,
-            "error": "Forbidden: missing or invalid X-Titanium-Token or same-origin",
+            "error": err_msg,
         },
         403,
     )

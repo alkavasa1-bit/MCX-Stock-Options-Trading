@@ -2,7 +2,7 @@
 (() => {
   "use strict";
 
-  const CSRF = document.body.dataset.csrf || "";
+  let CSRF = document.body.dataset.csrf || "";
   const PAGE_BOOT = Number(document.body.dataset.boot || 0);
   let activeTab = location.hash === "#forensics" ? "forensics" : (location.hash === "#lab" ? "lab" : "live");
   let activeSub = "overview";
@@ -45,7 +45,22 @@
     if (cls !== undefined && el.className !== cls) el.className = cls;
   }
 
-  async function postJson(url, body = {}) {
+  async function refreshCsrfToken() {
+    try {
+      const r = await fetch("/", { cache: "no-store" });
+      if (!r.ok) return false;
+      const html = await r.text();
+      const m = html.match(/data-csrf="([^"]+)"/);
+      if (m && m[1] && m[1] !== CSRF) {
+        CSRF = m[1];
+        document.body.dataset.csrf = CSRF;
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  async function postJson(url, body = {}, _retried = false) {
     const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Titanium-Token": CSRF },
@@ -58,13 +73,16 @@
       data = {};
     }
     if (!res.ok || data.ok === false) {
-      if (res.status === 403 && String(data.error || "").includes("X-Titanium-Token")) {
+      if (res.status === 403 && !_retried && String(data.error || "").includes("X-Titanium-Token")) {
+        if (await refreshCsrfToken()) {
+          return postJson(url, body, true);
+        }
         try {
           const hr = await fetch("/health", { cache: "no-store" });
           if (hr.ok) {
             const hd = await hr.json();
             const liveBoot = Number(hd && hd.boot_ts ? hd.boot_ts : 0);
-            if (PAGE_BOOT > 0 && liveBoot > PAGE_BOOT + 0.05) {
+            if (PAGE_BOOT > 0 && liveBoot > 0 && Math.abs(liveBoot - PAGE_BOOT) > 0.05) {
               location.reload();
               throw new Error("Daemon restarted — reloading dashboard to refresh token.");
             }

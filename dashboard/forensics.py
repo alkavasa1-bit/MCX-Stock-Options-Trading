@@ -398,6 +398,7 @@ def _normalize_trades(
     variant_keys: Optional[Tuple[str, ...]] = None,
 ) -> List[Dict[str, Any]]:
     eff_vkeys = variant_keys if variant_keys is not None else _resolve_variant_keys()
+    active_vkeys = tuple(vk for vk in eff_vkeys if vk in cfg.SHADOW_VARIANTS)
     norm: List[Dict[str, Any]] = []
     for t in raw_trades:
         tid = str(t.get("trade_id") or "")
@@ -432,7 +433,7 @@ def _normalize_trades(
             exit_reason = actual_exit_reason
 
         best_sh_net: Optional[float] = None
-        for vk in eff_vkeys:
+        for vk in active_vkeys:
             vd = variants.get(vk)
             if not isinstance(vd, dict) or not _is_valid_shadow_variant(vd):
                 continue
@@ -1016,6 +1017,8 @@ def _build_ghost_verdicts(
 ) -> List[Dict[str, Any]]:
     grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for g in ghosts:
+        if str(g.get("exit_mark_source") or "").upper() == "STALE_LAST_KNOWN":
+            continue
         g_date = str(g.get("exit_ts") or g.get("entry_ts") or "")[:10]
         if scope_dates and (g_date < scope_dates[0] or g_date > scope_dates[1]):
             continue

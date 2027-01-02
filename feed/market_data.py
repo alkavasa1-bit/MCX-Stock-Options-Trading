@@ -1247,3 +1247,238 @@ class MarketDataStore:
             "oi_wall_ahead": wall_strike,
             "oi_wall_ahead_oi": wall_oi,
         }
+
+    def option_positioning_snapshot(
+        self,
+        ce_contracts: List[m.Contract],
+        pe_contracts: List[m.Contract],
+        underlying_ltp: float = 0.0,
+        *,
+        now: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Read-only CE/PE positioning aggregates for the dashboard's display-only
+        Call/Put tape read (intraday 15m/5m & day premium change, matched-base OI
+        buildup, band PCR, and quote freshness).
+
+        Covers the same subscribed ATM band used by the strategy, but this method
+        exists purely for UI telemetry: every metric is strictly observed and stays
+        None when quotes/OI/delta windows are missing (zero fabrication). It must
+        never feed strategy, execution, or logging decisions.
+        """
+
+        def _collect_side(contracts: List[m.Contract]) -> List[Dict[str, Any]]:
+            rows: List[Dict[str, Any]] = []
+            for c in contracts or []:
+                q = self.latest_quote(c.instrument_key)
+                ms = self.microstructure(c.instrument_key, now=now)
+                oi = int(q.oi) if (q is not None and q.oi > 0) else int(ms.oi or 0)
+                ltp = float(q.ltp) if (q is not None and q.ltp > 0) else 0.0
+                cp = float(q.cp) if (q is not None and q.cp > 0) else 0.0
+                ref_px = (
+                    (float(q.bid) + float(q.ask)) * 0.5
+                    if (q is not None and q.bid > 0 and q.ask >= q.bid)
+                    else ltp
+                )
+                prem_chg = (
+                    round(((ltp - cp) / cp) * 100.0, 2)
+                    if (ltp > 0 and cp > 0)
+                    else None
+                )
+                p5 = (
+                    self.price_ago(
+                        c.instrument_key, 300.0, now=now, max_tolerance_sec=90.0
+                    )
+                    if ref_px > 0
+                    else None
+                )
+                p15 = (
+                    self.price_ago(
+                        c.instrument_key, 900.0, now=now, max_tolerance_sec=180.0
+                    )
+                    if ref_px > 0
+                    else None
+                )
+                prem_chg_5m = (
+                    round(((ref_px - p5) / p5) * 100.0, 2)
+                    if (ref_px > 0 and p5 is not None and p5 > 0)
+                    else None
+                )
+                prem_chg_15m = (
+                    round(((ref_px - p15) / p15) * 100.0, 2)
+                    if (ref_px > 0 and p15 is not None and p15 > 0)
+                    else None
+                )
+                q_age_s: Optional[float] = None
+                if now is not None and q is not None and q.ts is not None:
+                    q_age_s = round(max(0.0, (now - q.ts).total_seconds()), 1)
+                rows.append(
+                    {
+                        "strike": float(c.strike),
+                        "oi": oi,
+                        "prem_chg": prem_chg,
+                        "prem_chg_5m": prem_chg_5m,
+                        "prem_chg_15m": prem_chg_15m,
+                        "oi_d5": ms.oi_delta_5m,
+                        "oi_d15": ms.oi_delta_15m,
+                        "q_age_s": q_age_s,
+                    }
+                )
+            return rows
+
+        def _weighted_mean(rows: List[Dict[str, Any]], key: str) -> Optional[float]:
+            weighted_num = 0.0
+            weighted_den = 0.0
+            simple: List[float] = []
+            for r in rows:
+                val = r.get(key)
+                if val is None:
+                    continue
+                w = float(r["oi"]) if r["oi"] > 0 else 1.0
+                weighted_num += float(val) * w
+                weighted_den += w
+                simple.append(float(val))
+            if weighted_den > 0:
+                return round(weighted_num / weighted_den, 2)
+            if simple:
+                return round(sum(simple) / len(simple), 2)
+            return None
+
+        def _summarize_side(
+            rows: List[Dict[str, Any]],
+            preferred_strike: Optional[float],
+        ) -> Dict[str, Any]:
+            atm_row: Optional[Dict[str, Any]] = None
+            if preferred_strike is not None:
+                for r in rows:
+                    if r["strike"] == preferred_strike:
+                        atm_row = r
+                        break
+            if atm_row is None and rows and underlying_ltp > 0:
+                atm_row = min(rows, key=lambda r: abs(r["strike"] - underlying_ltp))
+            atm_strike = atm_row["strike"] if atm_row is not None else None
+
+            def _pick_prem(key: str) -> Optional[float]:
+                if atm_row is not None and atm_row.get(key) is not None:
+                    return atm_row[key]
+                return _weighted_mean(rows, key)
+
+            oi_total = sum(int(r["oi"]) for r in rows)
+            # Matched-base OI deltas: numerator and denominator strictly share
+            # the same warmed subset of contracts (no partial-vs-full skew).
+            d5_pairs = [
+                (int(r["oi_d5"]), int(r["oi"]))
+                for r in rows
+                if r["oi_d5"] is not None and int(r["oi"]) > 0
+            ]
+            d15_pairs = [
+                (int(r["oi_d15"]), int(r["oi"]))
+                for r in rows
+                if r["oi_d15"] is not None and int(r["oi"]) > 0
+            ]
+            # Previous OI implied by the 15m delta window (same convention as
+            # option_band_oi_summary so unwarmed strikes stay constant).
+            oi_prev15 = 0
+            have_prev = False
+            for r in rows:
+                if r["oi_d15"] is not None:
+                    oi_prev15 += max(0, int(r["oi"]) - int(r["oi_d15"]))
+                    have_prev = True
+                else:
+                    oi_prev15 += int(r["oi"])
+            ages = [float(r["q_age_s"]) for r in rows if r["q_age_s"] is not None]
+            return {
+                "contracts": len(rows),
+                "atm_strike": atm_strike,
+                "prem_chg": _pick_prem("prem_chg"),
+                "prem_chg_5m": _pick_prem("prem_chg_5m"),
+                "prem_chg_15m": _pick_prem("prem_chg_15m"),
+                "oi": int(oi_total),
+                "oi_d5": sum(d for d, _ in d5_pairs) if d5_pairs else None,
+                "oi_d5_base": sum(b for _, b in d5_pairs) if d5_pairs else None,
+                "oi_d5_n": len(d5_pairs),
+                "oi_d15": sum(d for d, _ in d15_pairs) if d15_pairs else None,
+                "oi_d15_base": sum(b for _, b in d15_pairs) if d15_pairs else None,
+                "oi_d15_n": len(d15_pairs),
+                "oi_prev15": int(oi_prev15) if have_prev else None,
+                "latest_quote_age_s": min(ages) if ages else None,
+            }
+
+        ce_rows = _collect_side(ce_contracts)
+        pe_rows = _collect_side(pe_contracts)
+
+        # Prefer a matched strike present on BOTH CE and PE sides nearest spot
+        # so premium comparisons stay apples-to-apples on moneyness/leverage.
+        ce_by_s = {r["strike"]: r for r in ce_rows}
+        pe_by_s = {r["strike"]: r for r in pe_rows}
+        common = sorted(ce_by_s.keys() & pe_by_s.keys())
+        matched_strike: Optional[float] = None
+        if common and underlying_ltp > 0:
+            ranked = sorted(common, key=lambda s: abs(s - underlying_ltp))
+            for key in ("prem_chg_15m", "prem_chg_5m", "prem_chg"):
+                hit = next(
+                    (
+                        s
+                        for s in ranked
+                        if ce_by_s[s].get(key) is not None
+                        and pe_by_s[s].get(key) is not None
+                    ),
+                    None,
+                )
+                if hit is not None:
+                    matched_strike = hit
+                    break
+            if matched_strike is None:
+                matched_strike = ranked[0]
+
+        ce = _summarize_side(ce_rows, matched_strike)
+        pe = _summarize_side(pe_rows, matched_strike)
+        pcr: Optional[float] = None
+        pcr_delta: Optional[float] = None
+        if ce["oi"] > 0 and pe["oi"] > 0:
+            pcr = round(pe["oi"] / float(ce["oi"]), 3)
+        if (
+            pcr is not None
+            and ce["oi_prev15"]
+            and pe["oi_prev15"]
+            and ce["oi_prev15"] > 0
+            and pe["oi_prev15"] > 0
+            and (ce["oi_d15"] is not None or pe["oi_d15"] is not None)
+        ):
+            pcr_prev = pe["oi_prev15"] / float(ce["oi_prev15"])
+            pcr_delta = round(pcr - pcr_prev, 4)
+
+        q_ages = [
+            a
+            for a in (ce["latest_quote_age_s"], pe["latest_quote_age_s"])
+            if a is not None
+        ]
+        return {
+            "ce_prem_chg": ce["prem_chg"],
+            "pe_prem_chg": pe["prem_chg"],
+            "ce_prem_chg_5m": ce["prem_chg_5m"],
+            "pe_prem_chg_5m": pe["prem_chg_5m"],
+            "ce_prem_chg_15m": ce["prem_chg_15m"],
+            "pe_prem_chg_15m": pe["prem_chg_15m"],
+            "ce_atm_strike": ce["atm_strike"],
+            "pe_atm_strike": pe["atm_strike"],
+            "has_matched_strike": matched_strike is not None,
+            "ce_oi": ce["oi"] or None,
+            "pe_oi": pe["oi"] or None,
+            "ce_oi_d5": ce["oi_d5"],
+            "pe_oi_d5": pe["oi_d5"],
+            "ce_oi_d5_base": ce["oi_d5_base"],
+            "pe_oi_d5_base": pe["oi_d5_base"],
+            "ce_oi_d5_n": ce["oi_d5_n"],
+            "pe_oi_d5_n": pe["oi_d5_n"],
+            "ce_oi_d15": ce["oi_d15"],
+            "pe_oi_d15": pe["oi_d15"],
+            "ce_oi_d15_base": ce["oi_d15_base"],
+            "pe_oi_d15_base": pe["oi_d15_base"],
+            "ce_oi_d15_n": ce["oi_d15_n"],
+            "pe_oi_d15_n": pe["oi_d15_n"],
+            "pcr": pcr,
+            "pcr_delta_15m": pcr_delta,
+            "latest_quote_age_s": min(q_ages) if q_ages else None,
+            "ce_contracts": ce["contracts"],
+            "pe_contracts": pe["contracts"],
+        }

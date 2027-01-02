@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>MCX Paper Desk · {{ strategy_version }}</title>
+  <title>MCX Paper Desk</title>
   <link rel="stylesheet" href="/static/mcx_dashboard.css?v={{ boot_ts }}" />
 </head>
 <body data-csrf="{{ csrf_token }}" data-boot="{{ boot_ts }}">
@@ -18,7 +18,6 @@
         <button class="tab-btn" data-tab="forensics" type="button">Forensics</button>
         <button class="tab-btn" data-tab="lab" type="button">Instrument Lab</button>
       </div>
-      <span class="pill amber">{{ strategy_version }}</span>
     </div>
 
     <div class="tb-mid" id="ticker-strip"></div>
@@ -84,7 +83,7 @@
             <div class="foot-item">
               <div class="k">Closed Today</div>
               <div id="lv-closed-cnt" class="v">0</div>
-              <div id="lv-ghosts-sub" class="s">0 blocked setups tracked</div>
+              <div id="lv-ghosts-sub" class="s">0 live blocked ghosts</div>
             </div>
           </div>
         </div>
@@ -171,21 +170,22 @@
                 <th class="num">MFE</th>
                 <th class="num">Charges</th>
                 <th class="num">Net P&amp;L</th>
+                <th class="num">Giveback</th>
               </tr>
             </thead>
             <tbody id="closed-tbody">
-              <tr><td colspan="8" class="empty">No closed trades today</td></tr>
+              <tr><td colspan="9" class="empty">No closed trades today</td></tr>
             </tbody>
           </table>
         </div>
       </section>
 
-      <!-- 10-Instrument Live Tape -->
+      <!-- Live Instrument Tape -->
       <section class="card">
         <div class="card-head">
           <div>
-            <h2>10-Instrument Live Tape</h2>
-            <div class="card-desc">Click any instrument row to open Forensics for that symbol</div>
+            <h2>Live Instrument Tape</h2>
+            <div class="card-desc">Click any instrument row to open Forensics · Move / Flow &amp; Call/Put Read are display-only (not strategy signals)</div>
           </div>
           <span class="pill" id="tape-meta">Standby</span>
         </div>
@@ -198,13 +198,14 @@
                 <th class="num">LTP</th>
                 <th class="num">Chg%</th>
                 <th>EMA / VWAP</th>
-                <th class="num">OFI-Z</th>
+                <th title="Display-only movement &amp; flow context: 5m momentum, day-range position, RS vs Nifty (NSE), futures OI regime, RT flow and OFI-Z. Not used by the strategy.">Move / Flow</th>
+                <th title="Display-only option-aware positioning read: live 15m/5m CE vs PE shift primary (Day% secondary), price×OI 4-quadrants, and direction-paired PCR shift. Not used by the strategy.">Call/Put Read</th>
                 <th class="num">ADX</th>
                 <th>Status</th>
               </tr>
             </thead>
             <tbody id="tape-tbody">
-              <tr><td colspan="8" class="empty">Waiting for feed…</td></tr>
+              <tr><td colspan="9" class="empty">Waiting for feed…</td></tr>
             </tbody>
           </table>
         </div>
@@ -633,7 +634,7 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Instruments (10)</h2>
+                <h2>Instruments</h2>
                 <div class="card-desc">Click any instrument to inspect or update live settings</div>
               </div>
               <button class="btn-xs" id="lab-refresh" type="button">Refresh</button>

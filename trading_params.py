@@ -19,7 +19,7 @@ from typing import Dict, Tuple
 # 1. DESK RUNTIME, PAPER-ONLY LOCK, AUTO-SCHEDULE & FEED RESILIENCE
 # =============================================================================
 STRATEGY_VERSION = "v4.9"
-STRATEGY_CHECKPOINT = "cp_20261230_v49_fix_adx"
+STRATEGY_CHECKPOINT = "cp_20270101_v49_rrung_13sym"
 PAPER_ONLY_MODE = True
 PAPER_DATA_COLLECTION_POLICY = "FIXED_LOTS_NO_PNL_LOCKS_NO_LOT_DOWNGRADE"
 
@@ -114,7 +114,7 @@ EIA_NATGAS_FLATTEN_WINTER: Tuple[int, int] = (2055, 2110)
 NIFTY_SPOT_KEY = "NSE_INDEX|Nifty 50"
 
 # =============================================================================
-# 3. UNIVERSE (10 INSTRUMENTS: 2 MCX + 8 NSE) & FIXED PER-SYMBOL LOT SIZING
+# 3. UNIVERSE (13 INSTRUMENTS: 2 MCX + 11 NSE) & FIXED PER-SYMBOL LOT SIZING
 # =============================================================================
 STOCK_UNIVERSE: Tuple[str, ...] = (
     "RELIANCE",
@@ -125,6 +125,9 @@ STOCK_UNIVERSE: Tuple[str, ...] = (
     "LT",
     "M&M",
     "SUNPHARMA",
+    "SBIN",
+    "HINDALCO",
+    "BAJFINANCE",
 )
 
 # Explicit fixed lots per symbol — NEVER downgraded or blocked on PnL/drawdown/thin depth
@@ -139,6 +142,9 @@ FIXED_LOTS_BY_SYMBOL: Dict[str, int] = {
     "HDFCBANK": 2,
     "ICICIBANK": 1,
     "INFY": 1,
+    "SBIN": 2,
+    "HINDALCO": 2,
+    "BAJFINANCE": 1,
 }
 
 # Symbols paused from new entries (universe preserved for Forensics & Instrument Lab)
@@ -167,6 +173,9 @@ SYMBOL_ALLOWED_SETUPS: Dict[str, Tuple[str, ...]] = {
     "ICICIBANK":  ("SWEEP_VWAP_TRAP", "FAILED_BO_REV"),
     "HDFCBANK":   ("SWEEP_VWAP_TRAP", "FAILED_BO_REV", "EMA_PULLBACK"),
     "BHARTIARTL": ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP"),
+    "SBIN":       ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP", "EMA_PULLBACK"),
+    "HINDALCO":   ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP", "EMA_PULLBACK"),
+    "BAJFINANCE": ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP", "EMA_PULLBACK"),
 }
 
 # =============================================================================
@@ -330,15 +339,15 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "min_opt_risk_pct": 0.025,
         "max_opt_risk_pct": 0.12,
         "opt_stop_confirm_ticks": 1,
-        "rung03_arm_r": 0.0,
-        "rung03_floor_r": -0.30,
+        "rung03_arm_r": 0.45,
+        "rung03_floor_r": -0.35,
         "rung1_arm_r": 0.85,
         "rung1_floor_r": 0.35,
         "rung2_arm_r": 1.50,
         "rung2_floor_r": 1.15,
         "post_rung2_trail_r": 0.35,
         "rung3_target_r": 2.50,
-        "extra_rungs": ((0.65, 0.25),),
+        "extra_rungs": ((0.65, 0.25), (1.15, 0.70)),
         "capital_rs": 150_000.0,
         "max_lots_cap": 2,
         "max_concurrent": 1,
@@ -371,15 +380,15 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "min_opt_risk_pct": 0.015,
         "max_opt_risk_pct": 0.14,
         "opt_stop_confirm_ticks": 1,
-        "rung03_arm_r": 0.0,
-        "rung03_floor_r": -0.30,
+        "rung03_arm_r": 0.45,
+        "rung03_floor_r": -0.35,
         "rung1_arm_r": 0.85,
         "rung1_floor_r": 0.35,
         "rung2_arm_r": 1.50,
         "rung2_floor_r": 1.00,
         "post_rung2_trail_r": 0.35,
         "rung3_target_r": 2.50,
-        "extra_rungs": (),
+        "extra_rungs": ((0.65, 0.25), (1.15, 0.70)),
         "capital_rs": 150_000.0,
         "max_lots_cap": 3,
         "max_concurrent": 1,
@@ -412,15 +421,15 @@ PROFILE_CONFIGS: Dict[str, dict] = {
         "min_opt_risk_pct": 0.03,
         "max_opt_risk_pct": 0.14,
         "opt_stop_confirm_ticks": 1,
-        "rung03_arm_r": 0.0,
-        "rung03_floor_r": -0.30,
+        "rung03_arm_r": 0.45,
+        "rung03_floor_r": -0.35,
         "rung1_arm_r": 0.80,
         "rung1_floor_r": 0.30,
         "rung2_arm_r": 1.50,
         "rung2_floor_r": 1.15,
         "post_rung2_trail_r": 0.35,
         "rung3_target_r": 2.25,
-        "extra_rungs": ((0.65, 0.25),),
+        "extra_rungs": ((0.65, 0.25), (1.15, 0.70)),
         "capital_rs": 150_000.0,
         "max_lots_cap": 4,
         "max_concurrent": 6,
@@ -525,7 +534,7 @@ SYMBOL_PROFILES: Dict[str, Dict[str, object]] = {
         "rung2_floor_r": 1.15,
         "post_rung2_trail_r": 0.30,
         "rung3_target_r": 0.0,
-        "extra_rungs": ((0.65, 0.25), (2.00, 1.75), (2.50, 2.25)),
+        "extra_rungs": ((0.65, 0.25), (1.15, 0.70)),
     },
     "LT": {
         "rung1_arm_r": 0.90,
@@ -534,7 +543,7 @@ SYMBOL_PROFILES: Dict[str, Dict[str, object]] = {
         "rung2_floor_r": 1.15,
         "post_rung2_trail_r": 0.30,
         "rung3_target_r": 0.0,
-        "extra_rungs": ((0.65, 0.25), (2.00, 1.75), (2.50, 2.25)),
+        "extra_rungs": ((0.65, 0.25), (1.15, 0.70)),
     },
     "RELIANCE": {
         "rung1_arm_r": 0.80,
@@ -543,7 +552,7 @@ SYMBOL_PROFILES: Dict[str, Dict[str, object]] = {
         "rung2_floor_r": 1.10,
         "post_rung2_trail_r": 0.30,
         "rung3_target_r": 2.50,
-        "extra_rungs": ((0.65, 0.25), (2.00, 1.75)),
+        "extra_rungs": ((0.65, 0.25), (1.15, 0.70)),
     },
     "M&M": {
         "rung1_arm_r": 0.80,
@@ -552,7 +561,7 @@ SYMBOL_PROFILES: Dict[str, Dict[str, object]] = {
         "rung2_floor_r": 1.05,
         "post_rung2_trail_r": 0.25,
         "rung3_target_r": 2.05,
-        "extra_rungs": ((0.65, 0.25),),
+        "extra_rungs": ((0.65, 0.25), (1.15, 0.70)),
     },
     "BHARTIARTL": {
         "rung1_arm_r": 0.80,
@@ -561,7 +570,7 @@ SYMBOL_PROFILES: Dict[str, Dict[str, object]] = {
         "rung2_floor_r": 1.00,
         "post_rung2_trail_r": 0.25,
         "rung3_target_r": 2.10,
-        "extra_rungs": ((0.60, 0.25),),
+        "extra_rungs": ((0.60, 0.25), (1.15, 0.70)),
     },
     "INFY": {
         "rung1_arm_r": 0.80,
@@ -570,7 +579,7 @@ SYMBOL_PROFILES: Dict[str, Dict[str, object]] = {
         "rung2_floor_r": 1.05,
         "post_rung2_trail_r": 0.25,
         "rung3_target_r": 1.90,
-        "extra_rungs": ((0.60, 0.28),),
+        "extra_rungs": ((0.60, 0.28), (1.15, 0.70)),
     },
     "HDFCBANK": {
         "rung1_arm_r": 0.75,
@@ -579,7 +588,7 @@ SYMBOL_PROFILES: Dict[str, Dict[str, object]] = {
         "rung2_floor_r": 0.95,
         "post_rung2_trail_r": 0.25,
         "rung3_target_r": 1.80,
-        "extra_rungs": ((0.55, 0.22),),
+        "extra_rungs": ((0.55, 0.22), (1.00, 0.60)),
     },
     "ICICIBANK": {
         "rung1_arm_r": 0.75,
@@ -589,6 +598,33 @@ SYMBOL_PROFILES: Dict[str, Dict[str, object]] = {
         "post_rung2_trail_r": 0.20,
         "rung3_target_r": 1.50,
         "extra_rungs": ((0.55, 0.25),),
+    },
+    "SBIN": {
+        "rung1_arm_r": 0.80,
+        "rung1_floor_r": 0.35,
+        "rung2_arm_r": 1.45,
+        "rung2_floor_r": 1.10,
+        "post_rung2_trail_r": 0.30,
+        "rung3_target_r": 2.25,
+        "extra_rungs": ((0.65, 0.25), (1.15, 0.70)),
+    },
+    "HINDALCO": {
+        "rung1_arm_r": 0.80,
+        "rung1_floor_r": 0.35,
+        "rung2_arm_r": 1.45,
+        "rung2_floor_r": 1.10,
+        "post_rung2_trail_r": 0.30,
+        "rung3_target_r": 2.25,
+        "extra_rungs": ((0.65, 0.25), (1.15, 0.70)),
+    },
+    "BAJFINANCE": {
+        "rung1_arm_r": 0.80,
+        "rung1_floor_r": 0.35,
+        "rung2_arm_r": 1.45,
+        "rung2_floor_r": 1.10,
+        "post_rung2_trail_r": 0.30,
+        "rung3_target_r": 2.50,
+        "extra_rungs": ((0.65, 0.25), (1.15, 0.70)),
     },
 }
 
@@ -699,6 +735,36 @@ MICRO_SYMBOL_PROFILES: Dict[str, Dict[str, object]] = {
         "max_opt_drift_5m_r": 0.50,
         "evap_ratio": 0.40,
         "dead_trade_sec": 180,
+        "max_fee_drag_pct_1r": 12.0,
+        "ofi_profit_lock_arm_r": 0.90,
+        "allowed_micro_setups": _BOTH_MICRO_CARTRIDGES,
+    },
+    "SBIN": {
+        "entry_window": (930, 1430),
+        "min_opt_ofi_z": 0.45,
+        "max_opt_drift_5m_r": 0.50,
+        "evap_ratio": 0.40,
+        "dead_trade_sec": 240,
+        "max_fee_drag_pct_1r": 12.0,
+        "ofi_profit_lock_arm_r": 0.90,
+        "allowed_micro_setups": _BOTH_MICRO_CARTRIDGES,
+    },
+    "HINDALCO": {
+        "entry_window": (930, 1430),
+        "min_opt_ofi_z": 0.45,
+        "max_opt_drift_5m_r": 0.50,
+        "evap_ratio": 0.40,
+        "dead_trade_sec": 240,
+        "max_fee_drag_pct_1r": 12.0,
+        "ofi_profit_lock_arm_r": 0.90,
+        "allowed_micro_setups": _BOTH_MICRO_CARTRIDGES,
+    },
+    "BAJFINANCE": {
+        "entry_window": (930, 1430),
+        "min_opt_ofi_z": 0.45,
+        "max_opt_drift_5m_r": 0.50,
+        "evap_ratio": 0.40,
+        "dead_trade_sec": 240,
         "max_fee_drag_pct_1r": 12.0,
         "ofi_profit_lock_arm_r": 0.90,
         "allowed_micro_setups": _BOTH_MICRO_CARTRIDGES,

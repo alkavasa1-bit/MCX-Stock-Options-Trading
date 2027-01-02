@@ -814,6 +814,48 @@ class ExpansionDaemon:
         with self._state_lock:
             return self._build_dashboard_state_unlocked()
 
+    def _option_positioning_block(
+        self,
+        sym: str,
+        prof: cfg.AssetProfile,
+        ref_px: float,
+        now_ist: datetime,
+    ) -> Optional[Dict[str, Any]]:
+        """Raw CE/PE band positioning for the dashboard's display-only Call/Put
+        tape read. Reads the already-subscribed ATM±3 band — never subscribes,
+        calls REST, or feeds strategy/decisions. None when band/quotes absent.
+        """
+        try:
+            if ref_px <= 0:
+                return None
+            exp = (
+                self.resolver.resolve_aligned_expiry(
+                    sym, prof.min_dte_trading_days, now_ist.date()
+                )
+                if hasattr(self.resolver, "resolve_aligned_expiry")
+                else self.resolver.nearest_valid_expiry(
+                    sym, prof.min_dte_trading_days, now_ist.date()
+                )
+            )
+            if exp is None:
+                return None
+            ce_band = self.resolver.resolve_strike_band(
+                sym, ref_px, m.Side.CE, exp, width=3
+            )
+            pe_band = self.resolver.resolve_strike_band(
+                sym, ref_px, m.Side.PE, exp, width=3
+            )
+            if not ce_band and not pe_band:
+                return None
+            block = self.md.option_positioning_snapshot(
+                ce_band, pe_band, ref_px, now=now_ist
+            )
+            block["expiry"] = exp.isoformat()
+            return block
+        except Exception as exc:  # UI telemetry must never break the state build
+            log.debug("option positioning block failed for %s: %s", sym, exc)
+            return None
+
     def _compute_gate_proximity(
         self,
         prof: cfg.AssetProfile,
@@ -1204,6 +1246,13 @@ class ExpansionDaemon:
                     if market_closed
                     else self.md.price_ago(ukey, 300.0, now=now_ist)
                 )
+                p_15m = (
+                    None
+                    if market_closed
+                    else self.md.price_ago(
+                        ukey, 900.0, now=now_ist, max_tolerance_sec=180.0
+                    )
+                )
                 mom_1m_pct = (
                     round(((ltp - p_1m) / p_1m) * 100.0, 2)
                     if (p_1m is not None and p_1m > 0 and ltp > 0)
@@ -1212,6 +1261,11 @@ class ExpansionDaemon:
                 mom_5m_pct = (
                     round(((ltp - p_5m) / p_5m) * 100.0, 2)
                     if (p_5m is not None and p_5m > 0 and ltp > 0)
+                    else None
+                )
+                mom_15m_pct = (
+                    round(((ltp - p_15m) / p_15m) * 100.0, 2)
+                    if (p_15m is not None and p_15m > 0 and ltp > 0)
                     else None
                 )
                 spread_bps = (
@@ -1271,6 +1325,24 @@ class ExpansionDaemon:
                     rt_bias = "SELL_FLOW"
                 else:
                     rt_bias = "MIXED"
+                ex_open = (not market_closed) and clock.is_exchange_market_open(
+                    prof.exchange,
+                    now_ist,
+                    is_holiday=self.resolver.is_exchange_holiday(
+                        now_ist.date(), prof.exchange
+                    ),
+                    session_window=self._effective_session_window(
+                        now_ist.date(), prof.exchange
+                    ),
+                )
+                opt_ref_px = ltp if ltp > 0 else (
+                    snap.last_bar.close if snap.last_bar else 0.0
+                )
+                opt_pos = (
+                    self._option_positioning_block(sym, prof, opt_ref_px, now_ist)
+                    if ex_open
+                    else None
+                )
                 gate_prox, status_priority = self._compute_gate_proximity(
                     prof,
                     sym,
@@ -1313,6 +1385,8 @@ class ExpansionDaemon:
                     "tick_age_s": tick_age_s,
                     "mom_1m_pct": mom_1m_pct,
                     "mom_5m_pct": mom_5m_pct,
+                    "mom_15m_pct": mom_15m_pct,
+                    "exchange_open": ex_open,
                     "rt_bias": rt_bias,
                     "rt_score": rt_score,
                     "oi_delta_5m": None
@@ -1332,6 +1406,7 @@ class ExpansionDaemon:
                     "gate_proximity": gate_prox,
                     "status_priority": status_priority,
                     "is_armed": bool(gate_prox.startswith("Ready")),
+                    "opt_pos": opt_pos,
                 }
                 radar.append(row)
                 if prof_key in ("CRUDEOIL", "NATGASMINI"):
@@ -1465,14 +1540,13 @@ class ExpansionDaemon:
                 )
 
         if os.environ.get("XPC_SERVICE_NAME") == "com.titanium.mcx.paper":
-            old_pid = os.getpid()
-            kick_cmd = (
-                f"for _ in $(seq 1 40); do kill -0 {old_pid} 2>/dev/null || break; "
-                "sleep 0.2; done; "
-                'sleep 0.4; launchctl kickstart -k "gui/$(id '
-                '-u)/com.titanium.mcx.paper"'
+            # KeepAlive=true in com.titanium.mcx.paper.plist already respawns
+            # daemon.py immediately on clean exit; spawning `launchctl kickstart
+            # -k` races the respawn, SIGTERMs the new process, and trips
+            # ThrottleInterval=10.
+            log.info(
+                "LaunchAgent com.titanium.mcx.paper KeepAlive will respawn after clean exit."
             )
-            spawn_detached_process(["/bin/bash", "-c", kick_cmd])
         if self._loop is not None and not self._loop.is_closed():
             self._loop.call_soon_threadsafe(self._stop_event.set)
         else:

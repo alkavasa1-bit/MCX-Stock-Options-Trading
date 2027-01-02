@@ -59,6 +59,472 @@ def compute_trade_giveback(
     }
 
 
+# ---------------------------------------------------------------------------
+# Display-only Call/Put positioning & movement reads for the Live Instrument Tape.
+# Pure view math over the daemon's observed CE/PE band & radar aggregates — never
+# imported by strategy/execution and never written to trades/decisions.
+# ---------------------------------------------------------------------------
+
+OPT_INTRA_PREM_STRONG_PP = 4.0
+OPT_INTRA_PREM_WEAK_PP = 1.5
+OPT_DAY_PREM_WEAK_PP = 2.0
+OPT_OI_RATE_DEADBAND = 0.005
+OPT_QUAD_PREM_DEADBAND = 0.5
+OPT_PCR_SHIFT = 0.03
+OPT_STALE_QUOTE_SEC = 180.0
+OPT_U_DIR_DEADBAND_PCT = 0.05
+
+_OI_REGIME_SHORT = {
+    "LONG_BUILDUP": ("Long Bld", "pos"),
+    "SHORT_COVERING": ("Short Cov", "pos"),
+    "SHORT_BUILDUP": ("Short Bld", "neg"),
+    "LONG_UNWINDING": ("Long Unw", "neg"),
+}
+
+_RT_BIAS_SHORT = {
+    "BUY_FLOW": ("Buy Flow", "pos"),
+    "SELL_FLOW": ("Sell Flow", "neg"),
+    "MIXED": ("Mixed Flow", "neu"),
+}
+
+
+def _opt_num(v: Any) -> Optional[float]:
+    """Float coercion that preserves None (never fabricates a 0.0 metric)."""
+    if v is None:
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def fmt_compact_int(v: Optional[float], signed: bool = False) -> str:
+    """Compact OI/delta formatter: 12,400 -> 12.4K (optional explicit sign)."""
+    n = int(round(_opt_num(v) or 0.0))
+    if n == 0:
+        return "0"
+    sign = "-" if n < 0 else ("+" if signed else "")
+    n = abs(n)
+    if n >= 1_000_000:
+        return f"{sign}{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{sign}{n / 1_000:.1f}K"
+    return f"{sign}{n}"
+
+
+def _fmt_age_short(sec: float) -> str:
+    s = max(0, int(round(sec)))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+
+
+def _classify_option_quadrant(
+    side: str,
+    oi_delta: Optional[float],
+    oi_base: Optional[float],
+    prem_chg: Optional[float],
+) -> Tuple[int, Optional[str], Optional[float]]:
+    """Option price × OI 4-quadrant classifier (+1 Call favored, -1 Put favored).
+
+    CE: OI↑ + prem↑ = buying (+1), OI↑ + prem↓ = writing (-1),
+        OI↓ + prem↑ = covering (+1), OI↓ + prem↓ = unwinding (-1).
+    PE: exact mirror (OI↑ + prem↑ = put buying (-1), OI↑ + prem↓ = put writing (+1),
+        OI↓ + prem↑ = put covering (-1), OI↓ + prem↓ = put unwinding (+1)).
+    """
+    if oi_delta is None or oi_base is None or oi_base <= 0.0 or prem_chg is None:
+        return 0, None, None
+    oi_rate = float(oi_delta) / float(oi_base)
+    if abs(oi_rate) < OPT_OI_RATE_DEADBAND or abs(float(prem_chg)) < OPT_QUAD_PREM_DEADBAND:
+        return 0, None, oi_rate
+    bullish_move = float(prem_chg) > 0.0
+    if float(oi_delta) > 0 and float(prem_chg) > 0:
+        kind = "Long"
+    elif float(oi_delta) > 0 and float(prem_chg) < 0:
+        kind = "Write"
+    elif float(oi_delta) < 0 and float(prem_chg) > 0:
+        kind = "Cover"
+    else:
+        kind = "Unwind"
+    score = 1 if bullish_move else -1
+    if side == "PE":
+        score = -score
+    return score, f"{side} {kind}", oi_rate
+
+
+def build_option_positioning_read(
+    raw: Optional[Dict[str, Any]],
+    *,
+    underlying: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Option-aware, intraday-first Call/Put tape read (strictly display-only).
+
+    Score range [-5, +5] (+ = Call favored, - = Put favored):
+      1) Intraday 15m/5m CE vs PE premium shift (±2; Day% fallback capped at ±1).
+      2) Option Price × OI 4-quadrant on CE & PE sides (±1 each; matched OI base).
+      3) 15m PCR shift confirmed by price direction (±1; divergences score 0).
+    Missing/closed/stale inputs stay explicit — never fabricated or zero-filled.
+    """
+    u = underlying if isinstance(underlying, dict) else {}
+    ex_label = str(u.get("exchange") or "").replace("_FO", "").replace("_EQ", "") or "Market"
+    ex_open = u.get("exchange_open")
+    if ex_open is False:
+        return {
+            "ready": False,
+            "state": "closed",
+            "verdict_s": "CLOSED",
+            "score_s": "",
+            "tone": "",
+            "reason_s": f"{ex_label} session closed",
+            "day_s": "",
+            "title_s": f"Display-only Call/Put Read: {ex_label} session is currently closed.",
+        }
+
+    warming: Dict[str, Any] = {
+        "ready": False,
+        "state": "warming",
+        "verdict_s": "WARMING",
+        "score_s": "",
+        "tone": "",
+        "reason_s": "CE/PE band warming up",
+        "day_s": "",
+        "title_s": "No live CE/PE premium/OI data yet for this symbol's ATM band.",
+    }
+    if not isinstance(raw, dict):
+        return warming
+
+    ce_day = _opt_num(raw.get("ce_prem_chg"))
+    pe_day = _opt_num(raw.get("pe_prem_chg"))
+    ce_p5 = _opt_num(raw.get("ce_prem_chg_5m"))
+    pe_p5 = _opt_num(raw.get("pe_prem_chg_5m"))
+    ce_p15 = _opt_num(raw.get("ce_prem_chg_15m"))
+    pe_p15 = _opt_num(raw.get("pe_prem_chg_15m"))
+
+    has_day_prem = ce_day is not None and pe_day is not None
+    day_s = f"Day CE {ce_day:+.1f}% / PE {pe_day:+.1f}%" if has_day_prem else ""
+
+    q_age = _opt_num(raw.get("latest_quote_age_s"))
+    if q_age is not None and q_age > OPT_STALE_QUOTE_SEC:
+        age_lbl = _fmt_age_short(q_age)
+        stale_title = f"Option quotes are stale (freshest tick {age_lbl} ago)."
+        if day_s:
+            stale_title += f" Last observed {day_s}."
+        return {
+            "ready": False,
+            "state": "stale",
+            "verdict_s": "STALE",
+            "score_s": "",
+            "tone": "warn",
+            "reason_s": f"Quotes stale ({age_lbl})",
+            "day_s": day_s,
+            "title_s": stale_title,
+        }
+
+    if ce_p15 is not None and pe_p15 is not None:
+        prem_win: Optional[str] = "15m"
+        ce_pi, pe_pi = float(ce_p15), float(pe_p15)
+    elif ce_p5 is not None and pe_p5 is not None:
+        prem_win = "5m"
+        ce_pi, pe_pi = float(ce_p5), float(pe_p5)
+    else:
+        prem_win = None
+        ce_pi = pe_pi = None
+
+    ce_oi = _opt_num(raw.get("ce_oi")) or 0.0
+    pe_oi = _opt_num(raw.get("pe_oi")) or 0.0
+    ce_d5 = _opt_num(raw.get("ce_oi_d5"))
+    pe_d5 = _opt_num(raw.get("pe_oi_d5"))
+    ce_d15 = _opt_num(raw.get("ce_oi_d15"))
+    pe_d15 = _opt_num(raw.get("pe_oi_d15"))
+    pcr = _opt_num(raw.get("pcr"))
+    pcr_d = _opt_num(raw.get("pcr_delta_15m"))
+
+    if ce_d15 is not None or pe_d15 is not None:
+        oi_win = "15m"
+        ce_d, pe_d = ce_d15, pe_d15
+        ce_base = _opt_num(raw.get("ce_oi_d15_base")) or (ce_oi if ce_oi > 0 else None)
+        pe_base = _opt_num(raw.get("pe_oi_d15_base")) or (pe_oi if pe_oi > 0 else None)
+        ce_q_prem = ce_p15 if ce_p15 is not None else (ce_p5 if ce_p5 is not None else ce_day)
+        pe_q_prem = pe_p15 if pe_p15 is not None else (pe_p5 if pe_p5 is not None else pe_day)
+        ce_q_prem_src = "15m" if ce_p15 is not None else ("5m" if ce_p5 is not None else "day")
+        pe_q_prem_src = "15m" if pe_p15 is not None else ("5m" if pe_p5 is not None else "day")
+    else:
+        oi_win = "5m"
+        ce_d, pe_d = ce_d5, pe_d5
+        ce_base = _opt_num(raw.get("ce_oi_d5_base")) or (ce_oi if ce_oi > 0 else None)
+        pe_base = _opt_num(raw.get("pe_oi_d5_base")) or (pe_oi if pe_oi > 0 else None)
+        ce_q_prem = ce_p5 if ce_p5 is not None else ce_day
+        pe_q_prem = pe_p5 if pe_p5 is not None else pe_day
+        ce_q_prem_src = "5m" if ce_p5 is not None else "day"
+        pe_q_prem_src = "5m" if pe_p5 is not None else "day"
+
+    has_oi_any = (ce_d is not None and ce_base is not None and ce_base > 0) or (
+        pe_d is not None and pe_base is not None and pe_base > 0
+    )
+    has_pcr = pcr is not None
+
+    if not (prem_win is not None or has_day_prem or has_oi_any or has_pcr):
+        return warming
+
+    score = 0
+    reason_parts: List[str] = []
+    detail_parts: List[str] = []
+
+    # 1) Intraday CE vs PE premium shift (max ±2; Day% fallback capped at ±1)
+    prem_diff: Optional[float] = None
+    if prem_win is not None and ce_pi is not None and pe_pi is not None:
+        prem_diff = ce_pi - pe_pi
+        if prem_diff >= OPT_INTRA_PREM_STRONG_PP:
+            prem_score = 2
+        elif prem_diff >= OPT_INTRA_PREM_WEAK_PP:
+            prem_score = 1
+        elif prem_diff <= -OPT_INTRA_PREM_STRONG_PP:
+            prem_score = -2
+        elif prem_diff <= -OPT_INTRA_PREM_WEAK_PP:
+            prem_score = -1
+        else:
+            prem_score = 0
+        score += prem_score
+        reason_parts.append(f"{prem_win} CE {ce_pi:+.1f}% / PE {pe_pi:+.1f}%")
+        detail_parts.append(
+            f"{prem_win} prem diff {prem_diff:+.2f}pp -> {prem_score:+d} "
+            f"(CE {ce_pi:+.2f}%, PE {pe_pi:+.2f}%)"
+        )
+        if has_day_prem:
+            detail_parts.append(f"Day vs prev close: {day_s}")
+    elif has_day_prem and ce_day is not None and pe_day is not None:
+        day_diff = ce_day - pe_day
+        if day_diff >= OPT_DAY_PREM_WEAK_PP:
+            prem_score = 1
+        elif day_diff <= -OPT_DAY_PREM_WEAK_PP:
+            prem_score = -1
+        else:
+            prem_score = 0
+        score += prem_score
+        reason_parts.append("Intraday warming")
+        detail_parts.append(
+            f"Day-only fallback (capped ±1): diff {day_diff:+.2f}pp -> {prem_score:+d} ({day_s})"
+        )
+
+    # 2) Option Price × OI 4-quadrant on CE & PE sides (±1 each, matched OI base)
+    ce_qs, ce_qlbl, ce_rate = _classify_option_quadrant("CE", ce_d, ce_base, ce_q_prem)
+    pe_qs, pe_qlbl, pe_rate = _classify_option_quadrant("PE", pe_d, pe_base, pe_q_prem)
+    score += ce_qs + pe_qs
+    quad_tags = [lbl for lbl in (ce_qlbl, pe_qlbl) if lbl]
+    if quad_tags:
+        reason_parts.append(" · ".join(quad_tags))
+    if ce_d is not None and ce_base is not None and ce_base > 0:
+        detail_parts.append(
+            f"CE ΔOI{oi_win} {ce_d:+,.0f} ({(ce_rate or 0.0) * 100:+.2f}% of {ce_base:,.0f}) "
+            f"vs {ce_q_prem_src} prem -> {ce_qlbl or 'flat'} ({ce_qs:+d})"
+        )
+    if pe_d is not None and pe_base is not None and pe_base > 0:
+        detail_parts.append(
+            f"PE ΔOI{oi_win} {pe_d:+,.0f} ({(pe_rate or 0.0) * 100:+.2f}% of {pe_base:,.0f}) "
+            f"vs {pe_q_prem_src} prem -> {pe_qlbl or 'flat'} ({pe_qs:+d})"
+        )
+
+    # 3) PCR shift interpreted with underlying/intraday premium direction (±1)
+    u_m15 = _opt_num(u.get("mom_15m_pct"))
+    u_m5 = _opt_num(u.get("mom_5m_pct"))
+    if u_m15 is not None and abs(u_m15) >= OPT_U_DIR_DEADBAND_PCT:
+        dir_sign = 1 if u_m15 > 0 else -1
+        dir_src = f"u15m {u_m15:+.2f}%"
+    elif u_m5 is not None and abs(u_m5) >= OPT_U_DIR_DEADBAND_PCT:
+        dir_sign = 1 if u_m5 > 0 else -1
+        dir_src = f"u5m {u_m5:+.2f}%"
+    elif prem_diff is not None and abs(prem_diff) >= OPT_INTRA_PREM_WEAK_PP:
+        dir_sign = 1 if prem_diff > 0 else -1
+        dir_src = f"prem {prem_diff:+.1f}pp"
+    else:
+        dir_sign = 0
+        dir_src = "flat"
+
+    pcr_scored = False
+    if has_pcr and pcr is not None:
+        if pcr_d is not None:
+            if pcr_d >= OPT_PCR_SHIFT and dir_sign > 0:
+                pcr_score = 1
+                pcr_tag = "PCR↑ conf"
+                pcr_scored = True
+            elif pcr_d <= -OPT_PCR_SHIFT and dir_sign < 0:
+                pcr_score = -1
+                pcr_tag = "PCR↓ conf"
+                pcr_scored = True
+            elif abs(pcr_d) >= OPT_PCR_SHIFT and dir_sign != 0:
+                pcr_score = 0
+                pcr_tag = "PCR div"
+            else:
+                pcr_score = 0
+                pcr_tag = ""
+            score += pcr_score
+            short_pcr = f"PCR {pcr:.2f} (Δ{pcr_d:+.2f}" + (f" {pcr_tag}" if pcr_tag else "") + ")"
+            reason_parts.append(short_pcr)
+            detail_parts.append(
+                f"PCR {pcr:.3f}, Δ15m {pcr_d:+.4f} vs {dir_src} -> {pcr_tag or 'neutral'} ({pcr_score:+d})"
+            )
+        else:
+            reason_parts.append(f"PCR {pcr:.2f}")
+            detail_parts.append(f"PCR {pcr:.3f} (15m shift warming) -> 0")
+
+    has_live_intra = (prem_win is not None) or (
+        ce_qlbl is not None and ce_q_prem_src != "day"
+    ) or (pe_qlbl is not None and pe_q_prem_src != "day")
+    scored_groups = (
+        int(prem_win is not None or has_day_prem)
+        + int(ce_qlbl is not None)
+        + int(pe_qlbl is not None)
+        + int(pcr_scored)
+    )
+    if score >= 3 and scored_groups >= 2 and has_live_intra:
+        verdict, tone = "CALL FAVORED", "pos"
+    elif score >= 1:
+        verdict, tone = "CALL LEAN", "pos"
+    elif score <= -3 and scored_groups >= 2 and has_live_intra:
+        verdict, tone = "PUT FAVORED", "neg"
+    elif score <= -1:
+        verdict, tone = "PUT LEAN", "neg"
+    else:
+        verdict, tone = "BALANCED", "neu"
+
+    ce_s = _opt_num(raw.get("ce_atm_strike"))
+    pe_s = _opt_num(raw.get("pe_atm_strike"))
+    strike_note = ""
+    if ce_s is not None and pe_s is not None:
+        strike_note = (
+            f"ATM {ce_s:g}" if ce_s == pe_s else f"CE {ce_s:g} / PE {pe_s:g}"
+        )
+    if q_age is not None:
+        detail_parts.append(f"quote age {_fmt_age_short(q_age)}")
+    if strike_note:
+        detail_parts.append(strike_note)
+
+    title = (
+        "Display-only option-aware Call/Put positioning read (intraday shift primary, "
+        "price×OI quadrants, direction-paired PCR). Not used by strategy or decisions. "
+        + " | ".join(detail_parts)
+        + f" | total score {score:+d} (intraday ±2, CE/PE quad ±1 each, PCR ±1)."
+    )
+    return {
+        "ready": True,
+        "state": "live",
+        "verdict_s": verdict,
+        "score_s": f"{score:+d}",
+        "tone": tone,
+        "reason_s": " · ".join(reason_parts),
+        "day_s": day_s,
+        "title_s": title,
+    }
+
+
+def build_tape_movement_read(
+    row: Optional[Dict[str, Any]],
+    *,
+    exchange_open: bool = True,
+) -> Dict[str, Any]:
+    """Formats already-computed daemon radar movement/flow fields for the
+    Live Instrument Tape (display-only; zero fabrication).
+    """
+    if not exchange_open or not isinstance(row, dict):
+        return {
+            "ready": False,
+            "mom_s": "—",
+            "mom_sign": 0,
+            "meta_s": "",
+            "sub_s": "Session closed" if not exchange_open else "",
+            "sub_tone": "",
+            "title_s": "Exchange session is currently closed.",
+        }
+
+    m1 = _opt_num(row.get("mom_1m_pct"))
+    m5 = _opt_num(row.get("mom_5m_pct"))
+    m15 = _opt_num(row.get("mom_15m_pct"))
+    rng = _opt_num(row.get("day_range_pos"))
+    rs = _opt_num(row.get("rs_vs_nifty_pct"))
+    vwap_atr = _opt_num(row.get("vwap_dist_atr"))
+    vol_r = _opt_num(row.get("vol_ratio"))
+    ofi_ready = bool(row.get("ofi_ready"))
+    ofi_z = _opt_num(row.get("ofi_z"))
+    rt_bias = str(row.get("rt_bias") or "").upper()
+    oi_reg = str(row.get("oi_regime") or "").upper()
+    fut_oi_d15 = _opt_num(row.get("fut_oi_delta_15m"))
+    tick_age = _opt_num(row.get("tick_age_s"))
+
+    if m5 is not None:
+        mom_s = f"5m {m5:+.2f}%"
+        mom_sign = num_sign(m5, 0.01)
+    elif m1 is not None:
+        mom_s = f"1m {m1:+.2f}%"
+        mom_sign = num_sign(m1, 0.01)
+    else:
+        mom_s = "5m —"
+        mom_sign = 0
+
+    meta_parts: List[str] = []
+    if rng is not None:
+        meta_parts.append(f"R{rng:.0f}%")
+    if rs is not None and str(row.get("exchange") or "") == "NSE_FO":
+        meta_parts.append(f"RS {rs:+.2f}%")
+
+    sub_parts: List[str] = []
+    sub_tone = ""
+    if oi_reg in _OI_REGIME_SHORT:
+        lbl, tone = _OI_REGIME_SHORT[oi_reg]
+        sub_parts.append(lbl)
+        sub_tone = tone
+    if rt_bias in _RT_BIAS_SHORT:
+        flbl, ftone = _RT_BIAS_SHORT[rt_bias]
+        sub_parts.append(flbl)
+        if not sub_tone and ftone in ("pos", "neg"):
+            sub_tone = ftone
+    if ofi_ready and ofi_z is not None:
+        sub_parts.append(f"OFI {ofi_z:+.2f}")
+
+    tip_parts: List[str] = []
+    if m1 is not None:
+        tip_parts.append(f"1m {m1:+.2f}%")
+    if m5 is not None:
+        tip_parts.append(f"5m {m5:+.2f}%")
+    if m15 is not None:
+        tip_parts.append(f"15m {m15:+.2f}%")
+    if vwap_atr is not None:
+        tip_parts.append(f"VWAP {vwap_atr:+.2f} ATR")
+    if rng is not None:
+        tip_parts.append(f"Day range {rng:.0f}%")
+    if vol_r is not None:
+        tip_parts.append(f"Vol {vol_r:.2f}x")
+    if rs is not None and str(row.get("exchange") or "") == "NSE_FO":
+        tip_parts.append(f"RS vs Nifty {rs:+.2f}%")
+    if fut_oi_d15 is not None:
+        tip_parts.append(f"Fut ΔOI15m {fmt_compact_int(fut_oi_d15, True)}")
+    if oi_reg:
+        tip_parts.append(f"Fut OI {oi_reg}")
+    if rt_bias:
+        tip_parts.append(f"Flow {rt_bias}")
+    if ofi_ready and ofi_z is not None:
+        tip_parts.append(f"OFI-Z {ofi_z:+.2f}")
+    if tick_age is not None:
+        tip_parts.append(f"tick age {_fmt_age_short(tick_age)}")
+
+    title = (
+        "Display-only movement & flow context. " + " · ".join(tip_parts)
+        if tip_parts
+        else "Display-only movement & flow context warming up."
+    )
+    return {
+        "ready": bool(meta_parts or sub_parts or m5 is not None or m1 is not None),
+        "mom_s": mom_s,
+        "mom_sign": mom_sign,
+        "meta_s": " · ".join(meta_parts),
+        "sub_s": " · ".join(sub_parts) if sub_parts else "Warming up",
+        "sub_tone": sub_tone,
+        "title_s": title,
+    }
+
+
 def compute_max_dd_pcts(
     max_dd_inr: float,
     daily_loss_cap_rs: Optional[float] = None,

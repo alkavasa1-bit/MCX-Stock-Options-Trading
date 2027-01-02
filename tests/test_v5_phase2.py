@@ -140,7 +140,7 @@ class TestSymbolAndMicroProfiles(unittest.TestCase):
 
         # All 10 instruments resolve and shadow BOTH cartridges unbiased
         all_syms = ("CRUDEOIL", "NATGASMINI") + tuple(cfg.STOCK_UNIVERSE)
-        self.assertEqual(len(all_syms), 10)
+        self.assertEqual(len(all_syms), 13)
         for sym in all_syms:
             mp = cfg.get_micro_profile(sym)
             self.assertEqual(

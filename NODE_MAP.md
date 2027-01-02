@@ -1,7 +1,7 @@
 # MCX & Stock Options Trading — Architecture, Governance & Node Map
-Updated: 2026-12-30 IST | Active Python modules: 34 production (`+feed/tick_recorder.py`, `+strategy/micro_engine.py`, `+shadow/phase3_evaluator.py`) + 4 test suites (54 tests) | Strategy: `v4.9` (`cp_20261230_v49_fix_adx`, paper data-collection mode; 8 shadow variants + V5.1 frozen micro shadow & Phase 3 gate) | Frontend assets: 3 (`mcx_dashboard.html`, `mcx_dashboard.css`, `mcx_dashboard.js`) + 2 bundled Inter fonts | Protobuf: official `feed/MarketDataFeedV3.proto` → `feed/MarketDataFeed_pb2.py`
+Updated: 2027-01-01 IST | Active Python modules: 34 production (`+feed/tick_recorder.py`, `+strategy/micro_engine.py`, `+shadow/phase3_evaluator.py`) + 4 test suites (65 tests) | Strategy: `v4.9` (`cp_20261230_v49_fix_adx`, paper data-collection mode; 8 shadow variants + V5.1 frozen micro shadow & Phase 3 gate) | Frontend assets: 3 (`mcx_dashboard.html`, `mcx_dashboard.css`, `mcx_dashboard.js`) + 2 bundled Inter fonts | Protobuf: official `feed/MarketDataFeedV3.proto` → `feed/MarketDataFeed_pb2.py`
 
-> **Single Authoritative Architecture & Dependency Reference:** Read this file first before editing any module, constant, schema, route, or ops script. `AGENTS.md` is a lightweight entrypoint that points here — keep all governance rules, data flows, and cross-file blast-radius contracts unified in this file (do not create a duplicate `ARCHITECTURE.md` or `Architecture_Overview.md`).
+> **Single Authoritative Architecture & Dependency Reference (On-Demand):** Open directly by path when checking cross-file blast radius, schemas, or ops contracts (do not preload on startup; excluded from `.rgignore` to avoid duplicate symbol hits). `AGENTS.md` is the always-loaded entrypoint — keep all governance rules, data flows, and blast-radius contracts unified here (do not create a duplicate `ARCHITECTURE.md` or `Architecture_Overview.md`).
 
 ---
 
@@ -117,12 +117,14 @@ Whenever you edit a file on the left, **always check and update all correlated f
 - **`dashboard/static/mcx_dashboard.css`** — dark obsidian styling (zero charts/SVG/canvas, bundled Inter font, tabular numerals)
 - **`dashboard/static/mcx_dashboard.js`** — pure Dumb-Glass renderer consuming `/api/state`, `/api/stream`, `/api/forensics`, `/api/v5_micro_shadow`, `/api/instrument_lab`, `/api/trade/<trade_id>`, `/api/logs`, and CSRF-protected controls (`/api/restart`, `/api/lane/pause`, `/api/position/flatten`, `/api/positions/flatten_all`, `/api/instrument_lab/apply`) + health-polled Restart + Agent Change Spec copy-paste builder
 - **`dashboard/static/fonts/Inter-Regular.woff2` & `Inter-Medium.woff2`** — offline local font assets
+- **`ops/code_index.py`** — zero-dependency Python/JS AST section-index CLI (`Lstart-Lend` + token estimates)
 - **`ops/com.titanium.mcx.paper.plist`** — LaunchAgent definition (`com.titanium.mcx.paper`)
 - **`ops/install_launchagent.sh`** — validates & bootstraps LaunchAgent
 - **`ops/start_detached.sh`** — detached POSIX fallback launcher / LaunchAgent kickstarter
 
 ### Repo Docs & Ignore Shield (Gemini-only Setup)
-- **`AGENTS.md`** — concise agent entrypoint referencing `NODE_MAP.md` and core desk rules
-- **`NODE_MAP.md`** — single authoritative architecture, blast-radius, and inventory reference (Obsidian `Architecture_Overview.md` purged)
+- **`AGENTS.md`** — always-loaded agent operating rules, `code_index.py` navigation, verification commands, and safety boundaries
+- **`NODE_MAP.md`** — on-demand authoritative architecture, blast-radius, and inventory reference (Obsidian `Architecture_Overview.md` purged)
 - **`.gitignore`** — excludes secrets, venvs, caches, runtime data/logs, lock/audit clutter
-- **`.rgignore` / `.geminiignore`** — identical AI/ripgrep search shields mirroring runtime ignores plus tracked non-backend noise (`dashboard/static/fonts/`, `*.woff2`, `mcx_dashboard.js`, `mcx_dashboard.css`, `mcx_dashboard.html`, `feed/MarketDataFeed_pb2.py`, `requirements.lock`, `uv.lock`)
+- **`.geminiignore`** — AI indexing shield excluding venvs, caches, secrets, runtime data/logs, backups, audits, lockfiles, plists, fonts, large static UI assets, and generated protobuf
+- **`.rgignore`** — self-contained ripgrep shield mirroring `.geminiignore` plus `NODE_MAP.md` (prevents duplicate symbol hits)

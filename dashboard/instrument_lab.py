@@ -149,9 +149,27 @@ def _build_canonical_config_snapshot() -> Dict[str, Any]:
 
     paused_set = {str(s).upper() for s in getattr(cfg, "PAUSED_SYMBOLS", ())}
     sym_wins = getattr(cfg, "SYMBOL_ENTRY_WINDOWS", {}) or {}
+    sym_profs = getattr(cfg, "SYMBOL_PROFILES", {}) or {}
     for sym, prof_key, _ in _all_instruments():
         _, active, blocked = _symbol_allowed_setups(sym, prof_key)
         win = sym_wins.get(sym)
+        raw_ov = sym_profs.get(sym) if isinstance(sym_profs.get(sym), dict) else {}
+        norm_ov: Dict[str, Any] = {}
+        for ok, ov in sorted(raw_ov.items()):
+            if ok == "extra_rungs" and isinstance(ov, (tuple, list)):
+                norm_ov[ok] = [
+                    [round(float(pair[0]), 3), round(float(pair[1]), 3)]
+                    for pair in ov
+                    if isinstance(pair, (tuple, list)) and len(pair) == 2
+                ]
+            elif isinstance(ov, bool):
+                norm_ov[ok] = ov
+            elif isinstance(ov, (int, float)):
+                norm_ov[ok] = round(float(ov), 4)
+            elif isinstance(ov, (tuple, list)):
+                norm_ov[ok] = [round(float(x), 4) if isinstance(x, (int, float)) and not isinstance(x, bool) else x for x in ov]
+            else:
+                norm_ov[ok] = ov
         symbols_cfg[sym] = {
             "profile": prof_key,
             "lots": int(lots_map.get(sym, 1)),
@@ -159,6 +177,7 @@ def _build_canonical_config_snapshot() -> Dict[str, Any]:
             "entry_window": [int(win[0]), int(win[1])] if win and len(win) == 2 else None,
             "active_setups": sorted(active),
             "blocked_setups": sorted(blocked),
+            "profile_overrides": norm_ov,
         }
 
     return {
@@ -167,7 +186,7 @@ def _build_canonical_config_snapshot() -> Dict[str, Any]:
         "global_caps": {
             "max_entry_er_13": round(float(getattr(cfg, "MAX_ENTRY_ER_13", 0.40)), 3),
             "max_entry_adx_exhausted": round(float(getattr(cfg, "MAX_ENTRY_ADX_EXHAUSTED", 25.0)), 1),
-            "max_entry_opt_drift_5m_r": round(float(getattr(cfg, "MAX_ENTRY_OPT_DRIFT_5M_R", 0.35)), 3),
+            "max_entry_opt_drift_5m_r": round(float(getattr(cfg, "MAX_ENTRY_OPT_DRIFT_5M_R", 0.50)), 3),
         },
         "profiles": profiles_cfg,
         "symbols": symbols_cfg,
@@ -249,6 +268,20 @@ def _diff_snapshots(
                 }
             )
             affected.add(sym)
+        prev_ov = ps.get("profile_overrides") or {}
+        cur_ov = cs.get("profile_overrides") or {}
+        for ok in sorted(set(prev_ov) | set(cur_ov)):
+            if prev_ov.get(ok) != cur_ov.get(ok):
+                diffs.append(
+                    {
+                        "scope": sym,
+                        "key": f"SYMBOL_PROFILES[{sym}].{ok}",
+                        "old": prev_ov.get(ok),
+                        "new": cur_ov.get(ok),
+                        "summary": f"{ok}: {prev_ov.get(ok)} → {cur_ov.get(ok)}",
+                    }
+                )
+                affected.add(sym)
 
     prev_profs = prev.get("profiles") or {}
     cur_profs = cur.get("profiles") or {}
@@ -518,7 +551,11 @@ def _build_filter_analysis(
     active_filters: Dict[str, str],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Returns (per_filter_rows, mix_match_combos, redundant_pairs)."""
-    lane_ghosts = [g for g in raw_ghosts if str(g.get("lane") or "").upper() == lane]
+    lane_ghosts = [
+        g for g in raw_ghosts
+        if str(g.get("lane") or "").upper() == lane
+        and str(g.get("exit_mark_source") or "").upper() != "STALE_LAST_KNOWN"
+    ]
     sym_ghosts = [g for g in lane_ghosts if str(g.get("symbol") or "").upper() == sym]
 
     by_f_lane: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -995,7 +1032,7 @@ def build_instrument_lab_payload(
     )
     ladder_rungs.append((float(prof.rung2_arm_r), r2_lbl))
     for pair in (getattr(prof, "extra_rungs", ()) or ()):
-        ladder_rungs.append((float(pair[0]), f"R{float(pair[0]):g}({float(pair[0]):.2f}R)"))
+        ladder_rungs.append((float(pair[0]), f"Lock({float(pair[0]):.2f}R→{float(pair[1]):.2f}R)"))
     ladder_rungs.sort(key=lambda x: x[0])
     active_config = {
         "symbol": sel_sym,

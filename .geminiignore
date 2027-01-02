@@ -1,16 +1,28 @@
-# Search / Gemini AI indexing ignore shield
+# Gemini AI indexing ignore shield
 .git/
 .venv*
 venv*
 *_env/
+node_modules/
 __pycache__/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
-.coverage
+.hypothesis/
+.ty_cache/
+.biome/
+biome-logs/
+.coverage*
 htmlcov/
+coverage.xml
 *.py[cod]
 *$py.class
+
+# Secrets
+.env
+.env.*
+*.key
+*.pem
 
 # Runtime data, caches, logs & backups
 cache/
@@ -22,8 +34,6 @@ logs/
 _backups/
 audit_tmp/
 .daemon.lock
-.env
-.env.*
 .DS_Store
 *.log
 *.db
@@ -31,18 +41,25 @@ audit_tmp/
 *.parquet
 *.pkl
 *.json.gz
-*.jsonl
+*.jsonl*
 *.csv
 *.zip
 *.gz
 *.xml
-CODEBASE_AUDIT_*.md
+*.bak*
+*.tmp*
+
+# Historical audits, lockfiles, OS/daemon boilerplate & binary assets
+*AUDIT*.md
+Audit_*.md
 requirements.lock
 uv.lock
-
-# Static assets & generated protobuf (tracked in git; open explicitly when needed)
+package-lock.json
+*.plist
 dashboard/static/fonts/
-*.woff2
+*.woff*
+
+# Large static UI & generated protobuf (tracked in git; open/index explicitly when needed)
 dashboard/static/mcx_dashboard.js
 dashboard/static/mcx_dashboard.css
 dashboard/templates/mcx_dashboard.html

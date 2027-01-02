@@ -73,7 +73,9 @@
           if (String(reloadErr && reloadErr.message || "").includes("Daemon restarted")) throw reloadErr;
         }
       }
-      throw new Error(data.error || `Request failed (HTTP ${res.status})`);
+      const err = new Error(data.error || `Request failed (HTTP ${res.status})`);
+      err.status = res.status;
+      throw err;
     }
     return data;
   }
@@ -165,7 +167,7 @@
     setText("lv-open-sub", `${sm.open_count || 0} active positions`);
     setText("lv-gb", sm.giveback_s || "₹0", "v amb");
     setText("lv-closed-cnt", sm.closed_count ?? 0);
-    setText("lv-ghosts-sub", `${sm.ghosts_live || 0} blocked setups tracked`);
+    setText("lv-ghosts-sub", `${sm.ghosts_live || 0} live blocked ghosts`);
 
     setText("lv-free", sm.free_cash_s || "—");
     setText("lv-risk", sm.open_risk_s || "₹0", "kpi-val " + (sm.open_risk_warn ? "neg" : ""));
@@ -176,8 +178,7 @@
     setText("lv-ttl", `Token ${sm.token_ttl_s || "—"}`);
 
     const lanes = lv.lanes || [];
-    const activeLanes = lanes.filter((l) => !l.paused).length;
-    setText("lane-summary-pill", `${activeLanes}/${lanes.length} Active`, "pill " + (activeLanes === lanes.length ? "green" : "amber"));
+    setText("lane-summary-pill", sm.lanes_summary_s || "0/0 Active", "pill " + tonePill(sm.lanes_summary_tone));
     patchHtml(
       $("lane-bar"),
       lanes.map((ln) =>
@@ -222,7 +223,7 @@
     patchHtml(
       $("closed-tbody"),
       closed.length === 0
-        ? `<tr><td colspan="8" class="empty">No closed trades today</td></tr>`
+        ? `<tr><td colspan="9" class="empty">No closed trades today</td></tr>`
         : closed.map((t) =>
             `<tr class="clickable" data-trade-id="${esc(t.trade_id)}">` +
             `<td class="muted">${esc(t.time_s)}</td>` +
@@ -230,9 +231,10 @@
             `<td>${esc(t.setup)}</td>` +
             `<td class="muted">${esc(t.exit_reason)}</td>` +
             `<td class="num">${esc(t.hold_s)}</td>` +
-            `<td class="num pos">${esc(t.mfe_s)}</td>` +
+            `<td class="num pos">${esc(t.mfe_s)}<span class="cell-sub">${esc(t.mfe_inr_s)}</span></td>` +
             `<td class="num amb">${esc(t.chg_s)}</td>` +
             `<td class="num ${signCls(t.sign)}"><strong>${esc(t.net_s)}</strong> <span class="sub-txt">${esc(t.r_s)}</span></td>` +
+            `<td class="num">${t.gb_amb ? `<strong class="amb">${esc(t.gb_s)}</strong>` : `<span class="muted">${esc(t.gb_s)}</span>`} <span class="sub-txt">${esc(t.gb_r_s)}</span></td>` +
             `</tr>`
           ).join("")
     );
@@ -248,7 +250,16 @@
         `<td class="num">${esc(r.ltp_s)}</td>` +
         `<td class="num ${signCls(r.chg_sign)}">${esc(r.chg_s)}</td>` +
         `<td class="muted">${esc(r.bias)}</td>` +
-        `<td class="num ${signCls(r.ofi_sign)}">${esc(r.ofi_s)}</td>` +
+        `<td class="mv-read" title="${esc(r.mv_title_s || "")}">` +
+          `<span class="${signCls(r.mv_mom_sign || 0)}">${esc(r.mv_mom_s || "—")}</span>` +
+          (r.mv_meta_s ? `<span class="sub-txt">${esc(r.mv_meta_s)}</span>` : "") +
+          (r.mv_sub_s ? `<span class="cell-sub ${r.mv_sub_tone === "pos" ? "pos" : (r.mv_sub_tone === "neg" ? "neg" : "")}">${esc(r.mv_sub_s)}</span>` : "") +
+        `</td>` +
+        `<td class="opt-read" title="${esc(r.opt_title_s || "")}">` +
+          `<span class="pill ${tonePill(r.opt_tone)}">${esc(r.opt_verdict_s || "—")}${r.opt_ready && r.opt_score_s ? ` ${esc(r.opt_score_s)}` : ""}</span>` +
+          `<span class="cell-sub opt-reason">${esc(r.opt_reason_s || "")}</span>` +
+          (r.opt_day_s ? `<span class="cell-sub opt-day">${esc(r.opt_day_s)}</span>` : "") +
+        `</td>` +
         `<td class="num">${esc(r.adx_s)}</td>` +
         `<td><span class="pill ${tonePill(r.tone)}">${esc(r.status)}</span></td>` +
         `</tr>`
@@ -810,7 +821,7 @@
         data.alerts.map((a) =>
           `<tr><td class="muted">${esc((a.ts || "").slice(11, 19))}</td>` +
           `<td><span class="pill ${a.level === "ERROR" || a.level === "CRITICAL" ? "red" : "amber"}">${esc(a.level)}</span></td>` +
-          `<td><strong>${esc(a.title)}</strong></td><td class="muted">${esc(a.message)}</td></tr>`
+          `<td><strong>${esc(a.title)}</strong>${a.repeat_count > 1 ? ` <span class="pill amber">×${a.repeat_count}</span>` : ""}</td><td class="muted">${esc(a.message)}</td></tr>`
         ).join("") + `</tbody></table>`
       : `<div class="muted">No recent daemon alerts.</div>`;
     const tail = `<pre class="log-pre">${esc((data.log_tail || []).join("\n") || "No log lines available.")}</pre>`;
@@ -839,8 +850,20 @@
 
     try {
       await postJson("/api/restart");
-    } catch (_) {
-      // Server may terminate before flushing response
+    } catch (err) {
+      const status = Number(err && err.status ? err.status : 0);
+      const msg = String(err && err.message ? err.message : err);
+      if (msg.includes("Daemon restarted")) return;
+      if (status >= 400) {
+        isRestarting = false;
+        btn.disabled = false;
+        btn.classList.remove("busy");
+        btn.textContent = "Restart";
+        connectStream();
+        openModal("Restart Failed", `<p class="neg">${esc(msg)}</p>`);
+        return;
+      }
+      // Network drop is expected when daemon exits before flushing response
     }
 
     const deadline = startedAt + 60000;

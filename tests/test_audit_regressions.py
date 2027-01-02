@@ -212,11 +212,17 @@ class TestP1AndP2AuditFixes(unittest.TestCase):
         self.assertFalse(hasattr(tp, "MAX_FRICTION_FEE_R"))
         self.assertFalse(hasattr(tp, "MAX_FRICTION_TOTAL_R"))
         ng_prof = cfg.PROFILES["NATGASMINI"]
-        self.assertEqual(ng_prof.extra_rungs, ())
+        self.assertEqual(ng_prof.extra_rungs, ((0.65, 0.25), (1.15, 0.70)))
+        self.assertAlmostEqual(ng_prof.rung03_arm_r, 0.45, places=4)
+        self.assertAlmostEqual(ng_prof.rung03_floor_r, -0.35, places=4)
         self.assertAlmostEqual(ng_prof.post_rung2_trail_r, 0.35, places=4)
 
-        # Continuous 0.001R sweep across all 3 profiles
-        for prof_key, prof in cfg.PROFILES.items():
+        # Continuous 0.001R sweep across all 3 base profiles AND all 13 live symbol ladders
+        ladders = list(cfg.PROFILES.items()) + [
+            (sym, cfg.get_symbol_profile(sym))
+            for sym in ("CRUDEOIL", "NATGASMINI", *cfg.STOCK_UNIVERSE)
+        ]
+        for prof_key, prof in ladders:
             entry = 100.0
             risk = 10.0
             tick = 0.05
@@ -1272,6 +1278,599 @@ class TestDashboardAuditFixes20261231(unittest.TestCase):
         self.assertNotIn("COUNTER_NIFTY_WEAK_RS", ng_f)
         self.assertIn("COUNTER_NIFTY_WEAK_RS", nse_f)
         self.assertNotIn("MCX_BOOK_FLOW_DEAD_BAND", nse_f)
+
+    def test_live_view_gross_charges_net_reconcile_and_lanes_summary(self) -> None:
+        from dashboard.paper_dashboard import _build_live_view
+
+        today_iso = clock.now_ist().date().isoformat()
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            closed = {
+                "trade_id": "T_LIVE_1",
+                "lane": "MCX_CRUDE",
+                "symbol": "CRUDEOIL",
+                "trading_symbol": "CRUDEOIL 6000 CE",
+                "side": "CE",
+                "lot_size": 100,
+                "lots": 1,
+                "entry_ts": f"{today_iso}T10:00:00+05:30",
+                "exit_ts": f"{today_iso}T10:15:00+05:30",
+                "entry_fill": 100.0,
+                "exit_fill": 110.0,
+                "initial_opt_risk_pts": 10.0,
+                "exit_reason": "EXIT_RUNG1_FLOOR",
+                "gross_pnl_inr": 1000.0,
+                "charges_inr": 80.0,
+                "net_pnl_inr": 920.0,
+                "net_r": 0.92,
+                "mfe_r": 1.1,
+                "mae_r": -0.1,
+            }
+            (rdir / "trades.jsonl").write_text(json.dumps(closed) + "\n", encoding="utf-8")
+            st = {
+                "open_positions": [
+                    {
+                        "position_id": "P_1",
+                        "symbol": "NATGASMINI",
+                        "trading_symbol": "NATGASMINI 300 CE",
+                        "lane": "MCX_NATGAS",
+                        "side": "CE",
+                        "lots": 1,
+                        "lot_size": 250,
+                        "entry_fill": 20.0,
+                        "last_live_bid": 22.0,
+                        "current_opt_sl": 18.0,
+                        "unrealized_inr": 500.0,
+                        "entry_charges_inr": 45.0,
+                        "net_unrealized_inr": 455.0,
+                        "open_risk_inr": 500.0,
+                    }
+                ],
+                "lane_status": {
+                    "MCX_CRUDE": {"manual_paused": False, "lock_reason": "", "day_pnl_inr": 920.0, "trades_today": 1},
+                    "MCX_NATGAS": {"manual_paused": True, "lock_reason": "", "day_pnl_inr": 0.0, "trades_today": 0},
+                    "NSE_STOCKS": {"manual_paused": False, "lock_reason": "DAILY_CAP", "day_pnl_inr": -500.0, "trades_today": 2},
+                },
+            }
+            lv = _build_live_view(st, rdir, clock.now_ist())
+            sm = lv["summary"]
+            # Closed (+1000 gross, 80 chg, +920 net) + Open (+500 gross, 45 chg, +455 net)
+            self.assertEqual(sm["gross_s"], "+₹1,500")
+            self.assertEqual(sm["charges_s"], "₹125")
+            self.assertEqual(sm["net_s"], "+₹1,375")
+            self.assertEqual(sm["realized_s"], "+₹920")
+            self.assertEqual(sm["unrealized_s"], "+₹455")
+            # Only MCX_CRUDE is active (NATGAS paused, NSE locked)
+            self.assertEqual(sm["lanes_summary_s"], "1/3 Active")
+            self.assertEqual(sm["lanes_summary_tone"], "warn")
+
+            closed_rows = lv["today_closed"]
+            self.assertEqual(len(closed_rows), 1)
+            crow = closed_rows[0]
+            # oneR = 10 risk pts * 100 units = ₹1,000; MFE 1.1R -> peak +₹1,100
+            self.assertEqual(crow["mfe_s"], "+1.10R")
+            self.assertEqual(crow["mfe_inr_s"], "+₹1,100")
+            # Canonical giveback: 1.1R*₹1,000 - ₹920 net = ₹180 = 0.18R
+            self.assertEqual(crow["gb_s"], "₹180")
+            self.assertEqual(crow["gb_r_s"], "0.18R")
+            self.assertTrue(crow["gb_amb"])
+
+    def test_closed_trade_zero_mfe_giveback_is_muted_zero(self) -> None:
+        from dashboard.paper_dashboard import _build_live_view
+
+        today_iso = clock.now_ist().date().isoformat()
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            rec = {
+                "trade_id": "T_LIVE_0",
+                "lane": "NSE_STOCKS",
+                "symbol": "SBIN",
+                "trading_symbol": "SBIN 1080 PE",
+                "side": "PE",
+                "lot_size": 750,
+                "lots": 1,
+                "entry_ts": f"{today_iso}T10:00:00+05:30",
+                "exit_ts": f"{today_iso}T10:05:00+05:30",
+                "initial_opt_risk_pts": 12.0,
+                "net_pnl_inr": -1886.0,
+                "net_r": -1.4,
+                "mfe_r": 0.0,
+            }
+            (rdir / "trades.jsonl").write_text(json.dumps(rec) + "\n", encoding="utf-8")
+            lv = _build_live_view({"open_positions": [], "lane_status": {}}, rdir, clock.now_ist())
+            row = lv["today_closed"][0]
+            self.assertEqual(row["mfe_inr_s"], "₹0")
+            self.assertEqual(row["gb_s"], "₹0")
+            self.assertEqual(row["gb_r_s"], "0.00R")
+            self.assertFalse(row["gb_amb"])
+
+    def test_option_positioning_read_scoring_and_no_fabrication(self) -> None:
+        from dashboard.analytics import build_option_positioning_read, build_tape_movement_read
+
+        # Missing / empty payloads stay explicitly WARMING (never BALANCED).
+        miss = build_option_positioning_read(None)
+        self.assertFalse(miss["ready"])
+        self.assertEqual(miss["verdict_s"], "WARMING")
+        self.assertFalse(build_option_positioning_read({})["ready"])
+        self.assertFalse(
+            build_option_positioning_read(
+                {"ce_prem_chg": None, "pe_prem_chg": None, "pcr": None}
+            )["ready"]
+        )
+
+        # Closed exchange & stale quote states never show live reads.
+        closed = build_option_positioning_read(
+            {"ce_prem_chg": 10.0, "pe_prem_chg": -10.0},
+            underlying={"exchange": "NSE_FO", "exchange_open": False},
+        )
+        self.assertFalse(closed["ready"])
+        self.assertEqual(closed["verdict_s"], "CLOSED")
+        self.assertIn("NSE session closed", closed["reason_s"])
+
+        stale = build_option_positioning_read(
+            {"ce_prem_chg": 10.0, "pe_prem_chg": -10.0, "latest_quote_age_s": 300.0},
+            underlying={"exchange": "MCX_FO", "exchange_open": True},
+        )
+        self.assertFalse(stale["ready"])
+        self.assertEqual(stale["verdict_s"], "STALE")
+        self.assertEqual(stale["tone"], "warn")
+        self.assertIn("5m", stale["reason_s"])
+
+        # Textbook bullish rally with put writing: 15m prem (+2) + PE Write (+1)
+        # + PCR↑ confirmed by rising underlying (+1) = +4 CALL FAVORED (no cancel!).
+        call_raw = {
+            "ce_prem_chg": 12.0,
+            "pe_prem_chg": -10.0,
+            "ce_prem_chg_15m": 6.2,
+            "pe_prem_chg_15m": -4.1,
+            "ce_oi": 100_000,
+            "pe_oi": 120_000,
+            "ce_oi_d15": 100,
+            "ce_oi_d15_base": 100_000,
+            "pe_oi_d15": 4_800,
+            "pe_oi_d15_base": 120_000,
+            "pcr": 1.20,
+            "pcr_delta_15m": 0.05,
+        }
+        call = build_option_positioning_read(
+            call_raw, underlying={"exchange_open": True, "mom_15m_pct": 0.45}
+        )
+        self.assertTrue(call["ready"])
+        self.assertEqual(call["verdict_s"], "CALL FAVORED")
+        self.assertEqual(call["tone"], "pos")
+        self.assertEqual(call["score_s"], "+4")
+        self.assertIn("15m CE +6.2% / PE -4.1%", call["reason_s"])
+        self.assertIn("PE Write", call["reason_s"])
+        self.assertIn("PCR↑ conf", call["reason_s"])
+        self.assertIn("Day CE +12.0% / PE -10.0%", call["day_s"])
+        self.assertIn("Display-only", call["title_s"])
+
+        # Textbook sell-off with call writing: 15m prem (-2) + CE Write (-1)
+        # + PCR↓ confirmed by falling underlying (-1) = -4 PUT FAVORED.
+        put_raw = {
+            "ce_prem_chg": 15.0,  # Morning gap-up still green on Day%
+            "pe_prem_chg": -14.0,
+            "ce_prem_chg_15m": -6.0,
+            "pe_prem_chg_15m": 5.0,
+            "ce_oi": 100_000,
+            "pe_oi": 80_000,
+            "ce_oi_d15": 4_000,
+            "ce_oi_d15_base": 100_000,
+            "pe_oi_d15": 0,
+            "pe_oi_d15_base": 80_000,
+            "pcr": 0.80,
+            "pcr_delta_15m": -0.05,
+        }
+        put = build_option_positioning_read(
+            put_raw, underlying={"exchange_open": True, "mom_15m_pct": -0.40}
+        )
+        self.assertEqual(put["verdict_s"], "PUT FAVORED")
+        self.assertEqual(put["tone"], "neg")
+        self.assertEqual(put["score_s"], "-4")
+        # Intraday shift drives verdict while Day% remains visible to flag reversal.
+        self.assertIn("CE Write", put["reason_s"])
+        self.assertIn("PCR↓ conf", put["reason_s"])
+        self.assertEqual(put["day_s"], "Day CE +15.0% / PE -14.0%")
+
+        # PCR divergence (falling PCR while Calls surge & price rises) scores 0,
+        # never canceling out a live Call move.
+        div = build_option_positioning_read(
+            {
+                "ce_prem_chg_15m": 5.0,
+                "pe_prem_chg_15m": -3.0,
+                "pcr": 0.85,
+                "pcr_delta_15m": -0.05,
+            },
+            underlying={"exchange_open": True, "mom_15m_pct": 0.30},
+        )
+        self.assertEqual(div["verdict_s"], "CALL LEAN")
+        self.assertEqual(div["score_s"], "+2")
+        self.assertIn("PCR div", div["reason_s"])
+
+        balanced = build_option_positioning_read(
+            {"ce_prem_chg_15m": 0.2, "pe_prem_chg_15m": 0.1, "pcr": 1.0, "pcr_delta_15m": 0.0}
+        )
+        self.assertEqual(balanced["verdict_s"], "BALANCED")
+        self.assertEqual(balanced["tone"], "neu")
+        self.assertEqual(balanced["score_s"], "+0")
+
+        # Day%-only fallback is strictly capped at ±1 (LEAN, never FAVORED).
+        day_only = build_option_positioning_read({"ce_prem_chg": 20.0, "pe_prem_chg": -15.0})
+        self.assertEqual(day_only["verdict_s"], "CALL LEAN")
+        self.assertEqual(day_only["score_s"], "+1")
+        self.assertIn("Intraday warming", day_only["reason_s"])
+
+        # Movement/flow formatter: NSE includes RS, MCX omits RS, closed stays explicit.
+        mv_nse = build_tape_movement_read(
+            {
+                "exchange": "NSE_FO",
+                "mom_5m_pct": 0.24,
+                "day_range_pos": 82.0,
+                "rs_vs_nifty_pct": 0.55,
+                "oi_regime": "LONG_BUILDUP",
+                "rt_bias": "BUY_FLOW",
+                "ofi_ready": True,
+                "ofi_z": 1.42,
+            },
+            exchange_open=True,
+        )
+        self.assertEqual(mv_nse["mom_s"], "5m +0.24%")
+        self.assertEqual(mv_nse["mom_sign"], 1)
+        self.assertEqual(mv_nse["meta_s"], "R82% · RS +0.55%")
+        self.assertEqual(mv_nse["sub_s"], "Long Bld · Buy Flow · OFI +1.42")
+        self.assertEqual(mv_nse["sub_tone"], "pos")
+
+        mv_mcx = build_tape_movement_read(
+            {
+                "exchange": "MCX_FO",
+                "mom_5m_pct": -0.18,
+                "day_range_pos": 20.0,
+                "rs_vs_nifty_pct": 0.99,
+                "oi_regime": "SHORT_BUILDUP",
+            },
+            exchange_open=True,
+        )
+        self.assertEqual(mv_mcx["meta_s"], "R20%")
+        self.assertEqual(mv_mcx["sub_s"], "Short Bld")
+        self.assertEqual(mv_mcx["sub_tone"], "neg")
+
+        mv_closed = build_tape_movement_read({"exchange": "NSE_FO"}, exchange_open=False)
+        self.assertFalse(mv_closed["ready"])
+        self.assertEqual(mv_closed["sub_s"], "Session closed")
+
+    def test_option_positioning_snapshot_aggregates_observed_quotes(self) -> None:
+        from feed.market_data import MarketDataStore
+
+        md = MarketDataStore()
+        ts = _ist(2027, 1, 1, 12, 0)
+        expiry = date(2027, 1, 25)
+
+        def _opt(key: str, strike: float, side: m.Side) -> m.Contract:
+            return m.Contract(
+                symbol="HDFCBANK",
+                exchange="NSE_FO",
+                instrument_key=key,
+                trading_symbol=key,
+                side=side,
+                strike=strike,
+                expiry=expiry,
+                lot_size=550,
+                tick_size=0.05,
+            )
+
+        ce = _opt("NSE_FO|CE840", 840.0, m.Side.CE)
+        pe = _opt("NSE_FO|PE840", 840.0, m.Side.PE)
+        ce_far = _opt("NSE_FO|CE860", 860.0, m.Side.CE)
+        md.quotes[ce.instrument_key] = m.Quote(
+            instrument_key=ce.instrument_key, ts=ts, ltp=120.0, bid=119.9, ask=120.1,
+            oi=100_000, cp=100.0,
+        )
+        md.quotes[pe.instrument_key] = m.Quote(
+            instrument_key=pe.instrument_key, ts=ts, ltp=80.0, bid=79.9, ask=80.1,
+            oi=80_000, cp=100.0,
+        )
+        # Far strike without a PE pair and without OI delta must not skew base.
+        md.quotes[ce_far.instrument_key] = m.Quote(
+            instrument_key=ce_far.instrument_key, ts=ts, ltp=50.0, bid=49.9, ask=50.1,
+            oi=200_000, cp=40.0,
+        )
+        snap = md.option_positioning_snapshot([ce, ce_far], [pe], 842.0, now=ts)
+        self.assertTrue(snap["has_matched_strike"])
+        self.assertEqual(snap["ce_atm_strike"], 840.0)
+        self.assertEqual(snap["pe_atm_strike"], 840.0)
+        self.assertEqual(snap["ce_prem_chg"], 20.0)
+        self.assertEqual(snap["pe_prem_chg"], -20.0)
+        self.assertEqual(snap["ce_oi"], 300_000)
+        self.assertEqual(snap["pe_oi"], 80_000)
+        self.assertAlmostEqual(snap["pcr"], 80_000 / 300_000, places=3)
+        self.assertEqual(snap["latest_quote_age_s"], 0.0)
+        # No OI delta / price_ago history exist without ticks -> strictly None.
+        self.assertIsNone(snap["ce_prem_chg_15m"])
+        self.assertIsNone(snap["ce_oi_d15"])
+        self.assertIsNone(snap["ce_oi_d15_base"])
+        self.assertIsNone(snap["pcr_delta_15m"])
+
+        # Seed a clean 14m tick history (strictly chronological) and confirm
+        # matched-base OI & intraday premium change.
+        md2 = MarketDataStore()
+        t_old = _ist(2027, 1, 1, 11, 46)
+        md2.on_tick(
+            m.Quote(
+                instrument_key=ce.instrument_key, ts=t_old, ltp=100.0,
+                bid=99.9, ask=100.1, oi=95_000, cp=100.0,
+            )
+        )
+        md2.on_tick(
+            m.Quote(
+                instrument_key=ce.instrument_key, ts=ts, ltp=120.0,
+                bid=119.9, ask=120.1, oi=100_000, cp=100.0,
+            )
+        )
+        md2.quotes[ce_far.instrument_key] = md.quotes[ce_far.instrument_key]
+        md2.quotes[pe.instrument_key] = md.quotes[pe.instrument_key]
+        snap2 = md2.option_positioning_snapshot([ce, ce_far], [pe], 842.0, now=ts)
+        self.assertAlmostEqual(snap2["ce_prem_chg_15m"], 20.0, places=2)
+        self.assertEqual(snap2["ce_oi_d15"], 5_000)
+        # Matched base equals ONLY ce's OI (100k), NOT ce + ce_far (300k).
+        self.assertEqual(snap2["ce_oi_d15_base"], 100_000)
+        self.assertEqual(snap2["ce_oi_d15_n"], 1)
+
+        # Contracts with no quotes yield no metrics; scorer marks warming/unavailable.
+        ghost = _opt("NSE_FO|CE880", 880.0, m.Side.CE)
+        empty_snap = md.option_positioning_snapshot([ghost], [], 842.0, now=ts)
+        from dashboard.analytics import build_option_positioning_read
+        from dashboard.paper_dashboard import _build_live_view
+
+        self.assertFalse(build_option_positioning_read(empty_snap)["ready"])
+
+        # End-to-end _build_live_view tape check: NSE closed while MCX stays live.
+        with tempfile.TemporaryDirectory() as td:
+            st = {
+                "market_closed": False,
+                "open_positions": [],
+                "lane_status": {},
+                "radar": [
+                    {
+                        "symbol": "HDFCBANK",
+                        "lane": "NSE_STOCKS",
+                        "exchange": "NSE_FO",
+                        "exchange_open": False,
+                        "ltp": 842.0,
+                        "chg_pct": -0.7,
+                        "ema_bias": "BEAR",
+                        "vwap_bias": "BELOW",
+                        "adx14": 17.0,
+                        "gate_proximity": "Outside window",
+                        "opt_pos": snap,
+                    },
+                    {
+                        "symbol": "CRUDEOIL",
+                        "lane": "MCX_CRUDE",
+                        "exchange": "MCX_FO",
+                        "exchange_open": True,
+                        "ltp": 7615.0,
+                        "chg_pct": 0.54,
+                        "ema_bias": "BULL",
+                        "vwap_bias": "ABOVE",
+                        "adx14": 15.0,
+                        "mom_5m_pct": 0.18,
+                        "mom_15m_pct": 0.35,
+                        "day_range_pos": 88.0,
+                        "oi_regime": "LONG_BUILDUP",
+                        "rt_bias": "BUY_FLOW",
+                        "ofi_ready": True,
+                        "ofi_z": 1.15,
+                        "gate_proximity": "Ready (bullish)",
+                        "opt_pos": {
+                            "ce_prem_chg": 9.0,
+                            "pe_prem_chg": -8.0,
+                            "ce_prem_chg_15m": 5.0,
+                            "pe_prem_chg_15m": -4.0,
+                            "ce_oi": 50_000,
+                            "pe_oi": 60_000,
+                            "pe_oi_d15": 2_400,
+                            "pe_oi_d15_base": 60_000,
+                            "pcr": 1.20,
+                            "pcr_delta_15m": 0.04,
+                            "latest_quote_age_s": 5.0,
+                        },
+                    },
+                ],
+            }
+            lv = _build_live_view(st, Path(td), ts)
+            by_sym = {row["symbol"]: row for row in lv["tape"]}
+            self.assertEqual(by_sym["HDFCBANK"]["opt_verdict_s"], "CLOSED")
+            self.assertEqual(by_sym["HDFCBANK"]["mv_sub_s"], "Session closed")
+            self.assertEqual(by_sym["CRUDEOIL"]["opt_verdict_s"], "CALL FAVORED")
+            self.assertEqual(by_sym["CRUDEOIL"]["opt_score_s"], "+4")
+            self.assertEqual(by_sym["CRUDEOIL"]["mv_mom_s"], "5m +0.18%")
+            self.assertEqual(by_sym["CRUDEOIL"]["mv_meta_s"], "R88%")
+            self.assertEqual(by_sym["CRUDEOIL"]["mv_sub_s"], "Long Bld · Buy Flow · OFI +1.15")
+
+    def test_v5_micro_shadow_filters_stale_invalid_and_normalizes_setup(self) -> None:
+        from dashboard.paper_dashboard import _build_v5_micro_shadow_payload
+
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td)
+            rows = [
+                {
+                    "shadow_id": "M_OK",
+                    "symbol": "CRUDEOIL",
+                    "trading_symbol": "CRUDEOIL 6000 CE",
+                    "lane": "MCX_CRUDE",
+                    "tag": "MICRO:MICRO_LEVEL_IGNITION:CE",
+                    "setup_reason": "",
+                    "entry_ts": "2026-12-30T16:00:00+05:30",
+                    "exit_ts": "2026-12-30T16:05:00+05:30",
+                    "exit_reason": "EXIT_MICRO_TRAIL",
+                    "exit_mark_source": "LIVE_BID",
+                    "net_pnl_inr": 650.0,
+                    "net_r": 0.65,
+                    "mfe_r": 0.9,
+                    "charges_inr": 45.0,
+                },
+                {
+                    "shadow_id": "M_STALE",
+                    "symbol": "CRUDEOIL",
+                    "lane": "MCX_CRUDE",
+                    "tag": "MICRO:MICRO_LEVEL_IGNITION:CE",
+                    "entry_ts": "2026-12-30T16:10:00+05:30",
+                    "exit_ts": "2026-12-30T16:15:00+05:30",
+                    "exit_mark_source": "STALE_LAST_KNOWN",
+                    "net_pnl_inr": -500.0,
+                    "net_r": -0.5,
+                },
+                {
+                    "shadow_id": "M_BAD",
+                    "symbol": "CRUDEOIL",
+                    "lane": "MCX_CRUDE",
+                    "tag": "MICRO:MICRO_LEVEL_IGNITION:CE",
+                    "entry_ts": "2026-12-30T16:20:00+05:30",
+                    "exit_ts": "2026-12-30T16:25:00+05:30",
+                    "exit_mark_source": "LIVE_BID",
+                    "net_pnl_inr": 100.0,
+                    "net_r": None,
+                },
+            ]
+            (rdir / "shadow_micro_trades.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+            )
+            payload = _build_v5_micro_shadow_payload(rdir, scope="all")
+            rec = payload["recent_closed"]
+            self.assertEqual(len(rec), 1)
+            self.assertEqual(rec[0]["shadow_id"], "M_OK")
+            self.assertEqual(rec[0]["setup"], "MICRO_LEVEL_IGNITION")
+
+    def test_forensics_shadow_best_delta_excludes_legacy_and_ghosts_exclude_stale(self) -> None:
+        from dashboard.forensics import _build_ghost_verdicts, _normalize_trades
+
+        raw_trades = [
+            {
+                "trade_id": "T_LEG_1",
+                "lane": "MCX_CRUDE",
+                "symbol": "CRUDEOIL",
+                "entry_ts": "2026-12-30T16:00:00+05:30",
+                "exit_ts": "2026-12-30T16:05:00+05:30",
+                "net_pnl_inr": -500.0,
+                "gross_pnl_inr": -420.0,
+                "charges_inr": 80.0,
+                "net_r": -0.5,
+                "mfe_r": 0.2,
+                "mae_r": -0.5,
+                "initial_opt_risk_pts": 10.0,
+                "lots": 1,
+                "lot_size": 100,
+                "exit_reason": "EXIT_OPT_SL",
+            }
+        ]
+        shadow_by_id = {
+            "T_LEG_1": {
+                "variants": {
+                    "V0_BASELINE": {"net_pnl_inr": -400.0, "net_r": -0.4, "exit_reason": "EXIT_OPT_SL"},
+                    "V99_RETIRED_FAKE": {"net_pnl_inr": 99999.0, "net_r": 99.9, "exit_reason": "EXIT_TARGET"},
+                }
+            }
+        }
+        norm = _normalize_trades(
+            raw_trades,
+            shadow_by_id,
+            variant="LIVE",
+            variant_keys=("V0_BASELINE", "V99_RETIRED_FAKE"),
+        )
+        # Delta must use active V0_BASELINE (-400 - (-500) = +100), never retired V99_RETIRED_FAKE
+        self.assertAlmostEqual(norm[0]["_shadow_best_delta"], 100.0, places=2)
+
+        ghosts = [
+            {
+                "tag": "FILTER:EVAPORATING_BID",
+                "lane": "MCX_CRUDE",
+                "symbol": "CRUDEOIL",
+                "entry_ts": "2026-12-30T16:00:00+05:30",
+                "exit_ts": "2026-12-30T16:05:00+05:30",
+                "exit_mark_source": "LIVE_BID",
+                "net_pnl_inr": -300.0,
+            },
+            {
+                "tag": "FILTER:EVAPORATING_BID",
+                "lane": "MCX_CRUDE",
+                "symbol": "CRUDEOIL",
+                "entry_ts": "2026-12-30T16:10:00+05:30",
+                "exit_ts": "2026-12-30T16:15:00+05:30",
+                "exit_mark_source": "STALE_LAST_KNOWN",
+                "net_pnl_inr": 5000.0,
+            },
+        ]
+        verdicts = _build_ghost_verdicts(ghosts, None, "ALL", "ALL", "ALL")
+        self.assertEqual(len(verdicts), 1)
+        self.assertEqual(verdicts[0]["n"], 1)
+
+    def test_instrument_lab_stale_ghosts_symbol_profiles_diff_and_ladder_label(self) -> None:
+        from dashboard.instrument_lab import (
+            _build_canonical_config_snapshot,
+            _build_filter_analysis,
+            _diff_snapshots,
+            build_instrument_lab_payload,
+        )
+
+        ghosts = [
+            {"tag": "FILTER:EVAPORATING_BID", "lane": "MCX_CRUDE", "symbol": "CRUDEOIL", "exit_mark_source": "LIVE_BID", "net_pnl_inr": -200.0},
+            {"tag": "FILTER:EVAPORATING_BID", "lane": "MCX_CRUDE", "symbol": "CRUDEOIL", "exit_mark_source": "STALE_LAST_KNOWN", "net_pnl_inr": 8000.0},
+        ]
+        frows, _, _ = _build_filter_analysis(ghosts, "CRUDEOIL", "CRUDEOIL", "MCX_CRUDE", {"EVAPORATING_BID": "LIVE"})
+        eb = next(r for r in frows if r["key"] == "EVAPORATING_BID")
+        self.assertEqual(eb["lane_n"], 1)
+        self.assertEqual(eb["sym_n"], 1)
+        self.assertAlmostEqual(eb["impact_inr"], -200.0, places=2)
+
+        snap1 = _build_canonical_config_snapshot()
+        snap2 = json.loads(json.dumps(snap1))
+        self.assertIn("profile_overrides", snap1["symbols"]["SUNPHARMA"])
+        snap2["symbols"]["SUNPHARMA"]["profile_overrides"]["post_rung2_trail_r"] = 0.25
+        diffs, affected = _diff_snapshots(snap1, snap2)
+        self.assertIn("SUNPHARMA", affected)
+        self.assertTrue(any(d["key"] == "SYMBOL_PROFILES[SUNPHARMA].post_rung2_trail_r" for d in diffs))
+
+        with tempfile.TemporaryDirectory() as td:
+            lab = build_instrument_lab_payload(lambda _p: [], Path(td), symbol="SUNPHARMA")
+            ladder_s = lab["selected"]["active_config"]["ladder_s"]
+            self.assertIn("Lock(1.15R→0.70R)", ladder_s)
+            self.assertNotIn("Lock(2.00R", ladder_s)
+            self.assertNotIn("R2(1.15R)", ladder_s)
+
+    def test_dashboard_restart_csrf_allows_valid_token_and_blocks_cross_origin(self) -> None:
+        from dashboard.paper_dashboard import create_app
+
+        restarts: List[int] = []
+        with tempfile.TemporaryDirectory() as td:
+            app = create_app(
+                lambda: {"market_closed": True, "open_positions": [], "radar": [], "tickers": []},
+                reports_dir=Path(td),
+                restart_handler=lambda: restarts.append(1),
+            )
+            token = app.dashboard_ctx.csrf_token  # type: ignore[attr-defined]
+            client = app.test_client()
+
+            # Legitimate same-origin, privacy-stripped, Origin:null, and bare Referer
+            for headers in (
+                {"X-Titanium-Token": token, "Origin": "http://localhost"},
+                {"X-Titanium-Token": token},
+                {"X-Titanium-Token": token, "Origin": "null"},
+                {"X-Titanium-Token": token, "Referer": "http://localhost"},
+                {"X-Titanium-Token": token, "Sec-Fetch-Site": "same-origin"},
+            ):
+                res = client.post("/api/restart", headers=headers)
+                self.assertEqual(res.status_code, 200, f"headers={headers} body={res.data!r}")
+
+            # Must reject foreign Origin/Referer, cross-site Sec-Fetch-Site, and bad/missing token
+            for headers in (
+                {"X-Titanium-Token": token, "Origin": "https://evil.example"},
+                {"X-Titanium-Token": token, "Referer": "https://evil.example/page"},
+                {"X-Titanium-Token": token, "Sec-Fetch-Site": "cross-site"},
+                {"X-Titanium-Token": "wrong", "Origin": "http://localhost"},
+                {"Origin": "http://localhost"},
+            ):
+                res = client.post("/api/restart", headers=headers)
+                self.assertEqual(res.status_code, 403, f"headers={headers} body={res.data!r}")
 
 
 if __name__ == "__main__":

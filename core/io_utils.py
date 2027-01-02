@@ -289,6 +289,7 @@ def default_radar_row(
         "rt_bias": "QUIET",
         "rt_score": 0,
         "oi_delta_5m": None,
+        "opt_pos": None,
     }
     if include_fut_oi:
         row["fut_oi_delta_15m"] = None

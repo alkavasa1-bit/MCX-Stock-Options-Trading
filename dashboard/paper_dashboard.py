@@ -1,4 +1,4 @@
-"""Local 3-Tab Dumb-Glass Live Desk, Forensics & Instrument Lab Dashboard on 127.0.0.1:8501 (v4.7)."""
+"""Local 3-Tab Dumb-Glass Live Desk, Forensics & Instrument Lab Dashboard on 127.0.0.1:8501 (v4.9)."""
 
 from __future__ import annotations
 
@@ -32,6 +32,8 @@ from core.io_utils import (
 from core import models as m
 from core.pricing import compute_order_charges
 from dashboard.analytics import (
+    build_option_positioning_read,
+    build_tape_movement_read,
     compute_trade_giveback,
     num_sign as _sign,
     safe_float as _sf,
@@ -99,15 +101,44 @@ def _sanitize_json(obj: Any) -> Any:
 
 def _check_csrf(csrf_token: str) -> Optional[Tuple[Dict[str, Any], int]]:
     token_hdr = (request.headers.get("X-Titanium-Token") or "").strip()
-    origin = (request.headers.get("Origin") or "").rstrip("/")
-    referer = request.headers.get("Referer") or ""
+    origin = (request.headers.get("Origin") or "").strip().rstrip("/")
+    referer = (request.headers.get("Referer") or "").strip()
+    sec_fetch = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
     host_origin = request.host_url.rstrip("/")
-    same_origin = (origin == host_origin) or referer.startswith(host_origin + "/")
+    origin_is_same = origin == host_origin
+    origin_is_foreign = bool(origin) and origin != "null" and not origin_is_same
+    referer_is_same = (referer == host_origin) or referer.startswith(
+        (host_origin + "/", host_origin + "?", host_origin + "#")
+    )
+    referer_is_foreign = bool(referer) and not referer_is_same
+    sec_is_cross = sec_fetch == "cross-site"
+    # Always require the per-boot 256-bit custom header token, and block any
+    # foreign Origin/Referer or cross-site Sec-Fetch-Site. Privacy browsers and
+    # sandboxed webviews may omit Origin/Referer or send Origin: null while
+    # still passing the same-origin token.
+    same_origin = (
+        (not origin_is_foreign)
+        and (not referer_is_foreign)
+        and (not sec_is_cross)
+    )
     token_ok = bool(
         csrf_token and token_hdr and hmac.compare_digest(token_hdr, csrf_token)
     )
     if token_ok and same_origin:
         return None
+    log.warning(
+        "CSRF rejected %s %s: token_ok=%s token_len=%d same_origin=%s "
+        "origin=%r referer=%r host_origin=%r sec_fetch=%r",
+        request.method,
+        request.path,
+        token_ok,
+        len(token_hdr),
+        same_origin,
+        origin,
+        referer,
+        host_origin,
+        sec_fetch,
+    )
     return (
         {
             "ok": False,
@@ -337,8 +368,13 @@ def _build_live_view(
     today_wr = (today_wins / len(today_trades) * 100.0) if today_trades else 0.0
 
     open_pos = st.get("open_positions") or []
+    open_chg = sum(_sf(p.get("entry_charges_inr")) for p in open_pos)
     unr_net = sum(
         _sf(p.get("net_unrealized_inr", _sf(p.get("unrealized_inr")) - _sf(p.get("entry_charges_inr"))))
+        for p in open_pos
+    )
+    unr_gross = sum(
+        _sf(p.get("unrealized_inr", _sf(p.get("net_unrealized_inr")) + _sf(p.get("entry_charges_inr"))))
         for p in open_pos
     )
     total_today = today_net + unr_net
@@ -372,9 +408,9 @@ def _build_live_view(
         "deployed_s": fmt_inr(deployed, signed=False),
         "net_s": fmt_inr(total_today),
         "net_sign": _sign(total_today),
-        "gross_s": fmt_inr(today_gross + unr_net),
-        "gross_sign": _sign(today_gross + unr_net),
-        "charges_s": fmt_inr(today_chg, signed=False),
+        "gross_s": fmt_inr(today_gross + unr_gross),
+        "gross_sign": _sign(today_gross + unr_gross),
+        "charges_s": fmt_inr(today_chg + open_chg, signed=False),
         "realized_s": fmt_inr(today_net),
         "realized_sign": _sign(today_net),
         "unrealized_s": fmt_inr(unr_net),
@@ -427,6 +463,17 @@ def _build_live_view(
     closed_rows = []
     for t in reversed(today_trades):
         net_p = _sf(t.get("net_pnl_inr"))
+        mfe_r = _sf(t.get("mfe_r"))
+        net_r = _sf(t.get("net_r"))
+        one_r_inr = (
+            _sf(t.get("initial_opt_risk_pts"))
+            * int(t.get("lots") or 0)
+            * int(t.get("lot_size") or 0)
+        )
+        mfe_inr = max(0.0, mfe_r * one_r_inr) if one_r_inr > 0 else 0.0
+        gb = compute_trade_giveback(mfe_r, net_r, net_p, one_r_inr)
+        gb_inr = _sf(gb.get("giveback_net_inr"))
+        gb_r = _sf(gb.get("giveback_net_r"))
         raw_tel = t.get("entry_telemetry")
         tel: Dict[str, Any] = raw_tel if isinstance(raw_tel, dict) else {}
         hold_s = fmt_hold(_sf(tel.get("hold_duration_sec")) or _sf(t.get("bars_held")) * 300.0)
@@ -439,11 +486,15 @@ def _build_live_view(
                 "setup": str(t.get("setup_reason") or ""),
                 "exit_reason": str(t.get("exit_reason") or ""),
                 "hold_s": hold_s,
-                "mfe_s": f"+{_sf(t.get('mfe_r')):.2f}R",
+                "mfe_s": f"+{mfe_r:.2f}R",
+                "mfe_inr_s": fmt_inr(mfe_inr, signed=True),
                 "chg_s": fmt_inr(_sf(t.get("charges_inr")), signed=False),
                 "net_s": fmt_inr(net_p),
-                "r_s": fmt_r(_sf(t.get("net_r"))),
+                "r_s": fmt_r(net_r),
                 "sign": _sign(net_p),
+                "gb_s": fmt_inr(gb_inr, signed=False),
+                "gb_r_s": f"{gb_r:.2f}R",
+                "gb_amb": gb_inr >= 0.5,
             }
         )
 
@@ -468,16 +519,27 @@ def _build_live_view(
                 "status_tone": "warn" if paused else ("neg" if locked_rsn else "pos"),
             }
         )
+    active_lanes = sum(1 for ln in lanes if (not ln["paused"]) and ln["status"] == "ACTIVE")
+    summary["lanes_summary_s"] = f"{active_lanes}/{len(lanes)} Active"
+    summary["lanes_summary_tone"] = "pos" if active_lanes == len(lanes) else "warn"
 
-    # Compact 10-Instrument Live Tape
+    # Compact Live Instrument Tape
     paused_syms = {str(s).upper() for s in getattr(cfg, "PAUSED_SYMBOLS", ())}
     tape = []
     for r in st.get("radar") or []:
         sym_u = str(r.get("symbol") or "").upper()
         ltp = _sf(r.get("ltp"))
         chg = r.get("chg_pct")
-        ofi = _sf(r.get("ofi_z"))
         adx = _sf(r.get("adx14"))
+        ex_open = (
+            bool(r.get("exchange_open"))
+            if r.get("exchange_open") is not None
+            else (not bool(st.get("market_closed")))
+        )
+        mv_read = build_tape_movement_read(r, exchange_open=ex_open)
+        opt_u = dict(r)
+        opt_u["exchange_open"] = ex_open
+        opt_read = build_option_positioning_read(r.get("opt_pos"), underlying=opt_u)
         if sym_u in paused_syms and not bool(r.get("has_open_pos")):
             prox = "Paused"
             tone = "warn"
@@ -495,9 +557,22 @@ def _build_live_view(
                 "chg_s": fmt_pct(_sf(chg), 2, signed=True) if chg is not None else "—",
                 "chg_sign": _sign(_sf(chg), 0.01) if chg is not None else 0,
                 "bias": f"{r.get('ema_bias') or 'FLAT'} / {r.get('vwap_bias') or 'FLAT'}",
-                "ofi_s": f"{ofi:+.2f}" if r.get("ofi_ready") else "—",
-                "ofi_sign": _sign(ofi, 0.74) if r.get("ofi_ready") else 0,
                 "adx_s": f"{adx:.0f}" if adx > 0 else "—",
+                "mv_ready": mv_read["ready"],
+                "mv_mom_s": mv_read["mom_s"],
+                "mv_mom_sign": mv_read["mom_sign"],
+                "mv_meta_s": mv_read["meta_s"],
+                "mv_sub_s": mv_read["sub_s"],
+                "mv_sub_tone": mv_read["sub_tone"],
+                "mv_title_s": mv_read["title_s"],
+                "opt_ready": opt_read["ready"],
+                "opt_state": opt_read["state"],
+                "opt_verdict_s": opt_read["verdict_s"],
+                "opt_score_s": opt_read["score_s"],
+                "opt_reason_s": opt_read["reason_s"],
+                "opt_day_s": opt_read["day_s"],
+                "opt_title_s": opt_read["title_s"],
+                "opt_tone": opt_read["tone"],
                 "status": prox,
                 "tone": tone,
                 "in_trade": bool(r.get("has_open_pos")),
@@ -818,6 +893,20 @@ def _format_phase3_gate_row(key: str, ev: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _normalize_micro_setup(setup_reason: Any, tag: Any) -> str:
+    sr = str(setup_reason or "").strip()
+    if sr:
+        return sr
+    raw = str(tag or "").strip()
+    if raw.upper().startswith("MICRO:"):
+        raw = raw[6:]
+    for suffix in (":CE", ":PE"):
+        if raw.upper().endswith(suffix):
+            raw = raw[:-3]
+            break
+    return raw
+
+
 def _load_open_micro_shadows(rdir: Path) -> List[Dict[str, Any]]:
     path = rdir / "open_shadow_micro.json"
     if not path.is_file():
@@ -851,7 +940,7 @@ def _load_open_micro_shadows(rdir: Path) -> List[Dict[str, Any]]:
                 "symbol": str(p.get("symbol") or ""),
                 "contract": str(c.get("trading_symbol") or p.get("symbol") or ""),
                 "lane": str(p.get("lane") or "").replace("_", " "),
-                "setup": str(p.get("setup_reason") or p.get("tag") or ""),
+                "setup": _normalize_micro_setup(p.get("setup_reason"), p.get("tag")),
                 "side": str(c.get("side") or ""),
                 "lots_s": f"{lots}×{lot_size}",
                 "entry_time": _fmt_hhmm(str(p.get("entry_ts") or "")),
@@ -914,12 +1003,24 @@ def _build_v5_micro_shadow_payload(rdir: Path, scope: str = "all") -> Dict[str, 
     ]
     symbol_vetoes.sort(key=lambda r: (verdict_order.get(r["verdict"], 9), -int(r["n"]), r["group"]))
 
-    raw_closed = _read_jsonl_all(rdir / "shadow_micro_trades.jsonl")
-    if since:
-        raw_closed = [
-            r for r in raw_closed
-            if str(r.get("exit_ts") or r.get("entry_ts") or "")[:10] >= since
-        ]
+    raw_closed = []
+    for r in _read_jsonl_all(rdir / "shadow_micro_trades.jsonl"):
+        if str(r.get("exit_mark_source") or "").upper() == "STALE_LAST_KNOWN":
+            continue
+        raw_nr = r.get("net_r")
+        raw_np = r.get("net_pnl_inr")
+        if raw_nr is None or raw_np is None:
+            continue
+        try:
+            nr_f = float(raw_nr)
+            np_f = float(raw_np)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(nr_f) and math.isfinite(np_f)):
+            continue
+        if since and str(r.get("exit_ts") or r.get("entry_ts") or "")[:10] < since:
+            continue
+        raw_closed.append(r)
     raw_closed.sort(key=lambda r: str(r.get("exit_ts") or r.get("entry_ts") or ""), reverse=True)
     recent_closed: List[Dict[str, Any]] = []
     for t in raw_closed[:25]:
@@ -932,7 +1033,7 @@ def _build_v5_micro_shadow_payload(rdir: Path, scope: str = "all") -> Dict[str, 
                 "symbol": str(t.get("symbol") or ""),
                 "contract": str(t.get("trading_symbol") or t.get("symbol") or ""),
                 "lane": str(t.get("lane") or "").replace("_", " "),
-                "setup": str(t.get("setup_reason") or t.get("tag") or ""),
+                "setup": _normalize_micro_setup(t.get("setup_reason"), t.get("tag")),
                 "exit_reason": str(t.get("exit_reason") or ""),
                 "mfe_s": f"+{_sf(t.get('mfe_r')):.2f}R",
                 "chg_s": fmt_inr(_sf(t.get("charges_inr")), signed=False),

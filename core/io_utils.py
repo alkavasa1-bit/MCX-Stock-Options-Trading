@@ -2,21 +2,23 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import fcntl
 import json
 import logging
 import os
-from pathlib import Path
 import subprocess
 import threading
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 import urllib.parse
 import urllib.request
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger("expansion.io_utils")
 _LOCK_REGISTRY_GUARD = threading.Lock()
-_PATH_LOCKS: Dict[str, threading.RLock] = {}
+_PATH_LOCKS: dict[str, threading.RLock] = {}
+_THREAD_FLOCK_DEPTH = threading.local()
 
 
 def _assert_https_url(url: str) -> str:
@@ -30,12 +32,12 @@ def https_request(
     url: str,
     *,
     data: Any = None,
-    headers: Optional[Dict[str, str]] = None,
-    method: Optional[str] = None,
+    headers: dict[str, str] | None = None,
+    method: str | None = None,
 ) -> urllib.request.Request:
     """Builds a urllib Request after validating the URL uses the https:// scheme."""
     _assert_https_url(url)
-    return urllib.request.Request(  # noqa: S310
+    return urllib.request.Request(
         url,
         data=data,
         headers=headers or {},
@@ -49,14 +51,14 @@ def https_urlopen(req: Any, *, timeout: float = 15.0) -> Any:
     """
     raw_url = req.full_url if hasattr(req, "full_url") else str(req)
     _assert_https_url(raw_url)
-    return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310
+    return urllib.request.urlopen(req, timeout=timeout)
 
 
 def spawn_detached_process(
-    cmd: Sequence[str], cwd: Optional[str] = None
+    cmd: Sequence[str], cwd: str | None = None
 ) -> subprocess.Popen[bytes]:
     """Spawns a detached background process with stdio redirected to DEVNULL."""
-    return subprocess.Popen(  # noqa: S603
+    return subprocess.Popen(
         list(cmd),
         cwd=cwd,
         stdin=subprocess.DEVNULL,
@@ -82,16 +84,32 @@ def get_path_lock(path: Path) -> threading.RLock:
 def file_lock(path: Path) -> Iterator[None]:
     """Cross-process advisory lock (fcntl.flock on sibling .lock) layered with
     the in-process RLock so atomic os.replace() swaps never break mutual exclusion.
+    Safely re-entrant within the same thread (avoids macOS per-FD flock self-deadlock).
     """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     lock_file = target.parent / f".{target.name}.lock"
+    lock_key = str(target.resolve())
     with get_path_lock(target):
-        with lock_file.open("a+", encoding="utf-8") as lfh:
-            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        held: dict[str, int] = getattr(_THREAD_FLOCK_DEPTH, "held", None)  # type: ignore[assignment]
+        if held is None:
+            held = {}
+            _THREAD_FLOCK_DEPTH.held = held
+        depth = held.get(lock_key, 0)
+        if depth > 0:
+            held[lock_key] = depth + 1
             try:
                 yield
             finally:
+                held[lock_key] = depth
+            return
+        with lock_file.open("a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            held[lock_key] = 1
+            try:
+                yield
+            finally:
+                held.pop(lock_key, None)
                 fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
 
@@ -158,49 +176,51 @@ def atomic_write_json(path: Path, payload: Any, *, indent: int = 2) -> Path:
 
 
 def append_jsonl_locked(path: Path, record: Any, *, fsync: bool = False) -> Path:
-    """Thread-safely appends a single JSON line under a per-path lock."""
+    """Thread- and process-safely appends a single JSON line under a per-path lock."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(record, default=str) + "\n"
-    lock = get_path_lock(target)
-    with lock:
-        with target.open("a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
-            if fsync:
-                os.fsync(fh.fileno())
+    with file_lock(target), target.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+        fh.flush()
+        if fsync:
+            os.fsync(fh.fileno())
     return target
 
 
 def read_jsonl(
     path: Path,
     *,
-    tail: Optional[int] = None,
+    tail: int | None = None,
     reverse: bool = False,
     dict_only: bool = False,
     errors: str = "strict",
-    on_error: Optional[Callable[[Path, Exception], None]] = None,
-) -> List[Any]:
+    on_error: Callable[[Path, Exception], None] | None = None,
+) -> list[Any]:
     """Reads JSONL records from disk, skipping blank and malformed lines."""
     target = Path(path)
     if not target.is_file():
         return []
     try:
         raw_lines = target.read_text(encoding="utf-8", errors=errors).splitlines()
-    except OSError:
+    except OSError as exc:
+        if on_error is not None:
+            on_error(target, exc)
+        else:
+            logger.warning("Failed reading JSONL %s: %s", target, exc)
         return []
     if tail is not None:
         raw_lines = raw_lines[-tail:]
     if reverse:
         raw_lines = list(reversed(raw_lines))
-    out: List[Any] = []
+    out: list[Any] = []
     for raw in raw_lines:
         line = raw.strip()
         if not line:
             continue
         try:
             rec = json.loads(line)
-        except Exception as exc:
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
             if on_error is not None:
                 on_error(target, exc)
             continue

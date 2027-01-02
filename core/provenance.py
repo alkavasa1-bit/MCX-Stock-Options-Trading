@@ -8,25 +8,25 @@ startup session manifests plus append-only config-change ledger entries.
 
 from __future__ import annotations
 
-from datetime import datetime
 import hashlib
 import json
 import logging
 import os
-from pathlib import Path
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import datetime
+from pathlib import Path
+from typing import Any
 
-from core.io_utils import append_jsonl_locked, atomic_write_json
+from core.io_utils import append_jsonl_locked, atomic_write_json, file_lock
 
 log = logging.getLogger("expansion.provenance")
 PKG_ROOT = Path(__file__).resolve().parent.parent
 _HASH_CACHE_LOCK = threading.Lock()
-_HASH_CACHE: Dict[
-    str, Tuple[Tuple[Tuple[str, Optional[int], Optional[int], Optional[int]], ...], str, Dict[str, str]]
+_HASH_CACHE: dict[
+    str, tuple[tuple[tuple[str, int | None, int | None, int | None], ...], str, dict[str, str]]
 ] = {}
 
-HASHED_CODE_FILES: Tuple[str, ...] = (
+HASHED_CODE_FILES: tuple[str, ...] = (
     "trading_params.py",
     "daemon.py",
     "core/config.py",
@@ -55,6 +55,7 @@ def assert_paper_only_mode() -> None:
     Aborts loudly with RuntimeError if live order execution were ever enabled.
     """
     import sys
+
     import trading_params as tp
 
     if not bool(getattr(tp, "PAPER_ONLY_MODE", False)):
@@ -79,11 +80,11 @@ def assert_paper_only_mode() -> None:
 
 
 def _compute_code_hashes_cached(
-    pkg_root: Optional[Path] = None,
-) -> Tuple[str, Dict[str, str]]:
+    pkg_root: Path | None = None,
+) -> tuple[str, dict[str, str]]:
     root = (pkg_root or PKG_ROOT).resolve()
     root_key = str(root)
-    sig_parts: List[Tuple[str, Optional[int], Optional[int], Optional[int]]] = []
+    sig_parts: list[tuple[str, int | None, int | None, int | None]] = []
     for rel in HASHED_CODE_FILES:
         fpath = root / rel
         try:
@@ -98,7 +99,7 @@ def _compute_code_hashes_cached(
         if cached is not None and cached[0] == sig:
             return cached[1], dict(cached[2])
 
-    out: Dict[str, str] = {}
+    out: dict[str, str] = {}
     hasher = hashlib.sha256()
     for rel in HASHED_CODE_FILES:
         fpath = root / rel
@@ -121,14 +122,14 @@ def _compute_code_hashes_cached(
 
 
 def compute_code_file_hashes(
-    pkg_root: Optional[Path] = None,
-) -> Dict[str, str]:
+    pkg_root: Path | None = None,
+) -> dict[str, str]:
     """Returns {rel_path: sha256_12} for all 19 active modules (stat-cached)."""
     _, file_hashes = _compute_code_hashes_cached(pkg_root=pkg_root)
     return file_hashes
 
 
-def compute_code_sha256_12(pkg_root: Optional[Path] = None) -> str:
+def compute_code_sha256_12(pkg_root: Path | None = None) -> str:
     """Deterministic 12-char SHA-256 digest across all 19 active modules (stat-cached)."""
     digest, _ = _compute_code_hashes_cached(pkg_root=pkg_root)
     return digest
@@ -138,7 +139,7 @@ def _canonical_json(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str)
 
 
-def active_params_payload() -> Dict[str, Any]:
+def active_params_payload() -> dict[str, Any]:
     """Extracts the canonical active parameter dict from trading_params."""
     import trading_params as tp
 
@@ -177,7 +178,7 @@ def active_params_payload() -> Dict[str, Any]:
             k: dict(v) for k, v in getattr(tp, "PROFILE_CONFIGS", {}).items()
         },
         "MAX_ENTRY_OPT_DRIFT_5M_R": float(
-            getattr(tp, "MAX_ENTRY_OPT_DRIFT_5M_R", 0.35)
+            getattr(tp, "MAX_ENTRY_OPT_DRIFT_5M_R", 0.50)
         ),
         "MAX_ENTRY_ER_13": float(getattr(tp, "MAX_ENTRY_ER_13", 0.40)),
         "MAX_ENTRY_ADX_EXHAUSTED": float(
@@ -279,7 +280,7 @@ def active_params_payload() -> Dict[str, Any]:
         "MAX_FEED_AGE_SEC": float(getattr(tp, "MAX_FEED_AGE_SEC", 10.0)),
         "MAX_FRICTION_SPREAD_R": float(getattr(tp, "MAX_FRICTION_SPREAD_R", 0.20)),
         "MAX_PRE_ENTRY_IV_SPIKE_5M_PCT": float(getattr(tp, "MAX_PRE_ENTRY_IV_SPIKE_5M_PCT", 1.5)),
-        "MAX_WS_SUBSCRIPTIONS": int(getattr(tp, "MAX_WS_SUBSCRIPTIONS", 200)),
+        "MAX_WS_SUBSCRIPTIONS": int(getattr(tp, "MAX_WS_SUBSCRIPTIONS", 1500)),
         "MCX_ASIA_RANGE_END_HHMM_SUMMER": int(getattr(tp, "MCX_ASIA_RANGE_END_HHMM_SUMMER", 1700)),
         "MCX_ASIA_RANGE_END_HHMM_WINTER": int(getattr(tp, "MCX_ASIA_RANGE_END_HHMM_WINTER", 1730)),
         "MCX_BOOK_DEAD_BAND_MAX": float(getattr(tp, "MCX_BOOK_DEAD_BAND_MAX", 0.0)),
@@ -321,17 +322,17 @@ def build_entry_params_snapshot(
     symbol: str,
     fixed_lots: int,
     lot_size: int,
-    spread_at_entry: Optional[float] = None,
+    spread_at_entry: float | None = None,
     thin_depth_fill: bool = False,
-    depth_coverage_pct: Optional[float] = None,
-    fee_drag_pct_1r: Optional[float] = None,
-) -> Dict[str, Any]:
+    depth_coverage_pct: float | None = None,
+    fee_drag_pct_1r: float | None = None,
+) -> dict[str, Any]:
     """Builds compact entry_params_snapshot stamped onto trade/decision/order records."""
     import trading_params as tp
 
     profile_key = symbol if symbol in getattr(tp, "PROFILE_CONFIGS", {}) else "NSE_STOCK"
     sym_setups = getattr(tp, "SYMBOL_ALLOWED_SETUPS", {}).get(symbol)
-    active_setups: List[str] = (
+    active_setups: list[str] = (
         list(sym_setups)
         if sym_setups is not None
         else list(getattr(profile, "allowed_setups", ()))
@@ -385,13 +386,13 @@ def build_entry_params_snapshot(
 
 def provenance_fields(
     *,
-    entry_params_snapshot: Optional[Dict[str, Any]] = None,
-    pkg_root: Optional[Path] = None,
-) -> Dict[str, Any]:
+    entry_params_snapshot: dict[str, Any] | None = None,
+    pkg_root: Path | None = None,
+) -> dict[str, Any]:
     """Returns standard provenance fields to stamp onto all 5 JSONL loggers."""
     import trading_params as tp
 
-    out: Dict[str, Any] = {
+    out: dict[str, Any] = {
         "strategy_version": str(getattr(tp, "STRATEGY_VERSION", "")),
         "checkpoint": str(getattr(tp, "STRATEGY_CHECKPOINT", "")),
         "policy_tag": str(
@@ -409,7 +410,7 @@ def provenance_fields(
     return out
 
 
-def _read_last_ledger_pair(ledger_path: Path) -> Tuple[Optional[str], Optional[str]]:
+def _read_last_ledger_pair(ledger_path: Path) -> tuple[str | None, str | None]:
     if not ledger_path.is_file():
         return None, None
     last_line = ""
@@ -420,17 +421,17 @@ def _read_last_ledger_pair(ledger_path: Path) -> Tuple[Optional[str], Optional[s
         if last_line:
             rec = json.loads(last_line)
             return rec.get("code_sha256_12"), rec.get("params_hash")
-    except Exception as exc:
+    except (OSError, json.JSONDecodeError, TypeError, ValueError, AttributeError) as exc:
         log.debug("Failed reading config ledger %s: %s", ledger_path, exc)
     return None, None
 
 
 def write_session_manifest(
     reports_dir: Path,
-    now: Optional[datetime] = None,
+    now: datetime | None = None,
     *,
-    pkg_root: Optional[Path] = None,
-) -> Tuple[Path, bool]:
+    pkg_root: Path | None = None,
+) -> tuple[Path, bool]:
     """Writes `reports/session_manifest_YYYY-MM-DD.json` and appends to
     `reports/config_ledger.jsonl` whenever `code_sha256_12` or `params_hash` changes.
 
@@ -458,16 +459,17 @@ def write_session_manifest(
     atomic_write_json(manifest_path, manifest, indent=2)
 
     ledger_path = reports_dir / "config_ledger.jsonl"
-    prev_code, prev_params = _read_last_ledger_pair(ledger_path)
     ledger_appended = False
-    if prev_code != code_hash or prev_params != p_hash:
-        ledger_rec = {
-            "ts": dt.isoformat(),
-            "date": day_iso,
-            **prov,
-            "hashed_files": file_hashes,
-        }
-        append_jsonl_locked(ledger_path, ledger_rec)
-        ledger_appended = True
+    with file_lock(ledger_path):
+        prev_code, prev_params = _read_last_ledger_pair(ledger_path)
+        if prev_code != code_hash or prev_params != p_hash:
+            ledger_rec = {
+                "ts": dt.isoformat(),
+                "date": day_iso,
+                **prov,
+                "hashed_files": file_hashes,
+            }
+            append_jsonl_locked(ledger_path, ledger_rec)
+            ledger_appended = True
 
     return manifest_path, ledger_appended

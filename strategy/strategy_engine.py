@@ -4,18 +4,18 @@ OFF), orthogonal v4.9 setups, and automatic trade provenance tracking.
 
 from __future__ import annotations
 
-from dataclasses import replace
-from datetime import datetime
 import logging
-from pathlib import Path
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+from typing import Any
 
 from core import clock
 from core import config as cfg
-from core.io_utils import append_jsonl_locked
 from core import models as m
+from core.io_utils import append_jsonl_locked
 from core.pricing import (
     compute_opt_risk_pts,
     compute_structural_risk_pts,
@@ -30,7 +30,6 @@ from execution.risk_manager import RiskManager
 from feed.instrument_resolver import InstrumentResolver
 from feed.market_data import IndicatorSnapshot, MarketDataStore
 
-
 log = logging.getLogger("expansion.strategy")
 
 
@@ -44,9 +43,9 @@ class StrategyEngine:
         market_data: MarketDataStore,
         resolver: InstrumentResolver,
         risk_manager: RiskManager,
-        reports_dir: Optional[Path] = None,
-        shadow_lab: Optional[Any] = None,
-        broker_api: Optional[Any] = None,
+        reports_dir: Path | None = None,
+        shadow_lab: Any | None = None,
+        broker_api: Any | None = None,
     ) -> None:
         self.md = market_data
         self.resolver = resolver
@@ -55,19 +54,20 @@ class StrategyEngine:
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         self.shadow_lab = shadow_lab
         self.broker_api = broker_api
-        self._seen_keys: Set[str] = set()
+        self._seen_keys: set[str] = set()
         self._greek_lock = threading.Lock()
         self._greek_forbidden: bool = False
         self._greek_backoff_until_mono: float = 0.0
-        self._greek_miss_cache: Dict[str, float] = {}
-        self._greek_cache: Dict[str, Tuple[float, float]] = {}
-        self._greek_inflight: Set[str] = set()
+        self._greek_miss_cache: dict[str, float] = {}
+        self._greek_cache: dict[str, tuple[float, float]] = {}
+        self._greek_inflight: set[str] = set()
 
-    def _prefetch_option_greeks_async(self, instrument_keys: List[str]) -> None:
+    def _prefetch_option_greeks_async(self, instrument_keys: list[str]) -> None:
         """Fetches Upstox V3 option Greeks in non-blocking batches of up to 50 keys
         outside `_state_lock`, populating `_greek_cache` (15s TTL) for subsequent ticks.
         """
-        if self.broker_api is None or not hasattr(self.broker_api, "get_option_greek"):
+        broker_api = self.broker_api
+        if broker_api is None or not hasattr(broker_api, "get_option_greek"):
             return
         now_m = time.monotonic()
         with self._greek_lock:
@@ -85,16 +85,16 @@ class StrategyEngine:
                 return
             self._greek_inflight.update(to_fetch)
 
-        def _worker(keys: List[str]) -> None:
+        def _worker(keys: list[str]) -> None:
             try:
                 for idx in range(0, len(keys), 50):
                     batch = keys[idx : idx + 50]
                     try:
-                        resp = self.broker_api.get_option_greek(
+                        resp = broker_api.get_option_greek(
                             batch, max_attempts=1, timeout_sec=2.5
                         )
                     except TypeError:
-                        resp = self.broker_api.get_option_greek(batch)
+                        resp = broker_api.get_option_greek(batch)
                     data = resp.get("data", {}) if isinstance(resp, dict) else {}
                     done_m = time.monotonic()
                     with self._greek_lock:
@@ -118,7 +118,7 @@ class StrategyEngine:
                                     self._greek_miss_cache.pop(k, None)
                                     continue
                             self._greek_miss_cache[k] = done_m + 30.0
-            except Exception as exc:
+            except (OSError, TimeoutError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 err_m = time.monotonic()
                 with self._greek_lock:
                     if type(exc).__name__ == "BrokerForbiddenError" or getattr(
@@ -150,7 +150,7 @@ class StrategyEngine:
         q: m.Quote,
         *,
         allow_rest: bool = True,
-    ) -> Optional[float]:
+    ) -> float | None:
         """Returns live option abs(delta) from WS feed or async-cached Upstox V3 Option
         Greek API (never blocks `_state_lock` or the asyncio event loop with sync HTTP).
         """
@@ -183,9 +183,9 @@ class StrategyEngine:
         bar: m.Bar,
         snap: IndicatorSnapshot,
         now: datetime,
-        contract: Optional[m.Contract] = None,
-        quote: Optional[m.Quote] = None,
-        fallback_delta: Optional[float] = None,
+        contract: m.Contract | None = None,
+        quote: m.Quote | None = None,
+        fallback_delta: float | None = None,
         setup_reason: str = "",
     ) -> None:
         """Pillar B hook: spawns a live-tick Ghost trade when a valid setup is blocked
@@ -274,7 +274,7 @@ class StrategyEngine:
         filter_name: str,
         profile_key: str,
         triggered: bool,
-        shadow_tags: List[str],
+        shadow_tags: list[str],
     ) -> bool:
         """Applies LIVE/SHADOW/OFF filter governance. Returns True if entry MUST be
         blocked.
@@ -297,9 +297,9 @@ class StrategyEngine:
         bar: m.Bar,
         now: datetime,
         ws_connected: bool,
-        last_tick_ts: Optional[datetime],
+        last_tick_ts: datetime | None,
         feed_paused: bool,
-    ) -> Tuple[Optional[m.DecisionEvent], Optional[IndicatorSnapshot]]:
+    ) -> tuple[m.DecisionEvent | None, IndicatorSnapshot | None]:
         if bar.timeframe_min != profile.signal_timeframe_min:
             return (
                 m.DecisionEvent(
@@ -405,7 +405,7 @@ class StrategyEngine:
         symbol: str,
         bar: m.Bar,
         now: datetime,
-    ) -> Optional[m.DecisionEvent]:
+    ) -> m.DecisionEvent | None:
         if getattr(self.resolver, "is_bod_stale", lambda: False)():
             return self._emit(
                 m.DecisionEvent(
@@ -456,7 +456,7 @@ class StrategyEngine:
     @staticmethod
     def _detect_pdhl(
         bar: m.Bar, ref_prev: m.Bar, snap: IndicatorSnapshot
-    ) -> Optional[m.Side]:
+    ) -> m.Side | None:
         if snap.vwap <= 0 or snap.pdh <= 0 or snap.pdl <= 0:
             return None
         br = bar.bar_range
@@ -483,7 +483,7 @@ class StrategyEngine:
     @staticmethod
     def _detect_ema_pullback(
         bar: m.Bar, ref_prev: m.Bar, snap: IndicatorSnapshot
-    ) -> Optional[m.Side]:
+    ) -> m.Side | None:
         """Controlled-body 2-bar anticipation pullback trigger (avoids chasing climax
         breakout bars above ref_prev.high / below ref_prev.low).
         """
@@ -530,7 +530,7 @@ class StrategyEngine:
         bar: m.Bar,
         ref_prev: m.Bar,
         snap: IndicatorSnapshot,
-    ) -> Optional[m.Side]:
+    ) -> m.Side | None:
         """Opening Range Breakout (09:15-09:45 IST range, triggers 09:45-11:30 IST)."""
         if not underlying_key or snap.vwap <= 0 or snap.atr14 <= 0:
             return None
@@ -577,7 +577,7 @@ class StrategyEngine:
         underlying_key: str,
         bar: m.Bar,
         snap: IndicatorSnapshot,
-    ) -> Optional[m.Side]:
+    ) -> m.Side | None:
         """Volatility-compression box breakout (tight 6-bar coil -> expansion bar)."""
         if not underlying_key or snap.vwap <= 0 or snap.atr14 <= 0:
             return None
@@ -629,7 +629,7 @@ class StrategyEngine:
         bar: m.Bar,
         ref_prev: m.Bar,
         snap: IndicatorSnapshot,
-    ) -> Optional[m.Side]:
+    ) -> m.Side | None:
         """MCX Crude Oil DST-aware Pre-US (Asia+Europe) Range -> NYMEX/US Open breakout."""
         if not underlying_key or snap.vwap <= 0 or snap.atr14 <= 0:
             return None
@@ -680,7 +680,7 @@ class StrategyEngine:
         underlying_key: str,
         bar: m.Bar,
         snap: IndicatorSnapshot,
-    ) -> Optional[m.Side]:
+    ) -> m.Side | None:
         """MCX NatGas 1-hour swing liquidity sweep + long-wick trap reversal."""
         if not underlying_key or snap.vwap <= 0 or snap.atr14 <= 0:
             return None
@@ -735,7 +735,7 @@ class StrategyEngine:
         bar: m.Bar,
         ref_prev: m.Bar,
         snap: IndicatorSnapshot,
-    ) -> Optional[m.Side]:
+    ) -> m.Side | None:
         """Failed-breakout reversal: sweeps PDL/PDH or 6-bar extreme and reclaims
         above/below the swept level, VWAP, and ref_prev extreme.
         """
@@ -790,7 +790,7 @@ class StrategyEngine:
         snap: IndicatorSnapshot,
         adx_min: float,
         underlying_key: str = "",
-    ) -> Optional[m.Side]:
+    ) -> m.Side | None:
         if setup_name == "ORB_SQUEEZE_BO":
             return self._detect_us_range_bo(
                 profile, underlying_key, bar, ref_prev, snap
@@ -823,9 +823,9 @@ class StrategyEngine:
         bar: m.Bar,
         ref_prev: m.Bar,
         snap: IndicatorSnapshot,
-        adx_min: Optional[float] = None,
+        adx_min: float | None = None,
         underlying_key: str = "",
-    ) -> Tuple[List[Tuple[m.Side, str]], bool, Optional[Tuple[str, str]]]:
+    ) -> tuple[list[tuple[m.Side, str]], bool, tuple[str, str] | None]:
         """Market-first setup routing across the 5 orthogonal v4.9 setups:
         ORB_SQUEEZE_BO, ORB_PDHL_BO, SWEEP_VWAP_TRAP, FAILED_BO_REV, EMA_PULLBACK.
         """
@@ -840,7 +840,7 @@ class StrategyEngine:
         sym_allowed = getattr(cfg, "SYMBOL_ALLOWED_SETUPS", {}).get(symbol)
         allowed = set(sym_allowed) if sym_allowed else set(profile.allowed_setups)
 
-        matches: List[Tuple[m.Side, str]] = []
+        matches: list[tuple[m.Side, str]] = []
         low_adx_breakout = False
         for setup_name in ordered_setups:
             if allowed and setup_name not in allowed:
@@ -897,10 +897,10 @@ class StrategyEngine:
         bar: m.Bar,
         snap: IndicatorSnapshot,
         now: datetime,
-        shadow_tags: Optional[List[str]] = None,
+        shadow_tags: list[str] | None = None,
         emit_on_reject: bool = True,
         setup_reason: str = "",
-    ) -> Optional[m.DecisionEvent]:
+    ) -> m.DecisionEvent | None:
         nif = self.md.snapshot(cfg.NIFTY_SPOT_KEY, 15)
         if nif.bars_count < 21 or nif.ema_fast <= 0 or nif.ema_slow <= 0:
             return None
@@ -962,9 +962,9 @@ class StrategyEngine:
         bar: m.Bar,
         snap: IndicatorSnapshot,
         now: datetime,
-        shadow_tags: Optional[List[str]] = None,
+        shadow_tags: list[str] | None = None,
         emit_on_reject: bool = True,
-    ) -> Optional[m.DecisionEvent]:
+    ) -> m.DecisionEvent | None:
         if profile.exchange == "NSE_FO" and setup_reason not in (
             "SWEEP_VWAP_TRAP",
             "FAILED_BO_REV",
@@ -1028,16 +1028,16 @@ class StrategyEngine:
         bar: m.Bar,
         now: datetime,
         ws_connected: bool,
-        last_tick_ts: Optional[datetime],
-        open_positions: Dict[str, m.Position],
+        last_tick_ts: datetime | None,
+        open_positions: dict[str, m.Position],
         *,
         feed_paused: bool = False,
-        fut_key: Optional[str] = None,
+        fut_key: str | None = None,
         defer_commit: bool = False,
-    ) -> Tuple[Optional[m.DecisionEvent], Optional[m.Signal], Optional[m.RiskVerdict]]:
+    ) -> tuple[m.DecisionEvent | None, m.Signal | None, m.RiskVerdict | None]:
         profile = cfg.get_symbol_profile(symbol, profile_key)
         lane = m.Lane(profile.lane)
-        shadow_tags: List[str] = []
+        shadow_tags: list[str] = []
 
         elig_ev, snap = self._check_eligibility_gates(
             profile,
@@ -1123,14 +1123,14 @@ class StrategyEngine:
                 None,
             )
 
-        side: Optional[m.Side] = None
+        side: m.Side | None = None
         setup_reason = ""
         u_drift_5m_atr = 0.0
-        first_reject_ev: Optional[m.DecisionEvent] = None
-        first_reject_side: Optional[m.Side] = None
+        first_reject_ev: m.DecisionEvent | None = None
+        first_reject_side: m.Side | None = None
         first_reject_setup: str = ""
         for cand_side, cand_setup in matches:
-            cand_tags: List[str] = []
+            cand_tags: list[str] = []
             post_ev = self._check_post_setup_gates(
                 profile_key,
                 profile,
@@ -1222,18 +1222,18 @@ class StrategyEngine:
         symbol: str,
         side: m.Side,
         underlying_key: str,
-        fut_key: Optional[str],
+        fut_key: str | None,
         expiry: Any,
         underlying_ltp: float,
         chosen_contract: m.Contract,
         chosen_quote: m.Quote,
         *,
-        now: Optional[datetime] = None,
+        now: datetime | None = None,
         atr14: float = 0.0,
         opt_risk_pts: float = 0.0,
-        snap: Optional[IndicatorSnapshot] = None,
-        bar: Optional[m.Bar] = None,
-    ) -> Dict[str, Any]:
+        snap: IndicatorSnapshot | None = None,
+        bar: m.Bar | None = None,
+    ) -> dict[str, Any]:
         """Captures strictly observed OI, option-band, IV/Greeks, RS, and 1m/3m/5m
         pre-entry price-drift & microstructure telemetry (log-only, zero fabrication).
         """
@@ -1241,10 +1241,10 @@ class StrategyEngine:
         oi_key = fut_key or (
             underlying_key if profile.exchange == "MCX_FO" and underlying_key else None
         )
-        fut_oi: Optional[int] = None
-        fut_oi_delta_5m: Optional[int] = None
-        fut_oi_delta_15m: Optional[int] = None
-        oi_regime: Optional[str] = None
+        fut_oi: int | None = None
+        fut_oi_delta_5m: int | None = None
+        fut_oi_delta_15m: int | None = None
+        oi_regime: str | None = None
         if oi_key:
             f_ms = self.md.microstructure(oi_key, now=now)
             f_q = self.md.latest_quote(oi_key)
@@ -1266,8 +1266,8 @@ class StrategyEngine:
 
         opt_ms = self.md.microstructure(chosen_contract.instrument_key, now=now)
         raw_opt_oi = chosen_quote.oi if chosen_quote.oi > 0 else opt_ms.oi
-        opt_oi: Optional[int] = int(raw_opt_oi) if raw_opt_oi > 0 else None
-        opt_oi_delta_5m: Optional[int] = (
+        opt_oi: int | None = int(raw_opt_oi) if raw_opt_oi > 0 else None
+        opt_oi_delta_5m: int | None = (
             int(opt_ms.oi_delta_5m)
             if (
                 opt_oi is not None
@@ -1276,12 +1276,12 @@ class StrategyEngine:
             )
             else None
         )
-        opt_iv: Optional[float] = (
+        opt_iv: float | None = (
             round(chosen_quote.iv, 4)
             if (chosen_quote.iv is not None and chosen_quote.iv > 0)
             else opt_ms.iv
         )
-        opt_iv_delta_5m: Optional[float] = (
+        opt_iv_delta_5m: float | None = (
             round(opt_ms.iv_delta_5m, 4)
             if (opt_iv is not None and opt_ms.ticks_seen >= 2 and opt_ms.iv_5m_ready)
             else None
@@ -1308,7 +1308,7 @@ class StrategyEngine:
         opt_px_3m = self.md.price_ago(opt_key, 180.0, now=now)
         opt_px_5m = self.md.price_ago(opt_key, 300.0, now=now)
 
-        def _pct_drift(cur: float, prev: Optional[float]) -> Optional[float]:
+        def _pct_drift(cur: float, prev: float | None) -> float | None:
             if prev is None or prev <= 0 or cur <= 0:
                 return None
             return round(((cur - prev) / prev) * 100.0, 2)
@@ -1330,7 +1330,7 @@ class StrategyEngine:
             else underlying_ltp
         )
 
-        def _u_atr_drift(secs: float) -> Optional[float]:
+        def _u_atr_drift(secs: float) -> float | None:
             if not underlying_key or atr14 <= 0 or u_mid_px <= 0:
                 return None
             u_prev = self.md.price_ago(underlying_key, secs, now=now)
@@ -1359,7 +1359,7 @@ class StrategyEngine:
             _pct_drift(opt_ref_px, chosen_quote.cp) if chosen_quote.cp > 0 else None
         )
 
-        def _range_pos(px: float, lo: float, hi: float) -> Optional[float]:
+        def _range_pos(px: float, lo: float, hi: float) -> float | None:
             if px > 0 and hi > lo > 0:
                 return round(max(0.0, min(1.0, (px - lo) / (hi - lo))), 3)
             return None
@@ -1380,7 +1380,7 @@ class StrategyEngine:
             )
         )
         u_day_range_pos = _range_pos(underlying_ltp, u_sess_lo, u_sess_hi)
-        u_vwap_dist_atr: Optional[float] = None
+        u_vwap_dist_atr: float | None = None
         if snap is not None and snap.vwap > 0 and atr14 > 0 and underlying_ltp > 0:
             signed_vwap = (
                 (underlying_ltp - snap.vwap)
@@ -1494,14 +1494,14 @@ class StrategyEngine:
     def _check_candidate_liquidity(
         self,
         cand: m.Contract,
-        q: Optional[m.Quote],
+        q: m.Quote | None,
         profile: cfg.AssetProfile,
         profile_key: str,
         bar: m.Bar,
         now: datetime,
-        cand_tags: List[str],
-        resolved_deltas: Optional[Dict[str, float]] = None,
-    ) -> Tuple[Optional[str], bool]:
+        cand_tags: list[str],
+        resolved_deltas: dict[str, float] | None = None,
+    ) -> tuple[str | None, bool]:
         """Evaluates G7 liquidity, spread, depth, delta, and option-side demand for one
         candidate. Returns `(reject_reason, spawn_ghost_on_block)` or `(None, False)`
         when accepted.
@@ -1584,9 +1584,9 @@ class StrategyEngine:
         q: m.Quote,
         profile: cfg.AssetProfile,
         profile_key: str,
-        cand_tags: List[str],
-        now: Optional[datetime] = None,
-    ) -> Tuple[Optional[str], bool]:
+        cand_tags: list[str],
+        now: datetime | None = None,
+    ) -> tuple[str | None, bool]:
         opt_ms = self.md.microstructure(cand.instrument_key, now=now)
         min_ticks = int(getattr(cfg, "EVAP_BID_MIN_TICKS", 5))
         evap_triggered = (
@@ -1602,25 +1602,25 @@ class StrategyEngine:
 
     def _select_candidate_contract(
         self,
-        candidates: List[m.Contract],
+        candidates: list[m.Contract],
         profile: cfg.AssetProfile,
         profile_key: str,
         bar: m.Bar,
         now: datetime,
-        shadow_tags: List[str],
+        shadow_tags: list[str],
         *,
-        resolved_deltas: Optional[Dict[str, float]] = None,
-    ) -> Tuple[
-        Optional[m.Contract],
-        Optional[m.Quote],
-        List[str],
+        resolved_deltas: dict[str, float] | None = None,
+    ) -> tuple[
+        m.Contract | None,
+        m.Quote | None,
+        list[str],
         str,
-        Optional[Tuple[str, m.Contract, m.Quote]],
+        tuple[str, m.Contract, m.Quote] | None,
     ]:
         last_g7_reason = "NO_QUOTE"
-        last_g7_blocked: Optional[Tuple[str, m.Contract, m.Quote]] = None
-        passing: List[Tuple[float, int, m.Contract, m.Quote, List[str]]] = []
-        missing_greek_keys: List[str] = []
+        last_g7_blocked: tuple[str, m.Contract, m.Quote] | None = None
+        passing: list[tuple[float, int, m.Contract, m.Quote, list[str]]] = []
+        missing_greek_keys: list[str] = []
         deltas_map = resolved_deltas if resolved_deltas is not None else {}
         for idx, cand in enumerate(candidates):
             cand_tags = list(shadow_tags)
@@ -1660,7 +1660,7 @@ class StrategyEngine:
         return None, None, list(shadow_tags), last_g7_reason, last_g7_blocked
 
     @staticmethod
-    def _compute_iv_pre5m_chg_pct(entry_telemetry: Dict[str, Any]) -> Optional[float]:
+    def _compute_iv_pre5m_chg_pct(entry_telemetry: dict[str, Any]) -> float | None:
         opt_iv = entry_telemetry.get("opt_iv")
         opt_iv_delta_5m = entry_telemetry.get("opt_iv_delta_5m")
         if opt_iv is None or opt_iv_delta_5m is None:
@@ -1679,15 +1679,15 @@ class StrategyEngine:
         snap: IndicatorSnapshot,
         setup_reason: str,
         sig_id: str,
-        shadow_tags: List[str],
-        open_positions: Dict[str, m.Position],
+        shadow_tags: list[str],
+        open_positions: dict[str, m.Position],
         now: datetime,
         *,
         underlying_key: str = "",
-        fut_key: Optional[str] = None,
-        u_drift_5m_atr: Optional[float] = None,
+        fut_key: str | None = None,
+        u_drift_5m_atr: float | None = None,
         defer_commit: bool = False,
-    ) -> Tuple[Optional[m.DecisionEvent], Optional[m.Signal], Optional[m.RiskVerdict]]:
+    ) -> tuple[m.DecisionEvent | None, m.Signal | None, m.RiskVerdict | None]:
         profile = cfg.get_symbol_profile(symbol, profile_key)
         lane = m.Lane(profile.lane)
         expiry = (
@@ -1715,21 +1715,22 @@ class StrategyEngine:
                 None,
             )
         atm, itm1 = self.resolver.resolve_strikes(symbol, bar.close, side, expiry)
-        otm1: Optional[m.Contract] = None
+        otm1: m.Contract | None = None
         if atm is not None and hasattr(self.resolver, "resolve_strike_band"):
             band = self.resolver.resolve_strike_band(
                 symbol, bar.close, side, expiry, width=1
             )
             for c in band:
-                if (side == m.Side.CE and c.strike > atm.strike) or (
+                is_otm = (side == m.Side.CE and c.strike > atm.strike) or (
                     side == m.Side.PE and c.strike < atm.strike
+                )
+                if is_otm and (
+                    otm1 is None
+                    or abs(c.strike - atm.strike) < abs(otm1.strike - atm.strike)
                 ):
-                    if otm1 is None or abs(c.strike - atm.strike) < abs(
-                        otm1.strike - atm.strike
-                    ):
-                        otm1 = c
-        candidates: List[m.Contract] = []
-        seen_ckeys: Set[str] = set()
+                    otm1 = c
+        candidates: list[m.Contract] = []
+        seen_ckeys: set[str] = set()
         for cand in (atm, itm1, otm1):
             if cand is not None and cand.instrument_key not in seen_ckeys:
                 candidates.append(cand)
@@ -1750,7 +1751,7 @@ class StrategyEngine:
                 None,
             )
 
-        resolved_deltas: Dict[str, float] = {}
+        resolved_deltas: dict[str, float] = {}
         (
             chosen_contract,
             chosen_quote,
@@ -1784,7 +1785,7 @@ class StrategyEngine:
                 )
             g7_detail = ""
             if last_g7_reason == "OPT_QUOTE_STALE":
-                parts: List[str] = []
+                parts: list[str] = []
                 for cand in candidates:
                     cq = self.md.latest_quote(cand.instrument_key)
                     if cq is None:
@@ -2278,7 +2279,7 @@ class StrategyEngine:
         iv_pre5m_chg_pct = self._compute_iv_pre5m_chg_pct(entry_telemetry)
         entry_telemetry["iv_pre5m_chg_pct"] = iv_pre5m_chg_pct
         entry_telemetry["opt_iv_ready_5m"] = iv_pre5m_chg_pct is not None
-        warmup_blind_filters: List[str] = []
+        warmup_blind_filters: list[str] = []
         if (
             opt_drift_r is None
             and cfg.filter_action("EXHAUSTION_EXTENDED", profile_key) == "LIVE"
@@ -2426,11 +2427,11 @@ class StrategyEngine:
         sig_id: str,
         chosen_contract: m.Contract,
         chosen_quote: m.Quote,
-        chosen_shadow_tags: List[str],
-        open_positions: Dict[str, m.Position],
+        chosen_shadow_tags: list[str],
+        open_positions: dict[str, m.Position],
         now: datetime,
         defer_commit: bool = False,
-    ) -> Tuple[Optional[m.DecisionEvent], Optional[m.Signal], Optional[m.RiskVerdict]]:
+    ) -> tuple[m.DecisionEvent | None, m.Signal | None, m.RiskVerdict | None]:
         verdict = self.risk.evaluate(sig, profile, open_positions, now)
         if not verdict.approved:
             self._maybe_spawn_ghost(

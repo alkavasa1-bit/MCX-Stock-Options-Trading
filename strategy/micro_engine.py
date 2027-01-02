@@ -13,11 +13,11 @@ Pure price/liquidity-structure + live multi-window option-book coherence engine:
 
 from __future__ import annotations
 
-from datetime import datetime
 import json
 import logging
-from typing import Any, Dict, List, Optional, Set, Tuple
 import uuid
+from datetime import datetime
+from typing import Any
 
 from core import clock
 from core import config as cfg
@@ -46,16 +46,16 @@ class MicroEngine:
         md: MarketDataStore,
         resolver: InstrumentResolver,
         *,
-        shadow_lab: Optional[Any] = None,
+        shadow_lab: Any | None = None,
     ) -> None:
         self.md = md
         self.resolver = resolver
         self.shadow_lab = shadow_lab
         self._day_iso: str = ""
-        self._last_eval_ts: Dict[str, float] = {}
-        self._break_hold: Dict[Tuple[str, str, str], Tuple[float, int]] = {}
-        self._sweep_state: Dict[Tuple[str, str, str], float] = {}
-        self._seen_keys: Set[Tuple[str, str, str, str, str, str]] = set()
+        self._last_eval_ts: dict[str, float] = {}
+        self._break_hold: dict[tuple[str, str, str], tuple[float, int]] = {}
+        self._sweep_state: dict[tuple[str, str, str], float] = {}
+        self._seen_keys: set[tuple[str, str, str, str, str, str]] = set()
 
     def _roll_day(self, day_iso: str) -> None:
         if self._day_iso == day_iso:
@@ -113,13 +113,13 @@ class MicroEngine:
         profile: cfg.AssetProfile,
         snap: IndicatorSnapshot,
         now: datetime,
-    ) -> List[Tuple[str, m.Side, float]]:
+    ) -> list[tuple[str, m.Side, float]]:
         """Returns pure structural (level_key, break_side, level_px) tuples.
 
         Resistance levels pair with CE on break (PE on sweep-reversal);
         support levels pair with PE on break (CE on sweep-reversal).
         """
-        levels: List[Tuple[str, m.Side, float]] = []
+        levels: list[tuple[str, m.Side, float]] = []
         if snap.pdh > 0:
             levels.append(("PDH", m.Side.CE, float(snap.pdh)))
         if snap.pdl > 0:
@@ -168,10 +168,10 @@ class MicroEngine:
         symbol: str,
         u_ltp: float,
         atr14: float,
-        levels: List[Tuple[str, m.Side, float]],
+        levels: list[tuple[str, m.Side, float]],
         mp: cfg.MicroSymbolProfile,
         now_ts: float,
-    ) -> List[Tuple[str, m.Side, str, float]]:
+    ) -> list[tuple[str, m.Side, str, float]]:
         """Updates break+hold and sweep+reclaim state machines; returns triggered tuples
         `(setup_name, side, level_key, level_px)`.
         """
@@ -182,7 +182,7 @@ class MicroEngine:
         sweep_max_exc = float(mp.sweep_max_exc_atr) * eff_atr
         reclaim_buf = max(0.02, float(mp.sweep_reclaim_buf_atr) * eff_atr)
 
-        triggers: List[Tuple[str, m.Side, str, float]] = []
+        triggers: list[tuple[str, m.Side, str, float]] = []
         allowed = set(mp.allowed_micro_setups)
 
         for lvl_key, break_side, lvl_px in levels:
@@ -226,7 +226,7 @@ class MicroEngine:
         self,
         side: m.Side,
         u_ltp: float,
-        wall_strike: Optional[float],
+        wall_strike: float | None,
         mp: cfg.MicroSymbolProfile,
     ) -> bool:
         if wall_strike is None or wall_strike <= 0.0 or u_ltp <= 0.0:
@@ -247,8 +247,8 @@ class MicroEngine:
         u_ltp: float,
         side: m.Side,
         now: datetime,
-        oi_wall_ahead: Optional[float],
-    ) -> Optional[Tuple[m.Contract, m.Quote, float, float]]:
+        oi_wall_ahead: float | None,
+    ) -> tuple[m.Contract, m.Quote, float, float] | None:
         """Selects best [ATM, ITM-1, OTM-1] candidate using WS-only Greeks (zero REST)."""
         expiry = (
             self.resolver.resolve_aligned_expiry(
@@ -263,26 +263,27 @@ class MicroEngine:
             return None
 
         atm, itm1 = self.resolver.resolve_strikes(symbol, u_ltp, side, expiry)
-        otm1: Optional[m.Contract] = None
+        otm1: m.Contract | None = None
         if atm is not None and hasattr(self.resolver, "resolve_strike_band"):
             band = self.resolver.resolve_strike_band(symbol, u_ltp, side, expiry, width=1)
             for c in band:
-                if (side == m.Side.CE and c.strike > atm.strike) or (
+                is_otm = (side == m.Side.CE and c.strike > atm.strike) or (
                     side == m.Side.PE and c.strike < atm.strike
+                )
+                if is_otm and (
+                    otm1 is None
+                    or abs(c.strike - atm.strike) < abs(otm1.strike - atm.strike)
                 ):
-                    if otm1 is None or abs(c.strike - atm.strike) < abs(
-                        otm1.strike - atm.strike
-                    ):
-                        otm1 = c
+                    otm1 = c
 
-        candidates: List[m.Contract] = []
-        seen: Set[str] = set()
+        candidates: list[m.Contract] = []
+        seen: set[str] = set()
         for c in (atm, itm1, otm1):
             if c is not None and c.instrument_key not in seen:
                 candidates.append(c)
                 seen.add(c.instrument_key)
 
-        best: Optional[Tuple[float, m.Contract, m.Quote, float]] = None
+        best: tuple[float, m.Contract, m.Quote, float] | None = None
         qty_mult = 1 if profile.exchange == "MCX_FO" else 0
         for cand in candidates:
             q = self.md.latest_quote(cand.instrument_key)
@@ -329,7 +330,7 @@ class MicroEngine:
         opt_risk_pts: float,
         mp: cfg.MicroSymbolProfile,
         now: datetime,
-    ) -> Tuple[bool, Optional[float], Optional[float]]:
+    ) -> tuple[bool, float | None, float | None]:
         """Horizon-2 coherence check with explicit readiness guards for new strikes."""
         min_ticks = int(getattr(cfg, "EVAP_BID_MIN_TICKS", 5))
         if opt_ms.ticks_seen < min_ticks:
@@ -349,12 +350,12 @@ class MicroEngine:
 
         px_1m = self.md.price_ago(contract.instrument_key, 60.0, now=now)
         px_5m = self.md.price_ago(contract.instrument_key, 300.0, now=now)
-        drift_1m_pct: Optional[float] = (
+        drift_1m_pct: float | None = (
             round(((opt_q.mid - px_1m) / px_1m) * 100.0, 3)
             if (px_1m is not None and px_1m > 0.0 and opt_q.mid > 0.0)
             else None
         )
-        drift_5m_r: Optional[float] = (
+        drift_5m_r: float | None = (
             round((opt_q.mid - px_5m) / max(0.01, opt_risk_pts), 3)
             if (px_5m is not None and px_5m > 0.0 and opt_risk_pts > 0.0)
             else None
@@ -374,8 +375,8 @@ class MicroEngine:
         quote: m.Quote,
         now: datetime,
         *,
-        fut_key: Optional[str] = None,
-    ) -> List[m.Signal]:
+        fut_key: str | None = None,
+    ) -> list[m.Signal]:
         """Throttled per-symbol evaluation (max once per `eval_interval_sec`)."""
         if quote.ltp <= 0.0 or quote.is_snapshot:
             return []
@@ -407,7 +408,7 @@ class MicroEngine:
         bucket_15m = f"{now.hour:02d}:{(now.minute // 15) * 15:02d}"
         flow_key = fut_key or underlying_key
         u_ms = self.md.microstructure(flow_key, now=now)
-        emitted: List[m.Signal] = []
+        emitted: list[m.Signal] = []
 
         expiry = (
             self.resolver.resolve_aligned_expiry(
@@ -418,8 +419,8 @@ class MicroEngine:
                 symbol, profile.min_dte_trading_days, now.date()
             )
         )
-        ce_band: List[m.Contract] = []
-        pe_band: List[m.Contract] = []
+        ce_band: list[m.Contract] = []
+        pe_band: list[m.Contract] = []
         if expiry is not None and hasattr(self.resolver, "resolve_strike_band"):
             ce_band = self.resolver.resolve_strike_band(
                 symbol, u_ltp, m.Side.CE, expiry, width=3
@@ -486,7 +487,7 @@ class MicroEngine:
                 if u_ms.cvd_180s_ready
                 else None
             )
-            telem: Dict[str, Any] = {
+            telem: dict[str, Any] = {
                 "engine": "MICRO_V5_SHADOW",
                 "level_key": lvl_key,
                 "level_px": round(lvl_px, 4),
@@ -548,7 +549,7 @@ class MicroEngine:
                         detail=json.dumps(telem, separators=(",", ":")),
                         fallback_delta=live_delta,
                     )
-                except Exception as exc:
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
                     log.debug("Micro shadow spawn failed for %s: %s", symbol, exc)
 
         return emitted

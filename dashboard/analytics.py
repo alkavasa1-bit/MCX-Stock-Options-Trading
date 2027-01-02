@@ -5,12 +5,12 @@ Version A/B Comparator, Breakdown Matrices, Gate Funnel, and Decision Advisor.
 
 from __future__ import annotations
 
-from collections import defaultdict
-from datetime import datetime
 import logging
 import math
+from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from core import clock
 from core import config as cfg
@@ -35,7 +35,7 @@ def compute_trade_giveback(
     net_r: float,
     net_pnl_inr: float,
     one_r_inr: float,
-) -> Dict[str, Optional[float]]:
+) -> dict[str, float | None]:
     """Canonical SSOT giveback and capture-% on a consistent NET basis (no mixed
     NET-R / GROSS-INR drift).
     """
@@ -88,7 +88,7 @@ _RT_BIAS_SHORT = {
 }
 
 
-def _opt_num(v: Any) -> Optional[float]:
+def _opt_num(v: Any) -> float | None:
     """Float coercion that preserves None (never fabricates a 0.0 metric)."""
     if v is None:
         return None
@@ -99,9 +99,9 @@ def _opt_num(v: Any) -> Optional[float]:
     return f if math.isfinite(f) else None
 
 
-def fmt_compact_int(v: Optional[float], signed: bool = False) -> str:
+def fmt_compact_int(v: float | None, signed: bool = False) -> str:
     """Compact OI/delta formatter: 12,400 -> 12.4K (optional explicit sign)."""
-    n = int(round(_opt_num(v) or 0.0))
+    n = round(_opt_num(v) or 0.0)
     if n == 0:
         return "0"
     sign = "-" if n < 0 else ("+" if signed else "")
@@ -114,7 +114,7 @@ def fmt_compact_int(v: Optional[float], signed: bool = False) -> str:
 
 
 def _fmt_age_short(sec: float) -> str:
-    s = max(0, int(round(sec)))
+    s = max(0, round(sec))
     if s < 60:
         return f"{s}s"
     if s < 3600:
@@ -124,10 +124,10 @@ def _fmt_age_short(sec: float) -> str:
 
 def _classify_option_quadrant(
     side: str,
-    oi_delta: Optional[float],
-    oi_base: Optional[float],
-    prem_chg: Optional[float],
-) -> Tuple[int, Optional[str], Optional[float]]:
+    oi_delta: float | None,
+    oi_base: float | None,
+    prem_chg: float | None,
+) -> tuple[int, str | None, float | None]:
     """Option price × OI 4-quadrant classifier (+1 Call favored, -1 Put favored).
 
     CE: OI↑ + prem↑ = buying (+1), OI↑ + prem↓ = writing (-1),
@@ -156,10 +156,10 @@ def _classify_option_quadrant(
 
 
 def build_option_positioning_read(
-    raw: Optional[Dict[str, Any]],
+    raw: dict[str, Any] | None,
     *,
-    underlying: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    underlying: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Option-aware, intraday-first Call/Put tape read (strictly display-only).
 
     Score range [-5, +5] (+ = Call favored, - = Put favored):
@@ -183,7 +183,7 @@ def build_option_positioning_read(
             "title_s": f"Display-only Call/Put Read: {ex_label} session is currently closed.",
         }
 
-    warming: Dict[str, Any] = {
+    warming: dict[str, Any] = {
         "ready": False,
         "state": "warming",
         "verdict_s": "WARMING",
@@ -224,7 +224,7 @@ def build_option_positioning_read(
         }
 
     if ce_p15 is not None and pe_p15 is not None:
-        prem_win: Optional[str] = "15m"
+        prem_win: str | None = "15m"
         ce_pi, pe_pi = float(ce_p15), float(pe_p15)
     elif ce_p5 is not None and pe_p5 is not None:
         prem_win = "5m"
@@ -270,11 +270,11 @@ def build_option_positioning_read(
         return warming
 
     score = 0
-    reason_parts: List[str] = []
-    detail_parts: List[str] = []
+    reason_parts: list[str] = []
+    detail_parts: list[str] = []
 
     # 1) Intraday CE vs PE premium shift (max ±2; Day% fallback capped at ±1)
-    prem_diff: Optional[float] = None
+    prem_diff: float | None = None
     if prem_win is not None and ce_pi is not None and pe_pi is not None:
         prem_diff = ce_pi - pe_pi
         if prem_diff >= OPT_INTRA_PREM_STRONG_PP:
@@ -421,10 +421,10 @@ def build_option_positioning_read(
 
 
 def build_tape_movement_read(
-    row: Optional[Dict[str, Any]],
+    row: dict[str, Any] | None,
     *,
     exchange_open: bool = True,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Formats already-computed daemon radar movement/flow fields for the
     Live Instrument Tape (display-only; zero fabrication).
     """
@@ -463,13 +463,13 @@ def build_tape_movement_read(
         mom_s = "5m —"
         mom_sign = 0
 
-    meta_parts: List[str] = []
+    meta_parts: list[str] = []
     if rng is not None:
         meta_parts.append(f"R{rng:.0f}%")
     if rs is not None and str(row.get("exchange") or "") == "NSE_FO":
         meta_parts.append(f"RS {rs:+.2f}%")
 
-    sub_parts: List[str] = []
+    sub_parts: list[str] = []
     sub_tone = ""
     if oi_reg in _OI_REGIME_SHORT:
         lbl, tone = _OI_REGIME_SHORT[oi_reg]
@@ -483,7 +483,7 @@ def build_tape_movement_read(
     if ofi_ready and ofi_z is not None:
         sub_parts.append(f"OFI {ofi_z:+.2f}")
 
-    tip_parts: List[str] = []
+    tip_parts: list[str] = []
     if m1 is not None:
         tip_parts.append(f"1m {m1:+.2f}%")
     if m5 is not None:
@@ -527,9 +527,9 @@ def build_tape_movement_read(
 
 def compute_max_dd_pcts(
     max_dd_inr: float,
-    daily_loss_cap_rs: Optional[float] = None,
-    equity_rs: Optional[float] = None,
-) -> Dict[str, float]:
+    daily_loss_cap_rs: float | None = None,
+    equity_rs: float | None = None,
+) -> dict[str, float]:
     """Computes drawdown percentage against account equity (paper data-collection mode has no daily loss cap)."""
     eq = float(cfg.ACCOUNT_CAPITAL_RS) if equity_rs is None else float(equity_rs)
     cap = eq if daily_loss_cap_rs is None else float(daily_loss_cap_rs)
@@ -540,7 +540,7 @@ def compute_max_dd_pcts(
     }
 
 
-def load_closed_trades(reports_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+def load_closed_trades(reports_dir: Path | None = None) -> list[dict[str, Any]]:
     rdir = reports_dir or cfg.REPORTS_DIR
     fp = rdir / "trades.jsonl"
     return read_jsonl(
@@ -551,11 +551,11 @@ def load_closed_trades(reports_dir: Optional[Path] = None) -> List[Dict[str, Any
     )
 
 
-def empty_trade_stats(**extra: Any) -> Dict[str, Any]:
+def empty_trade_stats(**extra: Any) -> dict[str, Any]:
     """Shared zero-trade KPI skeleton reused across analytics, governance, and dashboard
     slices.
     """
-    base: Dict[str, Any] = {
+    base: dict[str, Any] = {
         "trades": 0,
         "wins": 0,
         "losses": 0,
@@ -572,7 +572,7 @@ def empty_trade_stats(**extra: Any) -> Dict[str, Any]:
     return base
 
 
-def compute_core_trade_metrics(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+def compute_core_trade_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Shared chronological trade ledger accumulator for analytics & dashboard slices."""
     ordered_rows = sorted(
         rows, key=lambda r: str(r.get("exit_ts") or r.get("entry_ts") or "")
@@ -606,11 +606,9 @@ def compute_core_trade_metrics(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
             losses += 1
             gross_loss_inr += abs(net)
         cum_inr += net
-        if cum_inr > peak_inr:
-            peak_inr = cum_inr
+        peak_inr = max(peak_inr, cum_inr)
         dd = peak_inr - cum_inr
-        if dd > max_dd_inr:
-            max_dd_inr = dd
+        max_dd_inr = max(max_dd_inr, dd)
     pf = (
         gross_win_inr / gross_loss_inr
         if gross_loss_inr > 0
@@ -635,8 +633,8 @@ def compute_core_trade_metrics(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def _compute_group_kpis(
-    rows: List[Dict[str, Any]], capital_rs: Optional[float] = None
-) -> Dict[str, Any]:
+    rows: list[dict[str, Any]], capital_rs: float | None = None
+) -> dict[str, Any]:
     cap_rs = float(cfg.ACCOUNT_CAPITAL_RS) if capital_rs is None else float(capital_rs)
     n = len(rows)
     if n == 0:
@@ -665,9 +663,9 @@ def _compute_group_kpis(
 
     win_r_sum = 0.0
     loss_r_sum = 0.0
-    capture_vals: List[float] = []
+    capture_vals: list[float] = []
     giveback_sum = 0.0
-    daily_pnl: Dict[str, float] = defaultdict(float)
+    daily_pnl: dict[str, float] = defaultdict(float)
 
     for r in ordered_rows:
         net = float(r.get("net_pnl_inr", 0.0))
@@ -743,15 +741,15 @@ def _compute_group_kpis(
 
 
 def get_performance_summary(
-    reports_dir: Optional[Path] = None,
-    trades: Optional[List[Dict[str, Any]]] = None,
-) -> Dict[str, Any]:
+    reports_dir: Path | None = None,
+    trades: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Computes overall, per-lane, and per-symbol portfolio analytics."""
     rows = load_closed_trades(reports_dir) if trades is None else list(trades)
     total_cap = float(cfg.ACCOUNT_CAPITAL_RS)
 
-    by_lane_rows: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    by_sym_rows: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    by_lane_rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_sym_rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
         by_lane_rows[str(r.get("lane", "UNKNOWN"))].append(r)
         by_sym_rows[str(r.get("symbol", "UNKNOWN"))].append(r)
@@ -773,7 +771,7 @@ def get_performance_summary(
     }
 
 
-def compute_equity_and_drawdown(trades: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def compute_equity_and_drawdown(trades: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Returns chronological equity curve (gross vs net) and running drawdown for SVG
     charts.
     """
@@ -783,12 +781,11 @@ def compute_equity_and_drawdown(trades: List[Dict[str, Any]]) -> List[Dict[str, 
     gross_cum = 0.0
     net_cum = 0.0
     peak_net = 0.0
-    points: List[Dict[str, Any]] = []
+    points: list[dict[str, Any]] = []
     for idx, t in enumerate(ordered, 1):
         gross_cum += float(t.get("gross_pnl_inr", 0.0))
         net_cum += float(t.get("net_pnl_inr", 0.0))
-        if net_cum > peak_net:
-            peak_net = net_cum
+        peak_net = max(peak_net, net_cum)
         dd = peak_net - net_cum
         points.append(
             {
@@ -814,7 +811,7 @@ _LANE_DISPLAY = {
     "NSE_STOCKS": "NSE Stock Options",
 }
 
-FILTER_DISPLAY: Dict[str, str] = {
+FILTER_DISPLAY: dict[str, str] = {
     "EVAPORATING_BID": "Thin Bid Book (5-Tick Flow)",
     "EXHAUSTION_EXTENDED": "Extended / Exhausted (5m Drift ≥0.50R)",
     "ER13_EXHAUSTED": "ER(13) Exhausted (≥0.40)",
@@ -887,10 +884,10 @@ def _fmt_r_signed(val: float) -> str:
 
 
 def generate_daily_quant_brief(
-    reports_dir: Optional[Path] = None,
-    target_day: Optional[str] = None,
+    reports_dir: Path | None = None,
+    target_day: str | None = None,
     *,
-    now: Optional[datetime] = None,
+    now: datetime | None = None,
 ) -> Path:
     """Auto-generates a pure-Python nightly Quant Brief Markdown report at
     reports/quant_briefs/<YYYY-MM-DD>.md from closed trades, decisions, shadow
@@ -939,7 +936,7 @@ def generate_daily_quant_brief(
     ver = str(cfg.STRATEGY_VERSION)
     ckpt = str(getattr(cfg, "STRATEGY_CHECKPOINT", ""))
 
-    lines: List[str] = [f"# Nightly Quant Brief — {day}", ""]
+    lines: list[str] = [f"# Nightly Quant Brief — {day}", ""]
     if n_day == 0:
         lines.append(
             f"> **Verdict:** **₹0 Net** on 0 closed trades (quiet / standby session). "
@@ -991,7 +988,7 @@ def generate_daily_quant_brief(
 
     if n_day > 0:
         lines.extend(["", "## Setup & Lane Attribution", ""])
-        by_sl: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+        by_sl: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
         for t in day_trades:
             setup = str(t.get("setup_reason") or "UNKNOWN")
             lane = _LANE_DISPLAY.get(str(t.get("lane") or ""), str(t.get("lane") or ""))
@@ -1032,7 +1029,7 @@ def generate_daily_quant_brief(
             )
 
         lines.extend(["", "## Exit Architecture & Shadow Variants", ""])
-        by_exit: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        by_exit: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for t in day_trades:
             by_exit[str(t.get("exit_reason") or "UNKNOWN")].append(t)
         for ex_rsn, rows in sorted(
@@ -1059,9 +1056,9 @@ def generate_daily_quant_brief(
                 "TRACKING_POST_EXIT",
                 None,
             )
-            var_totals: Dict[str, float] = defaultdict(float)
-            var_paired_base: Dict[str, float] = defaultdict(float)
-            var_cnt: Dict[str, int] = defaultdict(int)
+            var_totals: dict[str, float] = defaultdict(float)
+            var_paired_base: dict[str, float] = defaultdict(float)
+            var_cnt: dict[str, int] = defaultdict(int)
             for st in sh_trades:
                 variants = st.get("variants") or {}
                 if not isinstance(variants, dict):
@@ -1109,8 +1106,8 @@ def generate_daily_quant_brief(
                         f"{_fmt_inr_signed(delta)} |"
                     )
 
-        def _collect_telem(key: str) -> List[float]:
-            vals: List[float] = []
+        def _collect_telem(key: str) -> list[float]:
+            vals: list[float] = []
             for t in day_trades:
                 et = t.get("entry_telemetry") or {}
                 if isinstance(et, dict) and et.get(key) is not None:
@@ -1173,14 +1170,14 @@ def generate_daily_quant_brief(
         if str(g.get("exit_ts") or g.get("entry_ts") or "")[:10] == day
         and g.get("exit_mark_source") != "STALE_LAST_KNOWN"
     ]
-    tagged_by_name: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    tagged_by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for t in day_trades:
         for tag in t.get("shadow_tags") or []:
             tagged_by_name[str(tag)].append(t)
     if ghosts or tagged_by_name:
         lines.extend(["", "## Filter Ghosts & Shadow Tag Diagnostics", ""])
         if ghosts:
-            by_tag: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+            by_tag: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for g in ghosts:
                 by_tag[str(g.get("tag") or "UNKNOWN")].append(g)
             saved = []
@@ -1228,12 +1225,12 @@ def generate_daily_quant_brief(
 
 
 def ensure_latest_quant_brief(
-    reports_dir: Optional[Path] = None,
+    reports_dir: Path | None = None,
     *,
-    today_iso: Optional[str] = None,
-    now: Optional[datetime] = None,
+    today_iso: str | None = None,
+    now: datetime | None = None,
     max_backfill_days: int = 5,
-) -> Optional[Path]:
+) -> Path | None:
     """Ensures recent completed trading days in trades.jsonl (and today if EOD
     daily_summary already exists) have a Markdown Quant Brief on disk. Returns
     the newest newly generated brief path, or None if already up to date.
@@ -1257,7 +1254,7 @@ def ensure_latest_quant_brief(
     if (rdir / f"daily_summary_{today}.json").is_file():
         completed_days.insert(0, today)
 
-    latest_written: Optional[Path] = None
+    latest_written: Path | None = None
     for day in reversed(completed_days):
         target = briefs_dir / f"{day}.md"
         if not target.is_file():

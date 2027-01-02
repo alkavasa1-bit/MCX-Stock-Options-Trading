@@ -4,22 +4,23 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, fields, replace
-from datetime import datetime
 import json
 import logging
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, fields, replace
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any
 
 from core import clock
 from core import config as cfg
+from core import models as m
 from core.io_utils import (
     append_jsonl_locked,
     atomic_write_json,
     atomic_write_text,
     file_lock,
 )
-from core import models as m
 from core.pricing import (
     book_price,
     compute_order_charges,
@@ -42,7 +43,7 @@ class _PendingExitVariant:
     trade_id: str
     variant_id: str
     mode: str
-    vspec: Dict[str, Any]
+    vspec: dict[str, Any]
     lane: str
     profile_key: str
     symbol: str
@@ -59,7 +60,7 @@ class _PendingExitVariant:
     be_buf_pts: float
     cur_sl: float
     peak: float
-    last_live: Optional[float]
+    last_live: float | None
     active_rung: int = 0
     sl_breach_ticks: int = 0
     side: str = ""
@@ -98,7 +99,7 @@ class _PendingExitVariant:
         bid: float,
         eff_sl: float,
         locked: bool,
-        prev_bid: Optional[float],
+        prev_bid: float | None,
         underlying_ltp: float = 0.0,
     ) -> bool:
         profile = self._profile()
@@ -152,7 +153,7 @@ class _PendingExitVariant:
     def is_profit_locked(self) -> bool:
         return exits.is_profit_locked(self)
 
-    def _update_confirmed_peak(self, bid: float) -> Tuple[Optional[float], float]:
+    def _update_confirmed_peak(self, bid: float) -> tuple[float | None, float]:
         prev_b = self.last_live
         conf_pk, self.last_live = exits.confirmed_peak(self.last_live, bid)
         if conf_pk > self.peak:
@@ -173,12 +174,12 @@ class _PendingExitVariant:
         underlying_ltp: float,
         profile: Any,
         tick: float,
-        opt_micro: Optional[Any] = None,
-    ) -> Optional[Tuple[float, str, str]]:
+        opt_micro: Any | None = None,
+    ) -> tuple[float, str, str] | None:
         prof_ovs = (self.vspec.get("profile_overrides") or {}).get(self.profile_key)
         if isinstance(prof_ovs, dict) and prof_ovs:
             profile = replace(profile, **prof_ovs)
-        scalar_ovs: Dict[str, Any] = {}
+        scalar_ovs: dict[str, Any] = {}
         for k in (
             "rung03_arm_r",
             "rung03_floor_r",
@@ -189,7 +190,7 @@ class _PendingExitVariant:
                 scalar_ovs[k] = float(self.vspec[k])
         if "extra_rungs" in self.vspec:
             raw_ex = self.vspec.get("extra_rungs") or ()
-            norm_ex: List[Tuple[float, float]] = []
+            norm_ex: list[tuple[float, float]] = []
             for item in raw_ex:
                 try:
                     norm_ex.append((float(item[0]), float(item[1])))
@@ -238,8 +239,7 @@ class _PendingExitVariant:
                 g2_sl = round_to_tick(
                     min(step_floor_px, self.peak - min_trail_pts), tick
                 )
-                if g2_sl > self.cur_sl:
-                    self.cur_sl = g2_sl
+                self.cur_sl = max(self.cur_sl, g2_sl)
 
         if r3_exit is not None:
             exit_px = self._apply_exit_slippage(bid, r3_exit)
@@ -287,8 +287,8 @@ class _PendingExitVariant:
         ts_iso: str,
         *,
         holding_trend: bool = False,
-        u_ofi_z: Optional[float] = None,
-    ) -> Optional[Tuple[float, str, str]]:
+        u_ofi_z: float | None = None,
+    ) -> tuple[float, str, str] | None:
         """Advances 5m bar counters and mirrors live EXIT_DEAD_TRADE."""
         del u_ofi_z
         self.bars_held += 1
@@ -321,7 +321,7 @@ class _PendingExitVariant:
             max(self.tick_size, round_to_tick(px - slip_pts, self.tick_size)), 4
         )
 
-    def _inr_ladder_spec(self) -> Dict[str, Any]:
+    def _inr_ladder_spec(self) -> dict[str, Any]:
         ladders = self.vspec.get("ladders") or {}
         if not isinstance(ladders, dict):
             return {}
@@ -338,14 +338,14 @@ class _PendingExitVariant:
         ts_iso: str,
         underlying_ltp: float,
         tick: float,
-    ) -> Optional[Tuple[float, str, str]]:
+    ) -> tuple[float, str, str] | None:
         spec = self._inr_ladder_spec()
         prev_b, _conf_pk = self._update_confirmed_peak(bid)
         units = max(1, int(self.units))
         lots = max(1, int(self.lots))
         peak_gain_inr = (self.peak - self.entry_fill) * float(units)
         raw_steps = spec.get("steps") or ()
-        steps: List[Tuple[float, float]] = []
+        steps: list[tuple[float, float]] = []
         for item in raw_steps:
             try:
                 steps.append((float(item[0]) * lots, float(item[1]) * lots))
@@ -353,7 +353,7 @@ class _PendingExitVariant:
                 continue
         steps.sort(key=lambda pair: pair[0])
 
-        best_floor_inr: Optional[float] = None
+        best_floor_inr: float | None = None
         reached_top = False
         for arm_inr, fl_inr in steps:
             if peak_gain_inr >= arm_inr:
@@ -379,8 +379,7 @@ class _PendingExitVariant:
                 )
                 cand_sl = max(cand_sl, min_green_px)
             cand_sl = max(tick, cand_sl)
-            if cand_sl > self.cur_sl:
-                self.cur_sl = cand_sl
+            self.cur_sl = max(self.cur_sl, cand_sl)
             if reached_top and self.cur_sl >= self.entry_fill:
                 self.active_rung = max(self.active_rung, 2)
                 self.exit_stage = "INR_TRAIL"
@@ -415,8 +414,8 @@ class _PendingExitVariant:
         ts_iso: str,
         underlying_ltp: float = 0.0,
         *,
-        opt_micro: Optional[Any] = None,
-    ) -> Optional[Tuple[float, str, str]]:
+        opt_micro: Any | None = None,
+    ) -> tuple[float, str, str] | None:
         """Advances variant state by one option bid tick. Returns (exit_px, exit_ts,
         exit_reason) if exited.
         """
@@ -438,15 +437,15 @@ class _PendingExitVariant:
         exit_ts: str,
         exit_rsn: str,
         *,
-        exit_mark_source: Optional[str] = None,
-    ) -> Dict[str, object]:
+        exit_mark_source: str | None = None,
+    ) -> dict[str, object]:
         gross = round((exit_px - self.entry_fill) * self.units, 2)
         sell_chg = compute_order_charges(self.exchange, "SELL", self.units, exit_px)[
             "total"
         ]
         total_chg = round(self.entry_chg + sell_chg, 2)
         net = round(gross - total_chg, 2)
-        out: Dict[str, object] = {
+        out: dict[str, object] = {
             "exit_time": exit_ts,
             "exit_price": exit_px,
             "exit_reason": exit_rsn,
@@ -465,8 +464,8 @@ class _PendingExitVariant:
         ts_iso: str,
         reason: str,
         *,
-        exit_mark_source: Optional[str] = None,
-    ) -> Dict[str, object]:
+        exit_mark_source: str | None = None,
+    ) -> dict[str, object]:
         tick = self.tick_size
         ref_bid = bid if bid > 0 else (self.last_live or self.entry_fill)
         exit_px = (
@@ -485,22 +484,22 @@ class ShadowEvaluator:
     ticks.
     """
 
-    def __init__(self, reports_dir: Optional[Path] = None) -> None:
+    def __init__(self, reports_dir: Path | None = None) -> None:
         self.reports_dir = reports_dir or cfg.REPORTS_DIR
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         self._shadow_file = self.reports_dir / "shadow_trades.jsonl"
         self._pending_file = self.reports_dir / "pending_exit_variants.json"
         # key: (trade_id, variant_id) -> _PendingExitVariant
-        self.pending_variants: Dict[Tuple[str, str], _PendingExitVariant] = {}
-        self._by_contract: Dict[str, Set[Tuple[str, str]]] = {}
+        self.pending_variants: dict[tuple[str, str], _PendingExitVariant] = {}
+        self._by_contract: dict[str, set[tuple[str, str]]] = {}
         self._load_pending_state()
 
-    def _add_pending(self, key: Tuple[str, str], pv: _PendingExitVariant) -> None:
+    def _add_pending(self, key: tuple[str, str], pv: _PendingExitVariant) -> None:
         self.pending_variants[key] = pv
         if pv.contract_key:
             self._by_contract.setdefault(pv.contract_key, set()).add(key)
 
-    def _pop_pending(self, key: Tuple[str, str]) -> Optional[_PendingExitVariant]:
+    def _pop_pending(self, key: tuple[str, str]) -> _PendingExitVariant | None:
         pv = self.pending_variants.pop(key, None)
         if pv is not None and pv.contract_key:
             bucket = self._by_contract.get(pv.contract_key)
@@ -511,7 +510,7 @@ class ShadowEvaluator:
         return pv
 
     def _build_tracker(
-        self, trade: m.ClosedTrade, variant_id: str, vspec: Dict[str, Any]
+        self, trade: m.ClosedTrade, variant_id: str, vspec: dict[str, Any]
     ) -> _PendingExitVariant:
         profile = cfg.get_symbol_profile(trade.symbol, trade.profile_key)
         tick = trade.tick_size or (0.10 if profile.lane == "MCX_CRUDE" else 0.05)
@@ -589,10 +588,10 @@ class ShadowEvaluator:
         self,
         trade: m.ClosedTrade,
         variant_id: str,
-        vspec: Dict[str, object],
+        vspec: dict[str, object],
         *,
         track_open: bool = False,
-    ) -> Tuple[Dict[str, object], Optional[_PendingExitVariant]]:
+    ) -> tuple[dict[str, object], _PendingExitVariant | None]:
         mode = str(vspec.get("mode", "BASELINE"))
         if mode == "BASELINE" or not trade.tick_trail:
             return (
@@ -611,7 +610,7 @@ class ShadowEvaluator:
             )
 
         tracker = self._build_tracker(trade, variant_id, vspec)
-        exited: Optional[Tuple[float, str, str]] = None
+        exited: tuple[float, str, str] | None = None
         for ts_iso, bid, u_ltp in trade.tick_trail:
             try:
                 dt = datetime.fromisoformat(ts_iso)
@@ -663,8 +662,8 @@ class ShadowEvaluator:
 
     def evaluate_closed_trade(
         self, trade: m.ClosedTrade, *, track_open: bool = False
-    ) -> Dict[str, object]:
-        variants_out: Dict[str, Dict[str, object]] = {}
+    ) -> dict[str, object]:
+        variants_out: dict[str, dict[str, object]] = {}
         added_pending = False
         for vid, spec in cfg.SHADOW_VARIANTS.items():
             res, pending = self._replay_variant_with_state(
@@ -675,7 +674,7 @@ class ShadowEvaluator:
                 self._add_pending((trade.trade_id, vid), pending)
                 added_pending = True
 
-        rec: Dict[str, object] = {
+        rec: dict[str, object] = {
             "trade_id": trade.trade_id,
             "lane": trade.lane.value,
             "symbol": trade.symbol,
@@ -703,7 +702,7 @@ class ShadowEvaluator:
             self.persist_state()
         return rec
 
-    def active_contract_keys(self) -> Set[str]:
+    def active_contract_keys(self) -> set[str]:
         return {
             pv.contract_key for pv in self.pending_variants.values() if pv.contract_key
         }
@@ -719,7 +718,7 @@ class ShadowEvaluator:
     @staticmethod
     def _sized_exit_bid(
         pv: _PendingExitVariant, quote: m.Quote, now: datetime
-    ) -> Optional[float]:
+    ) -> float | None:
         if pv.lots <= 0 or pv.lot_size <= 0:
             return None
         stub_c = m.Contract(
@@ -743,17 +742,17 @@ class ShadowEvaluator:
         now: datetime,
         underlying_ltp: float = 0.0,
         *,
-        quote: Optional[m.Quote] = None,
-        opt_micro: Optional[Any] = None,
-    ) -> List[Tuple[str, str, Dict[str, object]]]:
+        quote: m.Quote | None = None,
+        opt_micro: Any | None = None,
+    ) -> list[tuple[str, str, dict[str, object]]]:
         """Advances all post-exit pending variants on instrument_key and persists any
         completed exits.
         """
         if bid <= 0 or not self.pending_variants:
             return []
         ts_iso = now.isoformat()
-        completed: List[Tuple[str, str, Dict[str, object]]] = []
-        updates_by_trade: Dict[str, Dict[str, Dict[str, object]]] = {}
+        completed: list[tuple[str, str, dict[str, object]]] = []
+        updates_by_trade: dict[str, dict[str, dict[str, object]]] = {}
 
         keys = list(self._by_contract.get(instrument_key, ()))
         if not keys:
@@ -791,10 +790,8 @@ class ShadowEvaluator:
         now: datetime,
         md: Any,
         *,
-        trend_ctx_fn: Optional[
-            Callable[[str, str, m.Side, datetime], Tuple[bool, Optional[float]]]
-        ] = None,
-    ) -> List[Tuple[str, str, Dict[str, object]]]:
+        trend_ctx_fn: Callable[[str, str, m.Side, datetime], tuple[bool, float | None]] | None = None,
+    ) -> list[tuple[str, str, dict[str, object]]]:
         """Drives 5m Dead-Trade and Stagnation guards on post-exit pending variants
         (parity with PositionManager.on_5m_bar_close).
         """
@@ -803,8 +800,8 @@ class ShadowEvaluator:
         bucket = now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
         bucket_iso = bucket.isoformat()
         ts_iso = now.isoformat()
-        completed: List[Tuple[str, str, Dict[str, object]]] = []
-        updates_by_trade: Dict[str, Dict[str, Dict[str, object]]] = {}
+        completed: list[tuple[str, str, dict[str, object]]] = []
+        updates_by_trade: dict[str, dict[str, dict[str, object]]] = {}
         changed = False
         for key, pv in list(self.pending_variants.items()):
             if pv.last_5m_eval_bucket_iso == bucket_iso:
@@ -862,15 +859,15 @@ class ShadowEvaluator:
         underlying_ltp: float,
         md: Any,
         now: datetime,
-    ) -> List[Tuple[str, str, Dict[str, object]]]:
+    ) -> list[tuple[str, str, dict[str, object]]]:
         """Evaluates underlying SL breaches on live underlying ticks for post-exit
         pending variants (parity with PositionManager and ShadowLab).
         """
         if underlying_ltp <= 0 or not self.pending_variants:
             return []
         ts_iso = now.isoformat()
-        completed: List[Tuple[str, str, Dict[str, object]]] = []
-        updates_by_trade: Dict[str, Dict[str, Dict[str, object]]] = {}
+        completed: list[tuple[str, str, dict[str, object]]] = []
+        updates_by_trade: dict[str, dict[str, dict[str, object]]] = {}
         for key, pv in list(self.pending_variants.items()):
             if (
                 pv.symbol != symbol
@@ -925,7 +922,7 @@ class ShadowEvaluator:
         """
         if not self.pending_variants:
             return 0
-        updates_by_trade: Dict[str, Dict[str, Dict[str, object]]] = {}
+        updates_by_trade: dict[str, dict[str, dict[str, object]]] = {}
         closed = 0
         for key, pv in list(self.pending_variants.items()):
             if pv.exchange != "MCX_FO" or pv.is_profit_locked():
@@ -966,8 +963,8 @@ class ShadowEvaluator:
         md: Any,
         now: datetime,
         *,
-        lane_filter: Optional[m.Lane] = None,
-        before_day: Optional[str] = None,
+        lane_filter: m.Lane | None = None,
+        before_day: str | None = None,
         force_mark: bool = False,
     ) -> int:
         """Flattens open post-exit variants (at EOD, prior-day recovery, or shutdown)
@@ -976,7 +973,7 @@ class ShadowEvaluator:
         """
         if not self.pending_variants:
             return 0
-        updates_by_trade: Dict[str, Dict[str, Dict[str, object]]] = {}
+        updates_by_trade: dict[str, dict[str, dict[str, object]]] = {}
         closed = 0
         lane_val = lane_filter.value if lane_filter is not None else None
 
@@ -987,7 +984,7 @@ class ShadowEvaluator:
                 continue
             q = md.latest_quote(pv.contract_key) if md is not None else None
             fresh = bool(q and q.is_fresh(now, effective_quote_max_age(q)))
-            mark_src: Optional[str] = None
+            mark_src: str | None = None
             if fresh and q is not None and (q.bid > 0 or q.ltp > 0):
                 bid = q.bid if q.bid > 0 else q.ltp
             elif force_mark:
@@ -1016,10 +1013,10 @@ class ShadowEvaluator:
         return closed
 
     def _parse_shadow_lines(
-        self, lines: List[str], target_tids: Dict[str, Dict[str, Dict[str, object]]]
-    ) -> Tuple[List[Optional[Dict[str, Any]]], Dict[str, int]]:
-        last_idx: Dict[str, int] = {}
-        parsed: List[Optional[Dict[str, Any]]] = []
+        self, lines: list[str], target_tids: dict[str, dict[str, dict[str, object]]]
+    ) -> tuple[list[dict[str, Any] | None], dict[str, int]]:
+        last_idx: dict[str, int] = {}
+        parsed: list[dict[str, Any] | None] = []
         for idx, ln in enumerate(lines):
             if not ln.strip():
                 parsed.append(None)
@@ -1036,7 +1033,7 @@ class ShadowEvaluator:
         return parsed, last_idx
 
     def _apply_shadow_updates(
-        self, updates_by_trade: Dict[str, Dict[str, Dict[str, object]]]
+        self, updates_by_trade: dict[str, dict[str, dict[str, object]]]
     ) -> None:
         """Atomically updates finalized variant outcomes in shadow_trades.jsonl under
         per-path lock.
@@ -1064,7 +1061,7 @@ class ShadowEvaluator:
                     changed = True
                 if changed:
                     atomic_write_text(self._shadow_file, "\n".join(lines) + "\n")
-        except Exception as exc:
+        except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
             log.warning(
                 "Failed to update shadow_trades.jsonl with post-exit variants: %s", exc
             )
@@ -1073,7 +1070,7 @@ class ShadowEvaluator:
         try:
             payload = [asdict(pv) for pv in self.pending_variants.values()]
             atomic_write_json(self._pending_file, payload, indent=2)
-        except Exception as exc:
+        except (OSError, TypeError, ValueError) as exc:
             log.warning("Failed persisting pending_exit_variants.json: %s", exc)
 
     def _load_pending_state(self) -> None:
@@ -1092,5 +1089,5 @@ class ShadowEvaluator:
                 filtered = {k: v for k, v in item.items() if k in valid_keys}
                 pv = _PendingExitVariant(**filtered)
                 self._add_pending((pv.trade_id, pv.variant_id), pv)
-        except Exception as exc:
+        except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError) as exc:
             log.warning("Failed loading pending_exit_variants.json: %s", exc)

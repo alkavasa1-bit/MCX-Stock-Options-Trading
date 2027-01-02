@@ -4,8 +4,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from datetime import date, datetime
-from typing import Any, Callable, Dict, Iterable, Optional, Set, Tuple
+from typing import Any
 
 from core import clock
 from core import config as cfg
@@ -23,20 +24,20 @@ class RiskManager:
     """
 
     def __init__(self) -> None:
-        self._day: Optional[date] = None
-        self._lane_pnl: Dict[str, float] = {}
-        self._lane_booked_high: Dict[str, float] = {}
-        self._lane_day_r: Dict[str, float] = {}
-        self._lane_trades: Dict[str, int] = {}
-        self._lane_wins: Dict[str, int] = {}
-        self._lane_losses: Dict[str, int] = {}
-        self._lane_win_inr: Dict[str, float] = {}
-        self._lane_win_gross_inr: Dict[str, float] = {}
-        self._lane_loss_inr: Dict[str, float] = {}
-        self._lane_max_dd_inr: Dict[str, float] = {}
-        self._lane_charges_inr: Dict[str, float] = {}
-        self._symbol_trades_today: Dict[str, int] = {}
-        self._manual_lane_paused: Set[str] = set()
+        self._day: date | None = None
+        self._lane_pnl: dict[str, float] = {}
+        self._lane_booked_high: dict[str, float] = {}
+        self._lane_day_r: dict[str, float] = {}
+        self._lane_trades: dict[str, int] = {}
+        self._lane_wins: dict[str, int] = {}
+        self._lane_losses: dict[str, int] = {}
+        self._lane_win_inr: dict[str, float] = {}
+        self._lane_win_gross_inr: dict[str, float] = {}
+        self._lane_loss_inr: dict[str, float] = {}
+        self._lane_max_dd_inr: dict[str, float] = {}
+        self._lane_charges_inr: dict[str, float] = {}
+        self._symbol_trades_today: dict[str, int] = {}
+        self._manual_lane_paused: set[str] = set()
 
     def set_lane_paused(self, lane_key: str, paused: bool) -> None:
         lk = str(lane_key or "").upper()
@@ -113,11 +114,11 @@ class RiskManager:
         self,
         lane: m.Lane,
         profile: cfg.AssetProfile,
-        now: Optional[datetime] = None,
+        now: datetime | None = None,
         open_count: int = 0,
         *,
         is_holiday: bool = False,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Structured telemetry per lane for the dashboard & audit logs."""
         lk = lane.value
         pnl = self._lane_pnl.get(lk, 0.0)
@@ -208,7 +209,7 @@ class RiskManager:
         self,
         signal: m.Signal,
         profile: cfg.AssetProfile,
-        open_positions: Dict[str, m.Position],
+        open_positions: dict[str, m.Position],
         now: datetime,
     ) -> m.RiskVerdict:
         """Gate G8: validates ONLY non-PnL technical/sanity guards and returns exact
@@ -283,12 +284,12 @@ class RiskManager:
 
 
 def restore_risk_manager(
-    trades: Iterable[Dict[str, Any]],
+    trades: Iterable[dict[str, Any]],
     today_iso: str,
     *,
-    prev_paused: Optional[Set[str]] = None,
-    on_error: Optional[Callable[[Exception], None]] = None,
-) -> Tuple[RiskManager, int]:
+    prev_paused: set[str] | None = None,
+    on_error: Callable[[Exception], None] | None = None,
+) -> tuple[RiskManager, int]:
     """Shared deterministic RiskManager restoration from closed-trade records.
 
     Deduplicates by trade_id and replays today's closed trades.
@@ -297,7 +298,7 @@ def restore_risk_manager(
     for lk in prev_paused or ():
         risk.set_lane_paused(lk, True)
     replayed = 0
-    seen_trade_ids: Set[str] = set()
+    seen_trade_ids: set[str] = set()
     for rec in trades:
         try:
             tid = str(rec.get("trade_id") or "").strip()
@@ -310,7 +311,7 @@ def restore_risk_manager(
             ct = m.ClosedTrade.from_record(rec)
             risk.record_closed_trade(ct, cfg.get_symbol_profile(ct.symbol, ct.profile_key))
             replayed += 1
-        except Exception as exc:
+        except (KeyError, ValueError, TypeError, AttributeError) as exc:
             if on_error is not None:
                 on_error(exc)
     return risk, replayed

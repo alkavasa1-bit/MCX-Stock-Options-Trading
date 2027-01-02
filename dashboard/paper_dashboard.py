@@ -2,25 +2,27 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta
 import hmac
 import json
 import logging
 import math
 import os
-from pathlib import Path
 import secrets
 import shlex
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, cast
 
 from flask import Flask, Response, jsonify, render_template, request
 
 from core import clock
 from core import config as cfg
+from core import models as m
 from core.io_utils import (
     build_state_snapshot_tail,
     default_radar_row,
@@ -29,13 +31,16 @@ from core.io_utils import (
     run_dashboard_server,
     spawn_detached_process,
 )
-from core import models as m
 from core.pricing import compute_order_charges
 from dashboard.analytics import (
     build_option_positioning_read,
     build_tape_movement_read,
     compute_trade_giveback,
+)
+from dashboard.analytics import (
     num_sign as _sign,
+)
+from dashboard.analytics import (
     safe_float as _sf,
 )
 from dashboard.forensics import (
@@ -64,7 +69,7 @@ _PARSE_ERRORS_LOCK = threading.Lock()
 _PARSE_ERRORS = 0
 
 _JSONL_CACHE_LOCK = threading.Lock()
-_JSONL_ALL_CACHE: Dict[str, Tuple[Tuple[int, int, int], List[Dict[str, Any]]]] = {}
+_JSONL_ALL_CACHE: dict[str, tuple[tuple[int, int, int], list[dict[str, Any]]]] = {}
 _JSONL_CACHE_MAX_ENTRIES = 32
 
 SSE_LIVE_INTERVAL_SEC = 0.35
@@ -99,7 +104,7 @@ def _sanitize_json(obj: Any) -> Any:
     return obj
 
 
-def _check_csrf(csrf_token: str) -> Optional[Tuple[Dict[str, Any], int]]:
+def _check_csrf(csrf_token: str) -> tuple[dict[str, Any], int] | None:
     token_hdr = (request.headers.get("X-Titanium-Token") or "").strip()
     origin = (request.headers.get("Origin") or "").strip().rstrip("/")
     referer = (request.headers.get("Referer") or "").strip()
@@ -148,7 +153,7 @@ def _check_csrf(csrf_token: str) -> Optional[Tuple[Dict[str, Any], int]]:
     )
 
 
-def _file_stat_sig(path: Path) -> Optional[Tuple[int, int, int]]:
+def _file_stat_sig(path: Path) -> tuple[int, int, int] | None:
     try:
         st = path.stat()
     except OSError:
@@ -156,7 +161,7 @@ def _file_stat_sig(path: Path) -> Optional[Tuple[int, int, int]]:
     return (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
 
 
-def _read_jsonl_all(path: Path) -> List[Dict[str, Any]]:
+def _read_jsonl_all(path: Path) -> list[dict[str, Any]]:
     sig = _file_stat_sig(path)
     if sig is None:
         return []
@@ -173,9 +178,9 @@ def _read_jsonl_all(path: Path) -> List[Dict[str, Any]]:
     return [dict(r) for r in out]
 
 
-def _read_deduped_alerts_tail(path: Path, limit: int = 25) -> List[Dict[str, Any]]:
+def _read_deduped_alerts_tail(path: Path, limit: int = 25) -> list[dict[str, Any]]:
     raw = read_jsonl(path, tail=2000, reverse=True, on_error=_record_parse_error)
-    collapsed: List[Dict[str, Any]] = []
+    collapsed: list[dict[str, Any]] = []
     for rec in raw:
         key = (
             str(rec.get("level") or ""),
@@ -196,9 +201,9 @@ def _read_deduped_alerts_tail(path: Path, limit: int = 25) -> List[Dict[str, Any
     return collapsed
 
 
-def _iter_code_files(root: Optional[Path] = None) -> List[Path]:
+def _iter_code_files(root: Path | None = None) -> list[Path]:
     base = PKG_DIR if root is None else root
-    files: List[Path] = []
+    files: list[Path] = []
     for sub in (".", "core", "feed", "strategy", "execution", "shadow", "dashboard"):
         d = base / sub if sub != "." else base
         if d.is_dir():
@@ -213,9 +218,9 @@ def _iter_code_files(root: Optional[Path] = None) -> List[Path]:
     return files
 
 
-def _snapshot_code_mtimes(root: Optional[Path] = None) -> Dict[str, float]:
+def _snapshot_code_mtimes(root: Path | None = None) -> dict[str, float]:
     base = PKG_DIR if root is None else root
-    snap: Dict[str, float] = {}
+    snap: dict[str, float] = {}
     for fp in _iter_code_files(base):
         try:
             snap[fp.relative_to(base).as_posix()] = fp.stat().st_mtime
@@ -226,10 +231,10 @@ def _snapshot_code_mtimes(root: Optional[Path] = None) -> Dict[str, float]:
 
 
 def _detect_code_changes(
-    boot_mtimes: Dict[str, float], root: Optional[Path] = None
-) -> Dict[str, Any]:
+    boot_mtimes: dict[str, float], root: Path | None = None
+) -> dict[str, Any]:
     base = PKG_DIR if root is None else root
-    changed: List[str] = []
+    changed: list[str] = []
     for fp in _iter_code_files(base):
         try:
             cur = fp.stat().st_mtime
@@ -244,11 +249,11 @@ def _detect_code_changes(
     return {"code_changed": bool(changed), "changed_files": changed}
 
 
-def _load_open_positions_from_file(rdir: Path) -> List[Dict[str, Any]]:
+def _load_open_positions_from_file(rdir: Path) -> list[dict[str, Any]]:
     positions = load_open_positions_from_disk(rdir)
     if not positions:
         return []
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for tid, pos in positions.items():
         try:
             c = pos.contract
@@ -262,7 +267,7 @@ def _load_open_positions_from_file(rdir: Path) -> List[Dict[str, Any]]:
             open_risk_inr = round(
                 max(0.0, (pos.entry_fill - pos.current_opt_sl) * total_units + entry_chg), 2
             )
-            milestones: Dict[str, Any] = {}
+            milestones: dict[str, Any] = {}
             if pos.profile_key in cfg.PROFILES:
                 try:
                     prof = cfg.get_symbol_profile(pos.symbol, pos.profile_key)
@@ -274,7 +279,7 @@ def _load_open_positions_from_file(rdir: Path) -> List[Dict[str, Any]]:
                         pos.tick_size, lots=pos.lots,
                     )
                     milestones = exits.describe_exit_milestones(pos, prof, be_buf)
-                except Exception:
+                except (KeyError, TypeError, ValueError, ZeroDivisionError):
                     milestones = {}
             rows.append(
                 {
@@ -304,7 +309,7 @@ def _load_open_positions_from_file(rdir: Path) -> List[Dict[str, Any]]:
                     "milestones": milestones,
                 }
             )
-        except Exception as exc:
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
             log.debug("Skipping malformed open position %s: %s", tid, exc)
     return rows
 
@@ -312,10 +317,10 @@ def _load_open_positions_from_file(rdir: Path) -> List[Dict[str, Any]]:
 def _build_lane_status_from_trades(
     rdir: Path,
     now_ist: datetime,
-    open_positions: List[Dict[str, Any]],
+    open_positions: list[dict[str, Any]],
     *,
     is_holiday: bool = False,
-) -> Dict[str, Dict[str, Any]]:
+) -> dict[str, dict[str, Any]]:
     today_iso = now_ist.date().isoformat()
     risk, _ = restore_risk_manager(_read_jsonl_all(rdir / "trades.jsonl"), today_iso)
     by_ln = {
@@ -344,8 +349,8 @@ def _fmt_ttl(sec: int) -> str:
 
 
 def _build_live_view(
-    st: Dict[str, Any], rdir: Path, now_ist: datetime
-) -> Dict[str, Any]:
+    st: dict[str, Any], rdir: Path, now_ist: datetime
+) -> dict[str, Any]:
     """Server-formatted Dumb-Glass view for Tab 1 (Live Desk) — zero client math."""
     today_iso = now_ist.date().isoformat()
     all_trades = _read_jsonl_all(rdir / "trades.jsonl")
@@ -475,7 +480,7 @@ def _build_live_view(
         gb_inr = _sf(gb.get("giveback_net_inr"))
         gb_r = _sf(gb.get("giveback_net_r"))
         raw_tel = t.get("entry_telemetry")
-        tel: Dict[str, Any] = raw_tel if isinstance(raw_tel, dict) else {}
+        tel: dict[str, Any] = raw_tel if isinstance(raw_tel, dict) else {}
         hold_s = fmt_hold(_sf(tel.get("hold_duration_sec")) or _sf(t.get("bars_held")) * 300.0)
         closed_rows.append(
             {
@@ -503,7 +508,7 @@ def _build_live_view(
     lanes = []
     for lk, label in (("MCX_CRUDE", "MCX Crude"), ("MCX_NATGAS", "MCX NatGas"), ("NSE_STOCKS", "NSE Stocks")):
         raw_ls = lane_status.get(lk)
-        ls: Dict[str, Any] = raw_ls if isinstance(raw_ls, dict) else {}
+        ls: dict[str, Any] = raw_ls if isinstance(raw_ls, dict) else {}
         dpnl = _sf(ls.get("day_pnl_inr"))
         paused = bool(ls.get("manual_paused", False))
         locked_rsn = str(ls.get("lock_reason") or "")
@@ -594,7 +599,7 @@ def _build_live_view(
         )
 
     # Attention Rail (empty when healthy; surfaces only actionable operational warnings)
-    attention: List[Dict[str, str]] = []
+    attention: list[dict[str, str]] = []
     if not st.get("market_closed") and not st.get("feed_paused") and not st.get("ws_connected"):
         attention.append(
             {
@@ -649,16 +654,16 @@ def _build_live_view(
 @dataclass
 class _DashboardCtx:
     app: Flask
-    state_provider: Callable[[], Dict[str, Any]]
+    state_provider: Callable[[], dict[str, Any]]
     rdir: Path
-    boot_mtimes: Dict[str, float]
+    boot_mtimes: dict[str, float]
     boot_ts: float
     csrf_token: str
-    restart_handler: Optional[Callable[[], None]]
-    lane_pause_handler: Optional[Callable[[str, bool], Dict[str, Any]]]
-    flatten_handler: Optional[Callable[[str, str], Dict[str, Any]]]
-    flatten_all_handler: Optional[Callable[[str], Dict[str, Any]]]
-    state_lock: Optional[threading.RLock] = None
+    restart_handler: Callable[[], None] | None
+    lane_pause_handler: Callable[[str, bool], dict[str, Any]] | None
+    flatten_handler: Callable[[str, str], dict[str, Any]] | None
+    flatten_all_handler: Callable[[str], dict[str, Any]] | None
+    state_lock: threading.RLock | None = None
     cache_lock: threading.Lock = field(default_factory=threading.Lock)
     build_lock: threading.Lock = field(default_factory=threading.Lock)
     sse_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -666,10 +671,10 @@ class _DashboardCtx:
     update_seq: int = 0
     sse_clients: int = 0
     max_sse_clients: int = 16
-    state_cache: Dict[str, Any] = field(default_factory=lambda: {"ts": 0.0, "data": None})
-    meta_cache: Dict[str, Any] = field(default_factory=lambda: {"ts": 0.0, "code_changes": None})
+    state_cache: dict[str, Any] = field(default_factory=lambda: {"ts": 0.0, "data": None})
+    meta_cache: dict[str, Any] = field(default_factory=lambda: {"ts": 0.0, "code_changes": None})
 
-    def build_full_state(self, force: bool = False) -> Dict[str, Any]:
+    def build_full_state(self, force: bool = False) -> dict[str, Any]:
         now_m = time.monotonic()
         with self.cache_lock:
             cached = self.state_cache["data"]
@@ -782,7 +787,7 @@ def _route_api_stream(ctx: _DashboardCtx):
                     obj = ctx.build_full_state()
                     is_closed = bool(obj.get("market_closed", False))
                     yield f"data: {json.dumps(obj, allow_nan=False, default=str)}\n\n"
-                except Exception as exc:
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
                     log.debug("SSE build warning: %s", exc)
                 if is_closed:
                     with ctx.update_cond:
@@ -843,7 +848,7 @@ def _phase3_verdict_tone(verdict: str) -> str:
     return "neu"
 
 
-def _format_phase3_gate_row(key: str, ev: Dict[str, Any]) -> Dict[str, Any]:
+def _format_phase3_gate_row(key: str, ev: dict[str, Any]) -> dict[str, Any]:
     parts = str(key).split("|", 1)
     head = parts[0] if parts else str(key)
     setup = parts[1] if len(parts) > 1 else ""
@@ -857,7 +862,8 @@ def _format_phase3_gate_row(key: str, ev: Dict[str, Any]) -> Dict[str, Any]:
     fee_drag_raw = ev.get("fee_drag_pct")
     top1_raw = ev.get("top1_share_pct")
     ex_top2_raw = ev.get("ex_top2_net_inr")
-    boot = ev.get("bootstrap") if isinstance(ev.get("bootstrap"), dict) else {}
+    raw_boot = ev.get("bootstrap")
+    boot: dict[str, Any] = raw_boot if isinstance(raw_boot, dict) else {}
     boot_prob_raw = boot.get("prob_pos_pct")
     h1_raw = ev.get("h1_mean_r")
     h2_raw = ev.get("h2_mean_r")
@@ -907,23 +913,24 @@ def _normalize_micro_setup(setup_reason: Any, tag: Any) -> str:
     return raw
 
 
-def _load_open_micro_shadows(rdir: Path) -> List[Dict[str, Any]]:
+def _load_open_micro_shadows(rdir: Path) -> list[dict[str, Any]]:
     path = rdir / "open_shadow_micro.json"
     if not path.is_file():
         return []
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except Exception as exc:
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         log.debug("Failed to read open_shadow_micro.json: %s", exc)
         return []
     positions = raw.get("positions") if isinstance(raw, dict) else []
     if not isinstance(positions, list):
         return []
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for p in positions:
         if not isinstance(p, dict):
             continue
-        c = p.get("contract") if isinstance(p.get("contract"), dict) else {}
+        raw_c = p.get("contract")
+        c: dict[str, Any] = raw_c if isinstance(raw_c, dict) else {}
         lots = max(1, int(p.get("lots") or 1))
         lot_size = max(1, int(c.get("lot_size") or 1))
         units = lots * lot_size
@@ -959,11 +966,11 @@ def _load_open_micro_shadows(rdir: Path) -> List[Dict[str, Any]]:
     return rows
 
 
-def _build_v5_micro_shadow_payload(rdir: Path, scope: str = "all") -> Dict[str, Any]:
+def _build_v5_micro_shadow_payload(rdir: Path, scope: str = "all") -> dict[str, Any]:
     """Read-only Dumb-Glass payload for V5.1 MicroEngine Shadow Trades & Phase 3 Gates."""
     sc = str(scope or "all").strip().lower()
     now_ist = clock.now_ist()
-    since: Optional[str] = None
+    since: str | None = None
     if sc == "today":
         since = now_ist.date().isoformat()
     elif sc == "7d":
@@ -1022,7 +1029,7 @@ def _build_v5_micro_shadow_payload(rdir: Path, scope: str = "all") -> Dict[str, 
             continue
         raw_closed.append(r)
     raw_closed.sort(key=lambda r: str(r.get("exit_ts") or r.get("entry_ts") or ""), reverse=True)
-    recent_closed: List[Dict[str, Any]] = []
+    recent_closed: list[dict[str, Any]] = []
     for t in raw_closed[:25]:
         net_p = _sf(t.get("net_pnl_inr"))
         recent_closed.append(
@@ -1043,21 +1050,26 @@ def _build_v5_micro_shadow_payload(rdir: Path, scope: str = "all") -> Dict[str, 
             }
         )
 
-    bc = rep.get("baseline_comparison") if isinstance(rep.get("baseline_comparison"), dict) else {}
-    micro_all = bc.get("micro_all") if isinstance(bc.get("micro_all"), dict) else {}
-    base_all = bc.get("baseline_all") if isinstance(bc.get("baseline_all"), dict) else {}
+    raw_bc = rep.get("baseline_comparison")
+    bc: dict[str, Any] = raw_bc if isinstance(raw_bc, dict) else {}
+    raw_micro = bc.get("micro_all")
+    micro_all: dict[str, Any] = raw_micro if isinstance(raw_micro, dict) else {}
+    raw_base = bc.get("baseline_all")
+    base_all: dict[str, Any] = raw_base if isinstance(raw_base, dict) else {}
 
     m_n = int(micro_all.get("n") or 0)
     m_wins = int(micro_all.get("wins") or 0)
     m_losses = max(0, m_n - m_wins)
     m_net = _sf(micro_all.get("net_pnl_inr"))
-    m_boot = micro_all.get("bootstrap") if isinstance(micro_all.get("bootstrap"), dict) else {}
+    raw_m_boot = micro_all.get("bootstrap")
+    m_boot: dict[str, Any] = raw_m_boot if isinstance(raw_m_boot, dict) else {}
     m_mean_r = _sf(m_boot.get("mean_r"))
     m_fee = _sf(micro_all.get("fee_drag_pct"))
 
     b_n = int(base_all.get("n") or 0)
     b_net = _sf(base_all.get("net_pnl_inr"))
-    b_boot = base_all.get("bootstrap") if isinstance(base_all.get("bootstrap"), dict) else {}
+    raw_b_boot = base_all.get("bootstrap")
+    b_boot: dict[str, Any] = raw_b_boot if isinstance(raw_b_boot, dict) else {}
     b_mean_r = _sf(b_boot.get("mean_r"))
 
     pass_cnt = sum(1 for r in lane_gates if r["verdict"] == "PASS_PROMOTE")
@@ -1178,7 +1190,7 @@ def _route_api_trade_detail(ctx: _DashboardCtx, trade_id: str):
         _sf(trade.get("mfe_r")), _sf(trade.get("net_r")), _sf(trade.get("net_pnl_inr")), one_r
     )
     raw_tel = trade.get("entry_telemetry")
-    tel: Dict[str, Any] = raw_tel if isinstance(raw_tel, dict) else {}
+    tel: dict[str, Any] = raw_tel if isinstance(raw_tel, dict) else {}
     return jsonify(
         _sanitize_json(
             {
@@ -1214,7 +1226,7 @@ def _route_api_trade_detail(ctx: _DashboardCtx, trade_id: str):
 
 def _route_api_logs(ctx: _DashboardCtx):
     log_path = Path.home() / "Library" / "Logs" / "mcx-desk" / "mcx_daemon.log"
-    lines: List[str] = []
+    lines: list[str] = []
     if log_path.is_file():
         try:
             with log_path.open("rb") as fh:
@@ -1288,13 +1300,13 @@ def _route_api_positions_flatten_all(ctx: _DashboardCtx):
 
 
 def create_app(
-    state_provider: Callable[[], Dict[str, Any]],
-    reports_dir: Optional[Path] = None,
-    restart_handler: Optional[Callable[[], None]] = None,
-    lane_pause_handler: Optional[Callable[[str, bool], Dict[str, Any]]] = None,
-    flatten_handler: Optional[Callable[[str, str], Dict[str, Any]]] = None,
-    flatten_all_handler: Optional[Callable[[str], Dict[str, Any]]] = None,
-    state_lock: Optional[threading.RLock] = None,
+    state_provider: Callable[[], dict[str, Any]],
+    reports_dir: Path | None = None,
+    restart_handler: Callable[[], None] | None = None,
+    lane_pause_handler: Callable[[str, bool], dict[str, Any]] | None = None,
+    flatten_handler: Callable[[str, str], dict[str, Any]] | None = None,
+    flatten_all_handler: Callable[[str], dict[str, Any]] | None = None,
+    state_lock: threading.RLock | None = None,
 ) -> Flask:
     """Creates the local Flask 3-tab Dumb-Glass Live Desk, Forensics & Instrument Lab app."""
     app = Flask(
@@ -1373,7 +1385,7 @@ def create_app(
     return app
 
 
-def _standalone_state_provider(rdir: Optional[Path] = None) -> Dict[str, Any]:
+def _standalone_state_provider(rdir: Path | None = None) -> dict[str, Any]:
     now_ist = clock.now_ist()
     hm = clock.hhmm(now_ist)
     market_closed = (now_ist.weekday() >= 5) or not (855 <= hm <= 2355)

@@ -4,18 +4,21 @@ NSE F&O ban/earnings loader (v4.9).
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
 import gzip
 import http.cookiejar
 import json
 import logging
-from pathlib import Path
 import re
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+import urllib.error
 import urllib.request
+from collections.abc import Iterable
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any
 
-from core.clock import IST, now_ist, today_ist
 from core import config as cfg
+from core import models as m
+from core.clock import IST, now_ist, today_ist
 from core.io_utils import (
     atomic_write_bytes,
     atomic_write_json,
@@ -23,7 +26,6 @@ from core.io_utils import (
     https_request,
     https_urlopen,
 )
-from core import models as m
 
 log = logging.getLogger("expansion.instrument_resolver")
 
@@ -41,7 +43,7 @@ _EARNINGS_PURPOSE_RE = re.compile(
 
 
 def trading_days_between(
-    start_dt: date, end_dt: date, holidays: Optional[Set[date]] = None
+    start_dt: date, end_dt: date, holidays: set[date] | None = None
 ) -> int:
     """Counts trading days strictly after start_dt up to and including end_dt (excludes
     weekends & holidays).
@@ -58,13 +60,16 @@ def trading_days_between(
     return count
 
 
-def _parse_expiry(raw_exp: object) -> Optional[date]:
+def _parse_expiry(raw_exp: object) -> date | None:
     """Parses Upstox expiry timestamps/strings strictly in IST."""
     if raw_exp is None:
         return None
     if isinstance(raw_exp, (int, float)):
         ts_sec = raw_exp / 1000.0 if raw_exp > 1e11 else float(raw_exp)
-        return datetime.fromtimestamp(ts_sec, IST).date()
+        try:
+            return datetime.fromtimestamp(ts_sec, IST).date()
+        except (OverflowError, OSError, ValueError):
+            return None
     if isinstance(raw_exp, str) and raw_exp.strip():
         try:
             return date.fromisoformat(raw_exp.strip()[:10])
@@ -74,8 +79,8 @@ def _parse_expiry(raw_exp: object) -> Optional[date]:
 
 
 def _normalize_tick_size(
-    raw_tick: Any, default_rs: Optional[float] = None
-) -> Optional[float]:
+    raw_tick: Any, default_rs: float | None = None
+) -> float | None:
     """Normalizes Upstox BOD & /v2/option/contract tick_size from paise to rupees
     (1.0 -> 0.01, 5.0 -> 0.05, 10.0 -> 0.10, 50.0 -> 0.50, 100.0 -> 1.00).
     Verified live across MCX_FO, NSE_FO, and NSE_EQ (all 131k BOD records).
@@ -97,24 +102,24 @@ class InstrumentResolver:
     holiday calendars.
     """
 
-    def __init__(self, cache_dir: Optional[Path] = None) -> None:
+    def __init__(self, cache_dir: Path | None = None) -> None:
         self.cache_dir = cache_dir or cfg.CACHE_DIR
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self._options_by_sym: Dict[str, List[m.Contract]] = {}
-        self._futures_by_sym: Dict[str, List[Tuple[date, str, str, int, float]]] = {}
-        self._equity_keys: Dict[str, str] = {}
-        self._ban_set: Set[str] = set()
-        self._earnings_blackout: Dict[str, List[date]] = {}
-        self._holidays_by_exchange: Dict[str, Set[date]] = {
+        self._options_by_sym: dict[str, list[m.Contract]] = {}
+        self._futures_by_sym: dict[str, list[tuple[date, str, str, int, float]]] = {}
+        self._equity_keys: dict[str, str] = {}
+        self._ban_set: set[str] = set()
+        self._earnings_blackout: dict[str, list[date]] = {}
+        self._holidays_by_exchange: dict[str, set[date]] = {
             "NSE_FO": set(),
             "MCX_FO": set(),
         }
-        self._session_windows_by_exchange: Dict[str, Dict[date, Tuple[int, int]]] = {
+        self._session_windows_by_exchange: dict[str, dict[date, tuple[int, int]]] = {
             "NSE_FO": {},
             "MCX_FO": {},
         }
-        self._holidays: Set[date] = set()
-        self._bod_age_days: Optional[int] = None
+        self._holidays: set[date] = set()
+        self._bod_age_days: int | None = None
         self._bod_stale: bool = False
         self._load_holidays_upstox_first()
 
@@ -123,8 +128,8 @@ class InstrumentResolver:
         return bool(self._bod_stale)
 
     @staticmethod
-    def _parse_iso_date_set(items: Any) -> Set[date]:
-        out: Set[date] = set()
+    def _parse_iso_date_set(items: Any) -> set[date]:
+        out: set[date] = set()
         if not isinstance(items, list):
             return out
         for ds in items:
@@ -135,7 +140,7 @@ class InstrumentResolver:
                 continue
         return out
 
-    def _parse_holiday_payload(self, loaded: Any) -> Tuple[Set[date], Set[date]]:
+    def _parse_holiday_payload(self, loaded: Any) -> tuple[set[date], set[date]]:
         if isinstance(loaded, dict) and ("NSE_FO" in loaded or "MCX_FO" in loaded):
             return self._parse_iso_date_set(
                 loaded.get("NSE_FO", [])
@@ -147,9 +152,9 @@ class InstrumentResolver:
     @staticmethod
     def _parse_session_windows_payload(
         loaded: Any,
-    ) -> Tuple[Dict[date, Tuple[int, int]], Dict[date, Tuple[int, int]]]:
-        nse_win: Dict[date, Tuple[int, int]] = {}
-        mcx_win: Dict[date, Tuple[int, int]] = {}
+    ) -> tuple[dict[date, tuple[int, int]], dict[date, tuple[int, int]]]:
+        nse_win: dict[date, tuple[int, int]] = {}
+        mcx_win: dict[date, tuple[int, int]] = {}
         if not isinstance(loaded, dict):
             return nse_win, mcx_win
         raw_sw = loaded.get("session_windows")
@@ -172,7 +177,7 @@ class InstrumentResolver:
                     continue
         return nse_win, mcx_win
 
-    def _load_holidays_upstox_first(self) -> Set[date]:
+    def _load_holidays_upstox_first(self) -> set[date]:
         """Reads local cache/upstox_holidays.json (supports both v4 per-exchange dict
         with partial session_windows and legacy flat date list).
         """
@@ -194,11 +199,11 @@ class InstrumentResolver:
                     self._holidays_by_exchange["MCX_FO"] = mcx_set
                     self._holidays = nse_set | mcx_set
                     return self._holidays
-            except Exception as exc:
+            except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
                 log.warning("Failed reading holiday cache %s: %s", hol_file, exc)
         return self._holidays
 
-    def session_window_for(self, day: date, exchange: str) -> Optional[Tuple[int, int]]:
+    def session_window_for(self, day: date, exchange: str) -> tuple[int, int] | None:
         """Returns (start_hhmm, end_hhmm) in IST if `day` has a partial/special session
         window on `exchange` (e.g. MCX morning-only 09:00-17:00 on Jan 1), else None.
         """
@@ -207,7 +212,7 @@ class InstrumentResolver:
             ex = "NSE_FO"
         return self._session_windows_by_exchange.get(ex, {}).get(day)
 
-    def holidays_for(self, exchange: Optional[str] = None) -> Set[date]:
+    def holidays_for(self, exchange: str | None = None) -> set[date]:
         """Return holiday set for a specific exchange ('NSE_FO' | 'NSE_EQ' | 'MCX_FO'), or
         combined fallback.
         """
@@ -238,9 +243,9 @@ class InstrumentResolver:
         return day in self._holidays
 
     @staticmethod
-    def _extract_upstox_holidays(payload: Dict[str, Any]) -> Tuple[Set[str], Set[str]]:
-        nse_dates: Set[str] = set()
-        mcx_dates: Set[str] = set()
+    def _extract_upstox_holidays(payload: dict[str, Any]) -> tuple[set[str], set[str]]:
+        nse_dates: set[str] = set()
+        mcx_dates: set[str] = set()
         for item in payload.get("data", []):
             if str(item.get("holiday_type", "")).upper() != "TRADING_HOLIDAY":
                 continue
@@ -256,12 +261,12 @@ class InstrumentResolver:
 
     @staticmethod
     def _extract_upstox_session_windows(
-        payload: Dict[str, Any],
-    ) -> Dict[str, Dict[str, List[int]]]:
+        payload: dict[str, Any],
+    ) -> dict[str, dict[str, list[int]]]:
         """Extracts partial/special session windows from Upstox holiday `open_exchanges`
         entries (e.g. MCX morning-only 09:00-17:00 or evening-only 17:00-23:55).
         """
-        windows: Dict[str, Dict[str, List[int]]] = {"NSE_FO": {}, "MCX_FO": {}}
+        windows: dict[str, dict[str, list[int]]] = {"NSE_FO": {}, "MCX_FO": {}}
         for item in payload.get("data", []):
             if str(item.get("holiday_type", "")).upper() != "TRADING_HOLIDAY":
                 continue
@@ -315,7 +320,7 @@ class InstrumentResolver:
                     and "MCX_FO" in raw
                     and "session_windows" in raw
                 )
-            except Exception:
+            except (OSError, json.JSONDecodeError, ValueError):
                 has_per_ex = False
             if age_days < 7.0 and has_per_ex and self._holidays:
                 return len(self._holidays)
@@ -359,7 +364,14 @@ class InstrumentResolver:
                     len(nse_win) + len(mcx_win),
                     local_hol.name,
                 )
-        except Exception as exc:
+        except (
+            urllib.error.URLError,
+            OSError,
+            TimeoutError,
+            json.JSONDecodeError,
+            ValueError,
+            TypeError,
+        ) as exc:
             log.warning(
                 "Upstox holiday refresh failed (%s); keeping cached set (%d dates)",
                 exc,
@@ -367,7 +379,7 @@ class InstrumentResolver:
             )
         return len(self._holidays)
 
-    def cache_status(self) -> Dict[str, Any]:
+    def cache_status(self) -> dict[str, Any]:
         """Returns freshness telemetry for BOD, Holiday, and NSE Ban caches (Tab 6
         System
         Ops).
@@ -376,7 +388,7 @@ class InstrumentResolver:
         ban_files = sorted(self.cache_dir.glob("nse_fo_ban_*.txt"))
         hol_file = self.cache_dir / "upstox_holidays.json"
         today = today_ist()
-        bod_age_days: Optional[int] = None
+        bod_age_days: int | None = None
         if bod_files:
             try:
                 bod_dt = date.fromisoformat(
@@ -400,7 +412,7 @@ class InstrumentResolver:
         }
 
     def _index_bod_row(
-        self, row: Dict[str, Any], target_stocks: Set[str], target_mcx: Set[str]
+        self, row: dict[str, Any], target_stocks: set[str], target_mcx: set[str]
     ) -> int:
         seg = str(row.get("segment") or "").upper()
         itype = str(row.get("instrument_type") or "").upper()
@@ -453,14 +465,14 @@ class InstrumentResolver:
 
     def _index_option_row(
         self,
-        row: Dict[str, Any],
+        row: dict[str, Any],
         seg: str,
         itype: str,
         ikey: str,
         tsym: str,
         name: str,
-        target_stocks: Set[str],
-        target_mcx: Set[str],
+        target_stocks: set[str],
+        target_mcx: set[str],
     ) -> int:
         sym = name if name in target_stocks or name in target_mcx else ""
         if not sym:
@@ -503,7 +515,7 @@ class InstrumentResolver:
         self._options_by_sym.setdefault(sym, []).append(c)
         return 1
 
-    def load_records(self, records: List[Dict[str, Any]]) -> int:
+    def load_records(self, records: list[dict[str, Any]]) -> int:
         """Indexes raw Upstox BOD JSON records in memory (pure, deterministic, testable
         offline).
         """
@@ -525,15 +537,18 @@ class InstrumentResolver:
             )
         return loaded
 
-    def refresh_bod_master(self, today: Optional[date] = None) -> int:
+    def refresh_bod_master(self, today: date | None = None) -> int:
         """Downloads Upstox BOD complete.json.gz once daily into local cache/ with
         offline
         fallback.
         """
         today = today or today_ist()
         today_file = self.cache_dir / f"bod_complete_{today.isoformat()}.json.gz"
-        records: Optional[List[Dict[str, object]]] = None
-        if not today_file.is_file():
+        records: list[dict[str, object]] | None = None
+        if today_file.is_file():
+            self._bod_age_days = 0
+            self._bod_stale = False
+        else:
             try:
                 req = https_request(BOD_JSON_URL, headers={"User-Agent": cfg.HTTP_USER_AGENT})
                 with https_urlopen(req, timeout=30) as resp:
@@ -542,9 +557,18 @@ class InstrumentResolver:
                 if not isinstance(parsed, list) or len(parsed) == 0:
                     raise ValueError("Upstox BOD JSON payload is empty or not a list")
                 atomic_write_bytes(today_file, raw_gz)
+                self._bod_age_days = 0
+                self._bod_stale = False
                 records = parsed
                 log.info("Downloaded Upstox BOD JSON -> %s", today_file.name)
-            except Exception as exc:
+            except (
+                urllib.error.URLError,
+                OSError,
+                TimeoutError,
+                gzip.BadGzipFile,
+                json.JSONDecodeError,
+                ValueError,
+            ) as exc:
                 log.warning(
                     "BOD JSON download/validation failed (%s); falling back to latest "
                     "cached file",
@@ -578,7 +602,7 @@ class InstrumentResolver:
             records = loaded if isinstance(loaded, list) else []
         return self.load_records(records)
 
-    def refresh_ban_and_earnings(self, today: Optional[date] = None) -> None:
+    def refresh_ban_and_earnings(self, today: date | None = None) -> None:
         """Loads NSE F&O ban list (cached locally) and optional
         earnings_blackout.json.
         """
@@ -593,7 +617,7 @@ class InstrumentResolver:
                 if "<html" in low or "<!doctype" in low or "securities in ban" not in low:
                     raise ValueError("Invalid NSE F&O ban CSV payload (HTML or missing header)")
                 atomic_write_text(ban_file, text, encoding="utf-8")
-            except Exception as exc:
+            except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
                 log.warning("NSE F&O ban fetch failed (%s); checking cache", exc)
                 cached = sorted(self.cache_dir.glob("nse_fo_ban_*.txt"))
                 if cached:
@@ -613,7 +637,12 @@ class InstrumentResolver:
 
         self._ban_set.clear()
         if ban_file.is_file():
-            for line in ban_file.read_text(encoding="utf-8").splitlines():
+            try:
+                ban_text = ban_file.read_text(encoding="utf-8")
+            except OSError as exc:
+                log.warning("Failed reading NSE F&O ban cache %s: %s", ban_file, exc)
+                ban_text = ""
+            for line in ban_text.splitlines():
                 parts = [p.strip().upper() for p in line.split(",")]
                 if len(parts) >= 2 and parts[0].isdigit():
                     self._ban_set.add(parts[1])
@@ -627,7 +656,7 @@ class InstrumentResolver:
                 try:
                     atomic_write_json(earn_file, merged)
                     atomic_write_text(sync_marker, today.isoformat(), encoding="utf-8")
-                except Exception as exc:
+                except (OSError, TypeError, ValueError) as exc:
                     log.warning("Failed persisting earnings_blackout.json: %s", exc)
 
         self._earnings_blackout.clear()
@@ -637,7 +666,7 @@ class InstrumentResolver:
                 for sym, dates_list in raw.items():
                     if not isinstance(dates_list, list):
                         continue
-                    parsed_dates: List[date] = []
+                    parsed_dates: list[date] = []
                     for d in dates_list:
                         try:
                             parsed_dates.append(date.fromisoformat(str(d)[:10]))
@@ -646,11 +675,11 @@ class InstrumentResolver:
                             continue
                     if parsed_dates:
                         self._earnings_blackout[sym.upper()] = sorted(set(parsed_dates))
-            except Exception as exc:
+            except (OSError, json.JSONDecodeError, ValueError, TypeError, AttributeError) as exc:
                 log.warning("Failed reading earnings_blackout.json: %s", exc)
 
     @staticmethod
-    def _parse_nse_event_date(raw_dt: Any) -> Optional[date]:
+    def _parse_nse_event_date(raw_dt: Any) -> date | None:
         s = str(raw_dt or "").strip()
         if not s:
             return None
@@ -665,13 +694,13 @@ class InstrumentResolver:
     @classmethod
     def _parse_nse_event_calendar(
         cls, payload: Any, universe: Iterable[str]
-    ) -> Dict[str, List[str]]:
+    ) -> dict[str, list[str]]:
         """Extracts financial-results dates for `universe` from NSE event-calendar JSON."""
         want = {str(s).strip().upper() for s in universe if str(s).strip()}
         rows = payload.get("data", []) if isinstance(payload, dict) else payload
         if not isinstance(rows, list):
             return {}
-        out: Dict[str, Set[str]] = {}
+        out: dict[str, set[str]] = {}
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -691,7 +720,7 @@ class InstrumentResolver:
     @classmethod
     def _fetch_nse_earnings_dates(
         cls, universe: Iterable[str]
-    ) -> Optional[Dict[str, List[str]]]:
+    ) -> dict[str, list[str]] | None:
         """Fetches NSE public event-calendar with session cookie warm-up (best-effort)."""
         headers = {
             "User-Agent": cfg.HTTP_USER_AGENT,
@@ -714,16 +743,23 @@ class InstrumentResolver:
                 raw_bytes = gzip.decompress(raw_bytes)
             payload = json.loads(raw_bytes.decode("utf-8", errors="ignore"))
             return cls._parse_nse_event_calendar(payload, universe)
-        except Exception as exc:
+        except (
+            urllib.error.URLError,
+            OSError,
+            TimeoutError,
+            gzip.BadGzipFile,
+            json.JSONDecodeError,
+            ValueError,
+        ) as exc:
             log.warning("NSE event-calendar fetch failed (%s); keeping local cache", exc)
             return None
 
     @staticmethod
     def _merge_earnings_dates(
-        earn_file: Path, fetched: Dict[str, List[str]], today: date
-    ) -> Dict[str, List[str]]:
+        earn_file: Path, fetched: dict[str, list[str]], today: date
+    ) -> dict[str, list[str]]:
         cutoff = (today - timedelta(days=30)).isoformat()
-        merged: Dict[str, Set[str]] = {}
+        merged: dict[str, set[str]] = {}
         if earn_file.is_file():
             try:
                 existing = json.loads(earn_file.read_text(encoding="utf-8"))
@@ -733,7 +769,7 @@ class InstrumentResolver:
                             kept = {str(d)[:10] for d in ds if str(d)[:10] >= cutoff}
                             if kept:
                                 merged[str(sym).upper()] = kept
-            except Exception as exc:
+            except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
                 log.debug("Ignoring unreadable prior earnings_blackout.json: %s", exc)
         for sym, ds in fetched.items():
             kept = {str(d)[:10] for d in ds if str(d)[:10] >= cutoff}
@@ -757,12 +793,12 @@ class InstrumentResolver:
                     return True
         return False
 
-    def equity_key(self, symbol: str) -> Optional[str]:
+    def equity_key(self, symbol: str) -> str | None:
         return self._equity_keys.get(symbol.upper())
 
     def nearest_future(
-        self, symbol: str, as_of: Optional[date] = None, min_dte: int = 2
-    ) -> Optional[Tuple[date, str, str, int, float]]:
+        self, symbol: str, as_of: date | None = None, min_dte: int = 2
+    ) -> tuple[date, str, str, int, float] | None:
         as_of = as_of or today_ist()
         sym = symbol.upper()
         ex = (
@@ -782,10 +818,10 @@ class InstrumentResolver:
         self,
         symbol: str,
         min_dte: int,
-        as_of: Optional[date] = None,
+        as_of: date | None = None,
         *,
-        min_expiry: Optional[date] = None,
-    ) -> Optional[date]:
+        min_expiry: date | None = None,
+    ) -> date | None:
         as_of = as_of or today_ist()
         opts = self._options_by_sym.get(symbol.upper(), [])
         ex = opts[0].exchange if opts else None
@@ -804,10 +840,10 @@ class InstrumentResolver:
         self,
         symbol: str,
         min_dte: int,
-        as_of: Optional[date] = None,
+        as_of: date | None = None,
         *,
         fut_min_dte: int = 2,
-    ) -> Optional[date]:
+    ) -> date | None:
         """Returns nearest valid option expiry aligned with the active MCX future
         cycle so strikes and underlying_sl never reference a rolled next-month future.
         """
@@ -840,7 +876,7 @@ class InstrumentResolver:
         underlying_ltp: float,
         side: m.Side,
         expiry: date,
-    ) -> Tuple[Optional[m.Contract], Optional[m.Contract]]:
+    ) -> tuple[m.Contract | None, m.Contract | None]:
         """Returns (ATM, ITM-1) strictly snapped to actual listed strikes."""
         cands = [
             c
@@ -869,7 +905,7 @@ class InstrumentResolver:
         side: m.Side,
         expiry: date,
         width: int = 2,
-    ) -> List[m.Contract]:
+    ) -> list[m.Contract]:
         """Returns listed strikes in [ATM - width .. ATM + width]
         around underlying_ltp.
         """

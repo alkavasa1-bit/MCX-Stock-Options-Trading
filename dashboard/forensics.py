@@ -10,19 +10,26 @@ returns pre-formatted, zero-client-math payloads for the 4 Forensics sub-views:
 
 from __future__ import annotations
 
-from collections import defaultdict
-from datetime import timedelta
 import math
+from collections import defaultdict
+from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any
 
 from core import clock
 from core import config as cfg
 from dashboard.analytics import (
     FILTER_DISPLAY,
     compute_trade_giveback,
+)
+from dashboard.analytics import (
     fmt_inr as _base_fmt_inr,
+)
+from dashboard.analytics import (
     num_sign as _sign,
+)
+from dashboard.analytics import (
     safe_float as _sf,
 )
 
@@ -30,20 +37,20 @@ SAMPLE_GATE = 30
 
 
 def _resolve_variant_keys(
-    shadow_rows: Optional[List[Dict[str, Any]]] = None,
-) -> Tuple[str, ...]:
+    shadow_rows: list[dict[str, Any]] | None = None,
+) -> tuple[str, ...]:
     """Returns active SSOT variants from trading_params plus any legacy variant keys
     present in loaded shadow_trades.jsonl so historical regimes remain inspectable.
     """
-    ordered: List[str] = list(cfg.SHADOW_VARIANTS.keys())
+    ordered: list[str] = list(cfg.SHADOW_VARIANTS.keys())
     seen = set(ordered)
     if shadow_rows:
-        legacy: List[str] = []
+        legacy: list[str] = []
         for s in shadow_rows:
             vmap = s.get("variants")
             if not isinstance(vmap, dict):
                 continue
-            for vk in vmap.keys():
+            for vk in vmap:
                 k = str(vk).strip()
                 if k and k not in seen:
                     seen.add(k)
@@ -60,9 +67,7 @@ def _is_valid_shadow_variant(vd: Any) -> bool:
         return False
     if str(vd.get("exit_reason") or "") in _INVALID_SHADOW_EXIT_REASONS:
         return False
-    if vd.get("exit_mark_source") == "STALE_LAST_KNOWN":
-        return False
-    return True
+    return vd.get("exit_mark_source") != "STALE_LAST_KNOWN"
 
 SESSION_SLOTS = (
     ("OPEN_NSE", "09:00–11:30"),
@@ -76,7 +81,7 @@ def fmt_inr(val: float, signed: bool = True) -> str:
     return _base_fmt_inr(val, signed=signed)
 
 
-def fmt_pct(val: Optional[float], digits: int = 1, signed: bool = False) -> str:
+def fmt_pct(val: float | None, digits: int = 1, signed: bool = False) -> str:
     if val is None or not math.isfinite(val):
         return "—"
     if signed:
@@ -84,30 +89,30 @@ def fmt_pct(val: Optional[float], digits: int = 1, signed: bool = False) -> str:
     return f"{val:.{digits}f}%"
 
 
-def fmt_r(val: Optional[float]) -> str:
+def fmt_r(val: float | None) -> str:
     if val is None or not math.isfinite(val):
         return "—"
     return f"{val:+.2f}R"
 
 
-def fmt_pf(pf: Optional[float]) -> str:
+def fmt_pf(pf: float | None) -> str:
     if pf is None or not math.isfinite(pf):
         return "∞"
     return f"{pf:.2f}"
 
 
-def fmt_hold(sec: Optional[float]) -> str:
+def fmt_hold(sec: float | None) -> str:
     if sec is None or not math.isfinite(sec) or sec <= 0:
         return "—"
     mins = sec / 60.0
     if mins < 60:
         return f"{mins:.0f}m"
     hrs = int(mins // 60)
-    rem = int(round(mins % 60))
+    rem = round(mins % 60)
     return f"{hrs}h {rem:02d}m"
 
 
-def _trade_one_r(t: Dict[str, Any]) -> float:
+def _trade_one_r(t: dict[str, Any]) -> float:
     lots = int(t.get("lots") or 0)
     lot_size = int(t.get("lot_size") or 0)
     r_pts = _sf(t.get("initial_opt_risk_pts"))
@@ -120,7 +125,7 @@ def _trade_one_r(t: Dict[str, Any]) -> float:
     return 0.0
 
 
-def _ts_hhmm(ts_str: str) -> Optional[int]:
+def _ts_hhmm(ts_str: str) -> int | None:
     if not ts_str or len(ts_str) < 16 or "T" not in ts_str:
         return None
     try:
@@ -131,7 +136,7 @@ def _ts_hhmm(ts_str: str) -> Optional[int]:
         return None
 
 
-def _session_slot_for_ts(ts_str: str) -> Tuple[str, str]:
+def _session_slot_for_ts(ts_str: str) -> tuple[str, str]:
     hm = _ts_hhmm(ts_str)
     if hm is None:
         return ("OTHER", "Other")
@@ -144,7 +149,7 @@ def _session_slot_for_ts(ts_str: str) -> Tuple[str, str]:
     return SESSION_SLOTS[3]
 
 
-def _hour_bucket_for_ts(ts_str: str) -> Tuple[str, str]:
+def _hour_bucket_for_ts(ts_str: str) -> tuple[str, str]:
     hm = _ts_hhmm(ts_str)
     if hm is None:
         return ("99", "Other")
@@ -153,8 +158,8 @@ def _hour_bucket_for_ts(ts_str: str) -> Tuple[str, str]:
 
 
 def _verdict_for_stats(
-    n: int, net: float, gross: float, pf: Optional[float], wr: float
-) -> Tuple[str, str]:
+    n: int, net: float, gross: float, pf: float | None, wr: float
+) -> tuple[str, str]:
     """Returns (label, tone) where tone is pos|neg|warn|neu."""
     if n < 5:
         return ("Low Sample", "neu")
@@ -180,7 +185,7 @@ def _exit_bucket(reason: str) -> str:
     return "TM"
 
 
-def _aggregate_group(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _aggregate_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
     n = len(rows)
     if n == 0:
         return {
@@ -230,10 +235,10 @@ def _aggregate_group(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     gb_sum = 0.0
     peak_sum = 0.0
     g2r = 0
-    hold_vals: List[float] = []
-    spread_vals: List[float] = []
-    iv_vals: List[float] = []
-    shadow_deltas: List[float] = []
+    hold_vals: list[float] = []
+    spread_vals: list[float] = []
+    iv_vals: list[float] = []
+    shadow_deltas: list[float] = []
     exits_cnt = {"T": 0, "LK": 0, "SL": 0, "TM": 0}
 
     cum = 0.0
@@ -257,8 +262,7 @@ def _aggregate_group(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         if npnl > 0:
             wins += 1
             win_sum += npnl
-            if npnl > max_single_win:
-                max_single_win = npnl
+            max_single_win = max(max_single_win, npnl)
         elif npnl < 0:
             loss_sum += abs(npnl)
         if row["_hold_sec"] > 0:
@@ -272,18 +276,16 @@ def _aggregate_group(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         exits_cnt[_exit_bucket(row["_exit_reason"])] += 1
 
         cum += npnl
-        if cum > eq_peak:
-            eq_peak = cum
+        eq_peak = max(eq_peak, cum)
         dd = eq_peak - cum
-        if dd > max_dd:
-            max_dd = dd
+        max_dd = max(max_dd, dd)
 
     losses = n - wins
     wr = (wins / n) * 100.0
     exp = net / n
     avg_win = (win_sum / wins) if wins else 0.0
     avg_loss = (loss_sum / losses) if losses else 0.0
-    pf: Optional[float] = (win_sum / loss_sum) if loss_sum > 0 else (None if win_sum > 0 else 0.0)
+    pf: float | None = (win_sum / loss_sum) if loss_sum > 0 else (None if win_sum > 0 else 0.0)
     capture_pct = (
         max(0.0, min(100.0, ((peak_sum - gb_sum) / peak_sum) * 100.0))
         if peak_sum > 0
@@ -334,13 +336,13 @@ def _aggregate_group(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def _format_leaderboard_row(
-    key: str, sub: str, stats: Dict[str, Any], muted: bool = False
-) -> Dict[str, Any]:
+    key: str, sub: str, stats: dict[str, Any], muted: bool = False
+) -> dict[str, Any]:
     ex = stats["exits"]
     n = stats["n"]
     avg_chg = stats["charges"] / n if n else 0.0
     gb_pct = 100.0 - stats["capture_pct"] if stats["peak_inr"] > 0 else 0.0
-    flags: List[Dict[str, str]] = []
+    flags: list[dict[str, str]] = []
     if stats.get("is_outlier"):
         flags.append({"label": "OUTLIER", "tone": "warn"})
     if stats.get("is_decaying"):
@@ -392,19 +394,19 @@ def _format_leaderboard_row(
 
 
 def _normalize_trades(
-    raw_trades: List[Dict[str, Any]],
-    shadow_by_id: Dict[str, Dict[str, Any]],
+    raw_trades: list[dict[str, Any]],
+    shadow_by_id: dict[str, dict[str, Any]],
     variant: str,
-    variant_keys: Optional[Tuple[str, ...]] = None,
-) -> List[Dict[str, Any]]:
+    variant_keys: tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
     eff_vkeys = variant_keys if variant_keys is not None else _resolve_variant_keys()
     active_vkeys = tuple(vk for vk in eff_vkeys if vk in cfg.SHADOW_VARIANTS)
-    norm: List[Dict[str, Any]] = []
+    norm: list[dict[str, Any]] = []
     for t in raw_trades:
         tid = str(t.get("trade_id") or "")
         sh_rec = shadow_by_id.get(tid) or {}
         raw_variants = sh_rec.get("variants")
-        variants: Dict[str, Any] = raw_variants if isinstance(raw_variants, dict) else {}
+        variants: dict[str, Any] = raw_variants if isinstance(raw_variants, dict) else {}
 
         actual_net = _sf(t.get("net_pnl_inr"))
         actual_gross = _sf(t.get("gross_pnl_inr"))
@@ -432,7 +434,7 @@ def _normalize_trades(
             net_r = actual_net_r
             exit_reason = actual_exit_reason
 
-        best_sh_net: Optional[float] = None
+        best_sh_net: float | None = None
         for vk in active_vkeys:
             vd = variants.get(vk)
             if not isinstance(vd, dict) or not _is_valid_shadow_variant(vd):
@@ -452,7 +454,7 @@ def _normalize_trades(
         peak_inr = max(0.0, mfe_r * one_r) if one_r > 0 else max(0.0, net_pnl)
         gb_inr = _sf(gb.get("giveback_net_inr"))
         raw_tel = t.get("entry_telemetry")
-        tel: Dict[str, Any] = raw_tel if isinstance(raw_tel, dict) else {}
+        tel: dict[str, Any] = raw_tel if isinstance(raw_tel, dict) else {}
 
         hold_sec = _sf(tel.get("hold_duration_sec"))
         if hold_sec <= 0:
@@ -501,12 +503,12 @@ def _normalize_trades(
 
 
 def _build_heatmap(
-    rows: List[Dict[str, Any]],
+    rows: list[dict[str, Any]],
     bucket_mode: str,
-    muted_slots: Optional[set] = None,
-) -> Dict[str, Any]:
+    muted_slots: set | None = None,
+) -> dict[str, Any]:
     muted_set = muted_slots or set()
-    setup_counts: Dict[str, int] = defaultdict(int)
+    setup_counts: dict[str, int] = defaultdict(int)
     for r in rows:
         setup_counts[r["setup"]] += 1
     top_setups = [
@@ -515,8 +517,8 @@ def _build_heatmap(
     if not top_setups:
         return {"columns": [], "rows": [], "footer": None}
 
-    bucket_order: List[Tuple[str, str]] = []
-    seen_b: Dict[str, str] = {}
+    bucket_order: list[tuple[str, str]] = []
+    seen_b: dict[str, str] = {}
     if bucket_mode == "session":
         for bid, blabel in SESSION_SLOTS:
             bucket_order.append((bid, blabel))
@@ -528,9 +530,9 @@ def _build_heatmap(
                 seen_b[bid] = blabel
         bucket_order = sorted(seen_b.items(), key=lambda kv: kv[0])
 
-    grid: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
-    row_totals: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    col_totals: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    grid: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    row_totals: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    col_totals: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
     for r in rows:
         bid, _ = (
@@ -552,7 +554,7 @@ def _build_heatmap(
     )
     max_abs = max(max_abs, 1.0)
 
-    def _cell(lst: List[Dict[str, Any]], scale: float) -> Dict[str, Any]:
+    def _cell(lst: list[dict[str, Any]], scale: float) -> dict[str, Any]:
         if not lst:
             return {
                 "empty": True,
@@ -612,17 +614,17 @@ def _build_heatmap(
 
 
 def _build_shadow_bakeoff(
-    rows: List[Dict[str, Any]],
-    variant_keys: Optional[Tuple[str, ...]] = None,
-) -> List[Dict[str, Any]]:
+    rows: list[dict[str, Any]],
+    variant_keys: tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
     """Paired side-by-side comparison: LIVE vs active (and any legacy) shadow exit variants."""
     if not rows:
         return []
     eff_vkeys = variant_keys if variant_keys is not None else _resolve_variant_keys()
 
     def _stats_for_series(
-        pairs: List[Tuple[str, float, float, float]]
-    ) -> Tuple[int, int, float, Optional[float], float, float, float]:
+        pairs: list[tuple[str, float, float, float]]
+    ) -> tuple[int, int, float, float | None, float, float, float]:
         # pairs: (date, v_net, v_gb, live_net)
         n = len(pairs)
         wins = 0
@@ -642,16 +644,14 @@ def _build_shadow_bakeoff(
             elif vn < 0:
                 l_sum += abs(vn)
             cum += vn
-            if cum > peak:
-                peak = cum
+            peak = max(peak, cum)
             dd = peak - cum
-            if dd > max_dd:
-                max_dd = dd
+            max_dd = max(max_dd, dd)
         wr = (wins / n) * 100.0 if n else 0.0
-        pf: Optional[float] = (w_sum / l_sum) if l_sum > 0 else (None if w_sum > 0 else 0.0)
+        pf: float | None = (w_sum / l_sum) if l_sum > 0 else (None if w_sum > 0 else 0.0)
         return n, wins, wr, pf, max_dd, gb_sum, net
 
-    out: List[Dict[str, Any]] = []
+    out: list[dict[str, Any]] = []
 
     live_pairs = [(r["date"], r["_actual_net"], r["_actual_gb_inr"], r["_actual_net"]) for r in rows]
     ln, lw, lwr, lpf, ldd, lgb, lnet = _stats_for_series(live_pairs)
@@ -682,9 +682,9 @@ def _build_shadow_bakeoff(
 
     active_var_keys = set(cfg.SHADOW_VARIANTS.keys())
     for vk in eff_vkeys:
-        pairs: List[Tuple[str, float, float, float]] = []
-        day_v: Dict[str, float] = defaultdict(float)
-        day_l: Dict[str, float] = defaultdict(float)
+        pairs: list[tuple[str, float, float, float]] = []
+        day_v: dict[str, float] = defaultdict(float)
+        day_l: dict[str, float] = defaultdict(float)
         beats = 0
         for r in rows:
             variants_map = r["_variants"]
@@ -756,7 +756,7 @@ def _build_shadow_bakeoff(
     return out
 
 
-def _active_trading_state() -> Tuple[set, set, set, set, set]:
+def _active_trading_state() -> tuple[set, set, set, set, set]:
     """Returns live SSOT sets so verdict/action cards ignore retired or already-paused items."""
     paused_syms = {str(s).upper() for s in (getattr(cfg, "PAUSED_SYMBOLS", ()) or ())}
     active_setups: set = set()
@@ -771,12 +771,12 @@ def _active_trading_state() -> Tuple[set, set, set, set, set]:
             pk = sym if sym in cfg.PROFILES else "NSE_STOCK"
             active_setups.update(str(x) for x in cfg.get_symbol_profile(sym, pk).allowed_setups)
 
-    active_variants = {k for k in (getattr(cfg, "SHADOW_VARIANTS", {}) or {}).keys() if k != "V0_BASELINE"}
+    active_variants = {k for k in (getattr(cfg, "SHADOW_VARIANTS", {}) or {}) if k != "V0_BASELINE"}
     live_filters: set = set()
     tracked_filters: set = set()
     base_f = dict(getattr(cfg, "FILTER_ACTION", {}) or {})
     by_prof = getattr(cfg, "FILTER_ACTION_BY_PROFILE", {}) or {}
-    for pk in cfg.PROFILES.keys():
+    for pk in cfg.PROFILES:
         merged = dict(base_f)
         merged.update(by_prof.get(pk) or {})
         for fk, mode in merged.items():
@@ -794,24 +794,24 @@ def _clean_ghost_key(tag: str) -> str:
 
 
 def _build_verdict_strip(
-    active_rows: List[Dict[str, Any]],
-    shadow_bakeoff: List[Dict[str, Any]],
-    ghost_rows: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
+    active_rows: list[dict[str, Any]],
+    shadow_bakeoff: list[dict[str, Any]],
+    ghost_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
     """Pinned 3-card '30-Second Desk Verdict' strip: only recommends currently active items."""
-    cards: List[Dict[str, Any]] = []
+    cards: list[dict[str, Any]] = []
     live_setups, paused_syms, active_variants, live_filters, tracked_filters = _active_trading_state()
 
     # 1. #1 Cut / Throttle (worst active Setup or unpaused Instrument crossing kill gate)
-    by_setup: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    by_sym: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    by_setup: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_sym: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in active_rows:
         if r["setup"] in live_setups:
             by_setup[r["setup"]].append(r)
         if r["symbol"].upper() not in paused_syms:
             by_sym[r["symbol"]].append(r)
 
-    candidates: List[Tuple[float, str, str, Dict[str, Any]]] = []
+    candidates: list[tuple[float, str, str, dict[str, Any]]] = []
     for kind, grp in (("setup", by_setup), ("symbol", by_sym)):
         for k, items in grp.items():
             st = _aggregate_group(items)
@@ -977,10 +977,10 @@ def _build_verdict_strip(
 
 def _build_brief_md(
     today_iso: str,
-    filters: Dict[str, Any],
-    overall: Dict[str, Any],
-    what_if: Dict[str, Any],
-    verdict_strip: List[Dict[str, Any]],
+    filters: dict[str, Any],
+    overall: dict[str, Any],
+    what_if: dict[str, Any],
+    verdict_strip: list[dict[str, Any]],
 ) -> str:
     gb_pct = max(0.0, 100.0 - overall["capture_pct"]) if overall["peak_inr"] > 0 else 0.0
     lines = [
@@ -1009,13 +1009,13 @@ def _build_brief_md(
 
 
 def _build_ghost_verdicts(
-    ghosts: List[Dict[str, Any]],
-    scope_dates: Optional[Tuple[str, str]],
+    ghosts: list[dict[str, Any]],
+    scope_dates: tuple[str, str] | None,
     lane: str,
     symbol: str,
     checkpoint: str,
-) -> List[Dict[str, Any]]:
-    grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+) -> list[dict[str, Any]]:
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for g in ghosts:
         if str(g.get("exit_mark_source") or "").upper() == "STALE_LAST_KNOWN":
             continue
@@ -1079,8 +1079,8 @@ def _build_ghost_verdicts(
     return rows[:20]
 
 
-def _build_micro_buckets(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    specs: List[Tuple[str, str, List[Tuple[str, Callable[[float], bool]]]]] = [
+def _build_micro_buckets(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    specs: list[tuple[str, str, list[tuple[str, Callable[[float], bool]]]]] = [
         (
             "Entry Spread %",
             "entry_spread_pct",
@@ -1169,13 +1169,13 @@ def _build_micro_buckets(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def _build_action_cards(
-    overall: Dict[str, Any],
-    setup_rows: List[Dict[str, Any]],
-    exit_rows: List[Dict[str, Any]],
-    ghost_rows: List[Dict[str, Any]],
-    shadow_bakeoff: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
-    cards: List[Dict[str, Any]] = []
+    overall: dict[str, Any],
+    setup_rows: list[dict[str, Any]],
+    exit_rows: list[dict[str, Any]],
+    ghost_rows: list[dict[str, Any]],
+    shadow_bakeoff: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    cards: list[dict[str, Any]] = []
     live_setups, _paused, active_variants, live_filters, tracked_filters = _active_trading_state()
     active_setups = [
         r for r in setup_rows
@@ -1300,10 +1300,10 @@ def _build_action_cards(
     return cards[:4]
 
 
-def _parse_csv_set(raw: str, upper: bool = False) -> List[str]:
+def _parse_csv_set(raw: str, upper: bool = False) -> list[str]:
     if not raw:
         return []
-    out: List[str] = []
+    out: list[str] = []
     seen: set = set()
     for part in str(raw).split(","):
         v = part.strip()
@@ -1318,7 +1318,7 @@ def _parse_csv_set(raw: str, upper: bool = False) -> List[str]:
 
 
 def build_forensics_payload(
-    read_jsonl_fn: Callable[[Path], List[Dict[str, Any]]],
+    read_jsonl_fn: Callable[[Path], list[dict[str, Any]]],
     rdir: Path,
     *,
     scope: str = "all",
@@ -1330,7 +1330,7 @@ def build_forensics_payload(
     exclude_setups: str = "",
     exclude_symbols: str = "",
     exclude_slots: str = "",
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     raw_trades = read_jsonl_fn(rdir / "trades.jsonl")
     raw_shadows = read_jsonl_fn(rdir / "shadow_trades.jsonl")
     raw_ghosts = read_jsonl_fn(rdir / "shadow_ghosts.jsonl")
@@ -1357,7 +1357,7 @@ def build_forensics_payload(
 
     today = clock.today_ist()
     today_iso = today.isoformat()
-    scope_dates: Optional[Tuple[str, str]] = None
+    scope_dates: tuple[str, str] | None = None
     if scope_u == "today":
         scope_dates = (today_iso, today_iso)
     elif scope_u == "7d":
@@ -1374,7 +1374,7 @@ def build_forensics_payload(
         if (not scope_dates or scope_dates[0] <= r["date"] <= scope_dates[1])
         and (lane_u == "ALL" or r["lane"] == lane_u)
     ]
-    sym_counts: Dict[str, Tuple[int, str]] = {}
+    sym_counts: dict[str, tuple[int, str]] = {}
     for r in lane_pool:
         s = r["symbol"].upper()
         prev_cnt, prev_ln = sym_counts.get(s, (0, r["lane"]))
@@ -1393,7 +1393,7 @@ def build_forensics_payload(
     cp_pool = [
         r for r in lane_pool if (sym_u == "ALL" or r["symbol"].upper() == sym_u)
     ]
-    by_cp: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    by_cp: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in cp_pool:
         by_cp[r["checkpoint"]].append(r)
 
@@ -1433,7 +1433,7 @@ def build_forensics_payload(
     ]
     baseline_stats = _aggregate_group(baseline_rows)
 
-    def _row_slot_id(r: Dict[str, Any]) -> str:
+    def _row_slot_id(r: dict[str, Any]) -> str:
         ts = r["entry_ts"] or r["exit_ts"]
         return _session_slot_for_ts(ts)[0] if bucket_u == "session" else _hour_bucket_for_ts(ts)[0]
 
@@ -1452,7 +1452,7 @@ def build_forensics_payload(
     overall = _aggregate_group(filtered)
 
     slot_label_map = dict(SESSION_SLOTS)
-    excluded_tags: List[Dict[str, str]] = []
+    excluded_tags: list[dict[str, str]] = []
     for s in ex_setups_list:
         excluded_tags.append({"type": "setup", "value": s, "label": f"Setup: {s}"})
     for s in ex_symbols_list:
@@ -1541,8 +1541,8 @@ def build_forensics_payload(
     ]
 
     # Setups & Symbols leaderboards use baseline_rows so muted items remain visible & toggleable
-    by_setup: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    by_symbol: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    by_setup: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_symbol: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in baseline_rows:
         by_setup[r["setup"]].append(r)
         by_symbol[f"{r['symbol']}::{r['lane']}"].append(r)
@@ -1566,7 +1566,7 @@ def build_forensics_payload(
     symbol_rows.sort(key=lambda r: (r["net_val"], -r["n"]))
 
     # Exit-Reason Attribution & Top Givebacks reflect active (possibly pruned) trades
-    by_exit: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    by_exit: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in filtered:
         by_exit[r["_exit_reason"]].append(r)
 

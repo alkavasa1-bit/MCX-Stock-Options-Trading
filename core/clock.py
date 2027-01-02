@@ -5,13 +5,15 @@ and Upstox token expiry.
 
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
-from typing import Optional, Set, Tuple
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from core import config as cfg
 
+log = logging.getLogger("expansion.clock")
 IST = timezone(timedelta(hours=5, minutes=30))
 _US_EASTERN = ZoneInfo("America/New_York")
 
@@ -26,7 +28,7 @@ def today_ist() -> date:
     return now_ist().date()
 
 
-def to_ist(dt: Optional[datetime] = None) -> datetime:
+def to_ist(dt: datetime | None = None) -> datetime:
     """Normalize a datetime to IST (treating naive datetimes as IST)."""
     if dt is None:
         return now_ist()
@@ -54,13 +56,13 @@ def is_us_dst(dt: datetime) -> bool:
     return bool(ny.dst() and ny.dst() != timedelta(0))
 
 
-def mcx_close_hhmm(now: Optional[datetime] = None) -> int:
+def mcx_close_hhmm(now: datetime | None = None) -> int:
     """DST-aware MCX market close HHMM in IST (23:30 US summer, 23:55 US winter)."""
     dt = to_ist(now)
     return 2330 if is_us_dst(dt) else 2355
 
 
-_BROKER_EXCHANGE_TO_SEG: Dict[str, str] = {
+_BROKER_EXCHANGE_TO_SEG: dict[str, str] = {
     "MCX": "MCX_FO",
     "NSE": "NSE_EQ",
     "NFO": "NSE_FO",
@@ -68,8 +70,8 @@ _BROKER_EXCHANGE_TO_SEG: Dict[str, str] = {
 
 
 def parse_broker_market_timings(
-    timings_payload: Any, target_date: Optional[date] = None
-) -> Dict[str, Tuple[int, int]]:
+    timings_payload: Any, target_date: date | None = None
+) -> dict[str, tuple[int, int]]:
     """Parses live Upstox `GET /v2/market/timings/{date}` payload into
     `{exchange_seg: (start_hhmm, end_hhmm)}` IST tuples for MCX_FO, NSE_EQ, and NSE_FO.
     """
@@ -80,7 +82,7 @@ def parse_broker_market_timings(
     )
     if not isinstance(rows, list):
         return {}
-    out: Dict[str, Tuple[int, int]] = {}
+    out: dict[str, tuple[int, int]] = {}
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -94,7 +96,8 @@ def parse_broker_market_timings(
             s_val, e_val = float(raw_s), float(raw_e)
             s_dt = datetime.fromtimestamp(s_val / 1000.0 if s_val > 1e11 else s_val, IST)
             e_dt = datetime.fromtimestamp(e_val / 1000.0 if e_val > 1e11 else e_val, IST)
-        except (TypeError, ValueError, OSError):
+        except (TypeError, ValueError, OSError) as exc:
+            log.debug("Skipping malformed Upstox market timing row %r: %s", row, exc)
             continue
         if target_date is not None and s_dt.date() != target_date:
             continue
@@ -106,10 +109,10 @@ def parse_broker_market_timings(
 
 def is_exchange_market_open(
     exchange: str,
-    now: Optional[datetime] = None,
+    now: datetime | None = None,
     *,
     is_holiday: bool = False,
-    session_window: Optional[Tuple[int, int]] = None,
+    session_window: tuple[int, int] | None = None,
 ) -> bool:
     """Returns True when the specified exchange ('MCX_FO', 'NSE_EQ', or 'NSE_FO') is
     within Dec 2026 regular trading hours in IST (and not a weekend/holiday).
@@ -137,7 +140,7 @@ def is_exchange_market_open(
     return 915 <= hm <= 1545
 
 
-def mcx_shutdown_hhmm(now: Optional[datetime] = None) -> int:
+def mcx_shutdown_hhmm(now: datetime | None = None) -> int:
     """DST-aware MCX nightly EOD summary / standby cutoff HHMM in IST."""
     dt = to_ist(now)
     return (
@@ -148,7 +151,7 @@ def mcx_shutdown_hhmm(now: Optional[datetime] = None) -> int:
 
 
 def mcx_eod_flatten_hhmm(
-    now: Optional[datetime] = None, profile_key: str = "CRUDEOIL", symbol: str = ""
+    now: datetime | None = None, profile_key: str = "CRUDEOIL", symbol: str = ""
 ) -> int:
     """DST-aware MCX EOD flatten HHMM read directly from AssetProfile (SSOT)."""
     dt = to_ist(now)
@@ -159,7 +162,7 @@ def mcx_eod_flatten_hhmm(
     )
 
 
-def should_auto_shutdown(now: Optional[datetime] = None) -> bool:
+def should_auto_shutdown(now: datetime | None = None) -> bool:
     """Returns True when AUTO_SHUTDOWN_ENABLED and current IST time has passed MCX
     closing
     window.
@@ -171,8 +174,8 @@ def should_auto_shutdown(now: Optional[datetime] = None) -> bool:
 
 
 def effective_entry_window(
-    profile: cfg.AssetProfile, now: datetime, symbol: Optional[str] = None
-) -> Tuple[int, int]:
+    profile: cfg.AssetProfile, now: datetime, symbol: str | None = None
+) -> tuple[int, int]:
     """Return DST-aware (entry_start_hhmm, entry_end_hhmm) in IST.
 
     Per-symbol overrides in SYMBOL_ENTRY_WINDOWS take precedence when specified.
@@ -217,9 +220,9 @@ def _last_weekday_of_month(year: int, month: int, weekday: int) -> date:
 
 
 @lru_cache(maxsize=16)
-def _us_federal_holidays(year: int) -> Set[date]:
+def _us_federal_holidays(year: int) -> set[date]:
     """US Federal holidays that shift EIA Weekly Petroleum / Natural Gas releases."""
-    hols: Set[date] = {
+    hols: set[date] = {
         _observed_us_holiday(date(year, 1, 1)),         # New Year's Day
         _nth_weekday_of_month(year, 1, 0, 3),           # MLK Day (3rd Mon Jan)
         _nth_weekday_of_month(year, 2, 0, 3),           # Presidents' Day (3rd Mon Feb)
@@ -237,7 +240,7 @@ def _us_federal_holidays(year: int) -> Set[date]:
     return hols
 
 
-def _eia_crude_release_info(d: date) -> Tuple[int, bool]:
+def _eia_crude_release_info(d: date) -> tuple[int, bool]:
     """Returns (release_weekday, shifted_to_thursday) for EIA Weekly Petroleum Status.
     Normally Wednesday (2) at 10:30 ET; shifts to Thursday (3) at 11:00 ET (+30m) when
     any US federal holiday falls on Monday, Tuesday, or Wednesday of that week.
@@ -361,7 +364,7 @@ def classify_session_bucket(exchange: str, dt: datetime) -> str:
     return "POWER_HOUR"
 
 
-def next_token_expiry_ist(now: Optional[datetime] = None) -> datetime:
+def next_token_expiry_ist(now: datetime | None = None) -> datetime:
     """Return the next daily Upstox 03:30 AM IST token expiry timestamp."""
     dt = to_ist(now)
     expiry = dt.replace(
@@ -375,7 +378,7 @@ def next_token_expiry_ist(now: Optional[datetime] = None) -> datetime:
     return expiry
 
 
-def seconds_until_token_expiry(now: Optional[datetime] = None) -> int:
+def seconds_until_token_expiry(now: datetime | None = None) -> int:
     """Seconds remaining until the next daily 03:30 AM IST Upstox token expiry."""
     dt = to_ist(now)
     return max(0, int((next_token_expiry_ist(dt) - dt).total_seconds()))

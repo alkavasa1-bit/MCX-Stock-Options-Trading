@@ -4,17 +4,18 @@ and automatic trade provenance stamping.
 
 from __future__ import annotations
 
-from datetime import date, datetime
 import logging
-from pathlib import Path
 import secrets
-from typing import Any, Callable, Dict, Optional
 import uuid
+from collections.abc import Callable
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
 
 from core import clock
 from core import config as cfg
-from core.io_utils import append_jsonl_locked
 from core import models as m
+from core.io_utils import append_jsonl_locked
 from core.pricing import (
     book_price_with_depth,
     compute_order_charges,
@@ -34,16 +35,14 @@ class ExecutionEngine:
 
     def __init__(
         self,
-        reports_dir: Optional[Path] = None,
-        brokerage_fn: Optional[
-            Callable[[m.Contract, str, int, float], Optional[float]]
-        ] = None,
+        reports_dir: Path | None = None,
+        brokerage_fn: Callable[[m.Contract, str, int, float], float | None] | None = None,
     ) -> None:
         assert_paper_only_mode()
         self.reports_dir = reports_dir or cfg.REPORTS_DIR
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         self._brokerage_fn = brokerage_fn
-        self.orders: Dict[str, m.Order] = {}
+        self.orders: dict[str, m.Order] = {}
 
     def prune_old_orders(self, keep_date: date) -> int:
         """Drops prior-day orders from memory during daily rollover so RAM stays bounded
@@ -95,7 +94,7 @@ class ExecutionEngine:
         mpp_slip_pts: float = 0.0,
         thin_depth_fill: bool = False,
         depth_coverage_pct: float = 100.0,
-        entry_params_snapshot: Optional[Dict[str, Any]] = None,
+        entry_params_snapshot: dict[str, Any] | None = None,
     ) -> None:
         ts = order.filled_ts or order.created_ts or clock.now_ist()
         fp = self.reports_dir / f"orders_{ts.date().isoformat()}.jsonl"
@@ -137,9 +136,9 @@ class ExecutionEngine:
         is_exit: bool = False,
         exit_reason: str = "",
         *,
-        allow_thin_fill: Optional[bool] = None,
-        opt_risk_pts: Optional[float] = None,
-        entry_params_snapshot: Optional[Dict[str, Any]] = None,
+        allow_thin_fill: bool | None = None,
+        opt_risk_pts: float | None = None,
+        entry_params_snapshot: dict[str, Any] | None = None,
     ) -> m.FillEvent:
         """Executes a realistic 5-depth paper fill against live Ask/Bid + non-blocking
         MPP slippage. Rejects thin-depth entries by default while allowing thin-depth
@@ -202,13 +201,13 @@ class ExecutionEngine:
             slip_inr = slip_pts * total_units
         chg = 0.0
         if filled_lots:
-            api_chg: Optional[float] = None
+            api_chg: float | None = None
             if self._brokerage_fn is not None:
                 try:
                     val = self._brokerage_fn(contract, order_side.value, lots, fill_px)
                     if val is not None and float(val) >= 0.0:
                         api_chg = round(float(val), 2)
-                except Exception as exc:
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
                     log.warning(
                         "Upstox brokerage API call failed for %s (%s): %s",
                         contract.trading_symbol,

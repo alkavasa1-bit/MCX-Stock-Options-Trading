@@ -7,16 +7,18 @@ market data. Zero live order, margin, or funds endpoints.
 
 from __future__ import annotations
 
-from collections import deque
+import contextlib
 import json
 import logging
 import os
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, Iterable, Optional
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
+from collections.abc import Callable, Iterable
+from typing import Any, cast
 
 from core import config as cfg
 from core.io_utils import https_request, https_urlopen
@@ -59,7 +61,7 @@ class _RestRateLimiter:
     def __init__(self, *, max_per_sec: int = 8) -> None:
         self._max_per_sec = max(1, int(max_per_sec))
         self._lock = threading.Lock()
-        self._ts: Deque[float] = deque()
+        self._ts: deque[float] = deque()
 
     def acquire(self, sleep_fn: Callable[[float], None] = time.sleep) -> None:
         while True:
@@ -91,7 +93,7 @@ def retry_live_zero_fallback(
     """
     if max_attempts < 1:
         raise ValueError("max_attempts must be >= 1")
-    last_exc: Optional[Exception] = None
+    last_exc: Exception | None = None
     for attempt in range(1, max_attempts + 1):
         try:
             result = fn()
@@ -100,7 +102,14 @@ def retry_live_zero_fallback(
             last_exc = LiveDataUnavailableError("Empty live-data payload")
         except BrokerForbiddenError:
             raise
-        except Exception as exc:
+        except (
+            urllib.error.URLError,
+            OSError,
+            TimeoutError,
+            json.JSONDecodeError,
+            ValueError,
+            RuntimeError,
+        ) as exc:
             last_exc = exc
         if attempt < max_attempts:
             retry_after = getattr(last_exc, "retry_after_sec", None)
@@ -127,9 +136,7 @@ class UpstoxBrokerAPI:
         timeout_sec: float = 10.0,
         retry_delay_sec: float = 2.0,
         max_retries: int = 3,
-        http_opener: Optional[
-            Callable[[urllib.request.Request, float], Dict[str, Any]]
-        ] = None,
+        http_opener: Callable[[urllib.request.Request, float], dict[str, Any]] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._base_url = f"{UPSTOX_SCHEME}://{host.strip('/')}"
@@ -140,13 +147,13 @@ class UpstoxBrokerAPI:
         self._http_opener = http_opener
         self._sleep_fn = sleep_fn
 
-    def _build_url(self, path: str, query: Optional[Dict[str, Any]] = None) -> str:
+    def _build_url(self, path: str, query: dict[str, Any] | None = None) -> str:
         url = f"{self._base_url}{path}"
         if query:
             url = f"{url}?{urllib.parse.urlencode(query)}"
         return url
 
-    def _headers(self, *, json_body: bool = False) -> Dict[str, str]:
+    def _headers(self, *, json_body: bool = False) -> dict[str, str]:
         token = self._token_provider()
         hdrs = {
             "Authorization": f"Bearer {token}",
@@ -162,9 +169,9 @@ class UpstoxBrokerAPI:
         url: str,
         *,
         method: str = "GET",
-        payload: Optional[Dict[str, Any]] = None,
-        timeout_sec: Optional[float] = None,
-    ) -> Dict[str, Any]:
+        payload: dict[str, Any] | None = None,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
         _BROKER_REST_LIMITER.acquire(sleep_fn=self._sleep_fn)
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         req = https_request(
@@ -176,9 +183,15 @@ class UpstoxBrokerAPI:
         eff_timeout = self._timeout_sec if timeout_sec is None else float(timeout_sec)
         try:
             if self._http_opener is not None:
-                return self._http_opener(req, eff_timeout)
-            with https_urlopen(req, timeout=eff_timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                parsed = self._http_opener(req, eff_timeout)
+            else:
+                with https_urlopen(req, timeout=eff_timeout) as resp:
+                    parsed = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise LiveDataUnavailableError(
+                    f"Expected JSON object from Upstox API, got {type(parsed).__name__}"
+                )
+            return parsed
         except urllib.error.HTTPError as exc:
             try:
                 if exc.code == 403:
@@ -189,14 +202,10 @@ class UpstoxBrokerAPI:
                 if exc.code == 429:
                     raw_ra = exc.headers.get("Retry-After") if exc.headers else None
                     if raw_ra:
-                        try:
-                            setattr(
-                                exc,
-                                "retry_after_sec",
-                                max(0.1, min(30.0, float(str(raw_ra).strip()))),
+                        with contextlib.suppress(TypeError, ValueError):
+                            cast(Any, exc).retry_after_sec = max(
+                                0.1, min(30.0, float(str(raw_ra).strip()))
                             )
-                        except (TypeError, ValueError):
-                            pass
                 raise
             finally:
                 exc.close()
@@ -209,9 +218,9 @@ class UpstoxBrokerAPI:
         product: str = "I",
         transaction_type: str = "BUY",
         price: float,
-        max_attempts: Optional[int] = None,
-        timeout_sec: Optional[float] = None,
-    ) -> Dict[str, Any]:
+        max_attempts: int | None = None,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
         """Queries GET /v2/charges/brokerage for official Upstox brokerage & statutory
         charges with strict 2-second zero-fallback retry.
         """
@@ -248,16 +257,16 @@ class UpstoxBrokerAPI:
         self,
         instrument_keys: Iterable[str],
         *,
-        max_attempts: Optional[int] = None,
-        timeout_sec: Optional[float] = None,
-    ) -> Dict[str, Any]:
+        max_attempts: int | None = None,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
         """Queries GET /v3/market-quote/quotes in batches of up to 500 keys and
         returns merged `data` dict (read-only snapshot/reconnect recovery).
         """
         keys = list(dict.fromkeys(str(k).strip() for k in instrument_keys if str(k).strip()))
         if not keys:
             return {"status": "success", "data": {}}
-        merged: Dict[str, Any] = {}
+        merged: dict[str, Any] = {}
         attempts = self._max_retries if max_attempts is None else int(max_attempts)
         for idx in range(0, len(keys), 500):
             batch = keys[idx : idx + 500]
@@ -278,8 +287,8 @@ class UpstoxBrokerAPI:
         instrument_key: str,
         expiry_date: str,
         *,
-        timeout_sec: Optional[float] = None,
-    ) -> Dict[str, Any]:
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
         """Queries GET /v2/option/chain (NSE/index only; Upstox does not support MCX)."""
         ikey = str(instrument_key).strip()
         if not ikey:
@@ -293,7 +302,7 @@ class UpstoxBrokerAPI:
         return self._request_json(url, method="GET", timeout_sec=timeout_sec)
 
 
-    def get_market_timings(self, date_iso: str) -> Dict[str, Any]:
+    def get_market_timings(self, date_iso: str) -> dict[str, Any]:
         """Queries GET /v2/market/timings/{date} for official exchange session windows.
         Raises BrokerForbiddenError cleanly on HTTP 403 so callers can circuit-break.
         """
@@ -302,7 +311,7 @@ class UpstoxBrokerAPI:
         )
         return self._request_json(self._build_url(path), method="GET")
 
-    def get_market_status(self, exchange: str) -> Dict[str, Any]:
+    def get_market_status(self, exchange: str) -> dict[str, Any]:
         """Queries GET /v2/market/status/{exchange} (e.g. NSE, NFO, MCX).
         Raises BrokerForbiddenError cleanly on HTTP 403 so callers can circuit-break.
         """
@@ -315,21 +324,36 @@ class UpstoxBrokerAPI:
         self,
         instrument_keys: Iterable[str],
         *,
-        max_attempts: Optional[int] = None,
-        timeout_sec: Optional[float] = None,
-    ) -> Dict[str, Any]:
-        """Queries GET /v3/market-quote/option-greek with strict 2-second zero-fallback
-        retry.
+        max_attempts: int | None = None,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
+        """Queries GET /v3/market-quote/option-greek in batches of up to 500 keys
+        with strict 2-second zero-fallback retry.
         """
-        keys = [str(k).strip() for k in instrument_keys if str(k).strip()]
+        keys = list(dict.fromkeys(str(k).strip() for k in instrument_keys if str(k).strip()))
         if not keys:
             raise ValueError("instrument_keys must be non-empty")
-        url = self._build_url(PATH_V3_OPTION_GREEK, {"instrument_key": ",".join(keys)})
         attempts = self._max_retries if max_attempts is None else int(max_attempts)
-        return retry_live_zero_fallback(
-            lambda: self._request_json(url, method="GET", timeout_sec=timeout_sec),
-            retry_delay_sec=self._retry_delay_sec,
-            max_attempts=attempts,
-            sleep_fn=self._sleep_fn,
-        )
+        if len(keys) <= 500:
+            url = self._build_url(PATH_V3_OPTION_GREEK, {"instrument_key": ",".join(keys)})
+            return retry_live_zero_fallback(
+                lambda: self._request_json(url, method="GET", timeout_sec=timeout_sec),
+                retry_delay_sec=self._retry_delay_sec,
+                max_attempts=attempts,
+                sleep_fn=self._sleep_fn,
+            )
+        merged: dict[str, Any] = {}
+        for idx in range(0, len(keys), 500):
+            batch = keys[idx : idx + 500]
+            url = self._build_url(PATH_V3_OPTION_GREEK, {"instrument_key": ",".join(batch)})
+            resp = retry_live_zero_fallback(
+                lambda _u=url: self._request_json(_u, method="GET", timeout_sec=timeout_sec),
+                retry_delay_sec=self._retry_delay_sec,
+                max_attempts=attempts,
+                sleep_fn=self._sleep_fn,
+            )
+            data = resp.get("data") if isinstance(resp, dict) else None
+            if isinstance(data, dict):
+                merged.update(data)
+        return {"status": "success", "data": merged}
 

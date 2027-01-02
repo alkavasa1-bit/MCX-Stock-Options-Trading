@@ -4,17 +4,17 @@ micro-stub guard, and atomic persistence.
 
 from __future__ import annotations
 
-from datetime import date, datetime
 import json
 import logging
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
 import uuid
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
 
 from core import clock
 from core import config as cfg
-from core.io_utils import append_jsonl_locked, atomic_write_json, read_jsonl
 from core import models as m
+from core.io_utils import append_jsonl_locked, atomic_write_json, read_jsonl
 from core.pricing import compute_opt_risk_pts, compute_order_charges, round_to_tick
 from core.provenance import provenance_fields
 from execution import exits
@@ -24,8 +24,8 @@ _MAX_TICK_TRAIL_LEN = 25_000
 
 
 def _compact_tick_trail(
-    trail: List[tuple[str, float, float]],
-) -> List[tuple[str, float, float]]:
+    trail: list[tuple[str, float, float]],
+) -> list[tuple[str, float, float]]:
     """Stride-2 downsampling when tick_trail exceeds _MAX_TICK_TRAIL_LEN, preserving
     first tick, peak-bid tick, trough-bid tick, and latest tick.
     """
@@ -43,9 +43,9 @@ def evaluate_three_rung_management(
     profile: cfg.AssetProfile,
     be_buf_pts: float,
     *,
-    target_bid: Optional[float] = None,
+    target_bid: float | None = None,
     update_mae: bool = True,
-) -> Optional[str]:
+) -> str | None:
     """Updates MFE/MAE and evaluates the retail R-Rung Floor + Trail."""
     if live_bid <= 0:
         return None
@@ -76,17 +76,15 @@ def evaluate_three_rung_management(
         units=pos.total_units,
     )
     pos.exit_stage = stage
-    if new_sl > pos.current_opt_sl:
-        pos.current_opt_sl = new_sl
-    if new_rung > pos.active_rung:
-        pos.active_rung = new_rung
+    pos.current_opt_sl = max(pos.current_opt_sl, new_sl)
+    pos.active_rung = max(pos.active_rung, new_rung)
     if exits.is_profit_locked(pos):
         pos.underlying_sl_active = False
         pos.state = m.PositionState.OPEN_LOCKED
     return r3_exit
 
 
-def load_open_positions_from_disk(reports_dir: Path) -> Dict[str, m.Position]:
+def load_open_positions_from_disk(reports_dir: Path) -> dict[str, m.Position]:
     """Shared SSOT loader for open_positions.json (excludes trades already closed on disk)."""
     state_file = reports_dir / "open_positions.json"
     trades_file = reports_dir / "trades.jsonl"
@@ -94,7 +92,7 @@ def load_open_positions_from_disk(reports_dir: Path) -> Dict[str, m.Position]:
         return {}
     try:
         raw = json.loads(state_file.read_text(encoding="utf-8"))
-    except Exception as exc:
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
         log.warning(
             "Corrupt open_positions.json (%s); starting with empty open positions",
             exc,
@@ -105,7 +103,7 @@ def load_open_positions_from_disk(reports_dir: Path) -> Dict[str, m.Position]:
             "Invalid open_positions.json root type %s; ignoring", type(raw).__name__
         )
         return {}
-    closed_ids: Set[str] = set()
+    closed_ids: set[str] = set()
     for rec in read_jsonl(
         trades_file,
         dict_only=True,
@@ -116,7 +114,7 @@ def load_open_positions_from_disk(reports_dir: Path) -> Dict[str, m.Position]:
         tid = rec.get("trade_id")
         if tid:
             closed_ids.add(str(tid))
-    positions: Dict[str, m.Position] = {}
+    positions: dict[str, m.Position] = {}
     for tid, d in raw.items():
         if str(tid) in closed_ids:
             continue
@@ -205,7 +203,7 @@ def load_open_positions_from_disk(reports_dir: Path) -> Dict[str, m.Position]:
                 shadow_tags=tuple(d.get("shadow_tags", ())),
                 entry_telemetry=dict(d.get("entry_telemetry") or {}),
             )
-        except Exception as exc:
+        except (KeyError, ValueError, TypeError, AttributeError) as exc:
             log.warning("Skipping corrupt open position record %s: %s", tid, exc)
     return positions
 
@@ -215,11 +213,11 @@ class PositionManager:
     ledger.
     """
 
-    def __init__(self, reports_dir: Optional[Path] = None) -> None:
+    def __init__(self, reports_dir: Path | None = None) -> None:
         self.reports_dir = reports_dir or cfg.REPORTS_DIR
         self.reports_dir.mkdir(parents=True, exist_ok=True)
-        self.open_positions: Dict[str, m.Position] = {}
-        self.closed_trades: List[m.ClosedTrade] = []
+        self.open_positions: dict[str, m.Position] = {}
+        self.closed_trades: list[m.ClosedTrade] = []
         self._state_file = self.reports_dir / "open_positions.json"
         self._trades_file = self.reports_dir / "trades.jsonl"
         self._shadow_exits_file = self.reports_dir / "shadow_exits.jsonl"
@@ -229,7 +227,7 @@ class PositionManager:
         sig: m.Signal,
         fill: m.FillEvent,
         *,
-        extra_telemetry: Optional[Dict[str, Any]] = None,
+        extra_telemetry: dict[str, Any] | None = None,
     ) -> m.Position:
         if fill.filled_lots <= 0 or fill.fill_price <= 0:
             raise ValueError("Cannot open a position without an entry fill")
@@ -351,10 +349,10 @@ class PositionManager:
         pos: m.Position,
         profile: cfg.AssetProfile,
         live_bid: float,
-        previous_bid: Optional[float],
+        previous_bid: float | None,
         underlying_ltp: float,
         count_underlying_breach: bool,
-    ) -> Optional[str]:
+    ) -> str | None:
         u_breached = False
         if underlying_ltp > 0:
             u_breached = (
@@ -400,16 +398,15 @@ class PositionManager:
                 pos.entry_fill,
                 underlying_healthy,
                 underlying_stale=underlying_stale,
+            ) and exits.check_sl_breach_tick(
+                pos,
+                live_bid,
+                profile,
+                underlying_healthy,
+                repeated_stub,
+                underlying_stale=underlying_stale,
             ):
-                if exits.check_sl_breach_tick(
-                    pos,
-                    live_bid,
-                    profile,
-                    underlying_healthy,
-                    repeated_stub,
-                    underlying_stale=underlying_stale,
-                ):
-                    return exits.resolve_sl_exit_reason(pos, profile)
+                return exits.resolve_sl_exit_reason(pos, profile)
         else:
             pos.sl_breach_ticks = max(0, pos.sl_breach_ticks - 1)
 
@@ -452,10 +449,10 @@ class PositionManager:
         now: datetime,
         *,
         require_2tick_peak: bool = True,
-        opt_micro: Optional[Any] = None,
-        executable_bid: Optional[float] = None,
+        opt_micro: Any | None = None,
+        executable_bid: float | None = None,
         count_underlying_breach: bool = True,
-    ) -> Optional[str]:
+    ) -> str | None:
         """Evaluates live tick for 2-tick confirmed peak, Unified/3-Rung + dynamic OFI
         floors, catastrophic SL, and underlying SL.
         """
@@ -552,11 +549,14 @@ class PositionManager:
                 pos, replay_bid, now, opt_micro=opt_micro
             )
             shadow_exit_triggered = bool(newly_shadow)
-        if opt_micro is not None and replay_bid > 0:
-            if exits.evaluate_shadow_ofi_profit_lock(
+        if (
+            opt_micro is not None
+            and replay_bid > 0
+            and exits.evaluate_shadow_ofi_profit_lock(
                 pos, replay_bid, now, opt_micro=opt_micro, profile=profile
-            ):
-                shadow_exit_triggered = True
+            )
+        ):
+            shadow_exit_triggered = True
 
         if (
             pos.active_rung != prev_rung
@@ -579,11 +579,11 @@ class PositionManager:
         trade_id: str,
         live_bid: float,
         *,
-        now: Optional[datetime] = None,
-        live_iv: Optional[float] = None,
+        now: datetime | None = None,
+        live_iv: float | None = None,
         holding_trend: bool = False,
-        u_ofi_z: Optional[float] = None,
-    ) -> Optional[str]:
+        u_ofi_z: float | None = None,
+    ) -> str | None:
         """Advances 5m bar-held counter, evaluates MCX shadow diagnostics, and fires live EXIT_DEAD_TRADE."""
         del u_ofi_z
         pos = self.open_positions.get(trade_id)
@@ -614,7 +614,7 @@ class PositionManager:
         self.persist_open_positions()
         return None
 
-    def check_clock_exit(self, trade_id: str, now: datetime) -> Optional[str]:
+    def check_clock_exit(self, trade_id: str, now: datetime) -> str | None:
         """Checks hard EOD flatten (CAS 2.0 for NSE; US-DST summer/winter for MCX) and
         Wed
         Crude / Thu NatGas EIA flatten.
@@ -648,8 +648,8 @@ class PositionManager:
         trade_id: str,
         exit_fill: m.FillEvent,
         *,
-        underlying_exit_px: Optional[float] = None,
-        exit_top5_bid_qty: Optional[int] = None,
+        underlying_exit_px: float | None = None,
+        exit_top5_bid_qty: int | None = None,
     ) -> m.ClosedTrade:
         pos = self.open_positions[trade_id]
         if exit_fill.filled_lots != pos.lots or exit_fill.fill_price <= 0:
@@ -720,7 +720,7 @@ class PositionManager:
             and isinstance(raw_shadow_exits, dict)
             and raw_shadow_exits
         ):
-            cf_summary: Dict[str, Dict[str, Any]] = {}
+            cf_summary: dict[str, dict[str, Any]] = {}
             for rule_name, rec in raw_shadow_exits.items():
                 if not isinstance(rec, dict):
                     continue

@@ -9,18 +9,19 @@ and in-process config reload (`core.config.reload_params`).
 from __future__ import annotations
 
 import ast
-from collections import defaultdict
 import hashlib
-from itertools import combinations
 import json
 import logging
 import math
 import os
-from pathlib import Path
 import random
 import shutil
 import threading
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from collections import defaultdict
+from collections.abc import Callable
+from itertools import combinations
+from pathlib import Path
+from typing import Any
 
 from core import clock
 from core import config as cfg
@@ -55,7 +56,7 @@ BOOTSTRAP_DRAWS = 5000
 BOOTSTRAP_SEED = 42
 
 # All currently implemented setups available per profile (used for click-to-activate/pause)
-LANE_VALID_SETUPS: Dict[str, Tuple[str, ...]] = {
+LANE_VALID_SETUPS: dict[str, tuple[str, ...]] = {
     "CRUDEOIL": ("ORB_SQUEEZE_BO", "SWEEP_VWAP_TRAP", "FAILED_BO_REV", "EMA_PULLBACK"),
     "NATGASMINI": ("ORB_SQUEEZE_BO", "SWEEP_VWAP_TRAP", "FAILED_BO_REV", "EMA_PULLBACK"),
     "NSE_STOCK": ("ORB_PDHL_BO", "SWEEP_VWAP_TRAP", "FAILED_BO_REV", "EMA_PULLBACK"),
@@ -66,9 +67,9 @@ log = logging.getLogger("mcx.instrument_lab")
 _PARAMS_WRITE_LOCK = threading.Lock()
 
 
-def _all_instruments() -> List[Tuple[str, str, str]]:
+def _all_instruments() -> list[tuple[str, str, str]]:
     """Returns canonical (symbol, profile_key, lane) tuples for the 10-instrument universe."""
-    out: List[Tuple[str, str, str]] = [
+    out: list[tuple[str, str, str]] = [
         ("CRUDEOIL", "CRUDEOIL", "MCX_CRUDE"),
         ("NATGASMINI", "NATGASMINI", "MCX_NATGAS"),
     ]
@@ -77,14 +78,14 @@ def _all_instruments() -> List[Tuple[str, str, str]]:
     return out
 
 
-_PROFILE_EXCLUDED_FILTERS: Dict[str, frozenset] = {
+_PROFILE_EXCLUDED_FILTERS: dict[str, frozenset] = {
     "CRUDEOIL": frozenset({"COUNTER_NIFTY_WEAK_RS"}),
     "NATGASMINI": frozenset({"COUNTER_NIFTY_WEAK_RS"}),
     "NSE_STOCK": frozenset({"MCX_BOOK_FLOW_DEAD_BAND"}),
 }
 
 
-def _profile_filters_map(prof_key: str) -> Dict[str, str]:
+def _profile_filters_map(prof_key: str) -> dict[str, str]:
     base = dict(getattr(cfg, "FILTER_ACTION", {}) or {})
     overrides = (getattr(cfg, "FILTER_ACTION_BY_PROFILE", {}) or {}).get(prof_key) or {}
     base.update(overrides)
@@ -96,7 +97,7 @@ def _profile_filters_map(prof_key: str) -> Dict[str, str]:
     }
 
 
-def _symbol_allowed_setups(sym: str, prof_key: str) -> Tuple[List[str], List[str], List[str]]:
+def _symbol_allowed_setups(sym: str, prof_key: str) -> tuple[list[str], list[str], list[str]]:
     """Returns (all_valid_lane_setups, active_setups, paused_setups)."""
     prof = cfg.get_symbol_profile(sym, prof_key)
     profile_all = list(prof.allowed_setups)
@@ -111,11 +112,11 @@ def _symbol_allowed_setups(sym: str, prof_key: str) -> Tuple[List[str], List[str
     return universe, active, paused
 
 
-def _build_canonical_config_snapshot() -> Dict[str, Any]:
+def _build_canonical_config_snapshot() -> dict[str, Any]:
     """Deterministic snapshot of all tunable trading_params knobs for auto-diffing."""
     lots_map = getattr(cfg, "FIXED_LOTS_BY_SYMBOL", {}) or {}
-    symbols_cfg: Dict[str, Any] = {}
-    profiles_cfg: Dict[str, Any] = {}
+    symbols_cfg: dict[str, Any] = {}
+    profiles_cfg: dict[str, Any] = {}
 
     for prof_key, prof in sorted(cfg.PROFILES.items()):
         profiles_cfg[prof_key] = {
@@ -153,8 +154,9 @@ def _build_canonical_config_snapshot() -> Dict[str, Any]:
     for sym, prof_key, _ in _all_instruments():
         _, active, blocked = _symbol_allowed_setups(sym, prof_key)
         win = sym_wins.get(sym)
-        raw_ov = sym_profs.get(sym) if isinstance(sym_profs.get(sym), dict) else {}
-        norm_ov: Dict[str, Any] = {}
+        raw_ov_val = sym_profs.get(sym)
+        raw_ov: dict[str, Any] = raw_ov_val if isinstance(raw_ov_val, dict) else {}
+        norm_ov: dict[str, Any] = {}
         for ok, ov in sorted(raw_ov.items()):
             if ok == "extra_rungs" and isinstance(ov, (tuple, list)):
                 norm_ov[ok] = [
@@ -193,7 +195,7 @@ def _build_canonical_config_snapshot() -> Dict[str, Any]:
     }
 
 
-def _hash_snapshot(snap: Dict[str, Any]) -> str:
+def _hash_snapshot(snap: dict[str, Any]) -> str:
     # Hash tunable knobs only
     core_obj = {
         "strategy_version": snap.get("strategy_version"),
@@ -206,12 +208,12 @@ def _hash_snapshot(snap: Dict[str, Any]) -> str:
 
 
 def _diff_snapshots(
-    prev: Dict[str, Any], cur: Dict[str, Any]
-) -> Tuple[List[Dict[str, Any]], List[str]]:
+    prev: dict[str, Any], cur: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[str]]:
     """Computes exact key-level diffs and affected symbols between two config snapshots."""
-    diffs: List[Dict[str, Any]] = []
+    diffs: list[dict[str, Any]] = []
     affected: set = set()
-    inst_by_prof: Dict[str, List[str]] = defaultdict(list)
+    inst_by_prof: dict[str, list[str]] = defaultdict(list)
     for sym, prof_key, _ in _all_instruments():
         inst_by_prof[prof_key].append(sym)
 
@@ -358,9 +360,9 @@ _LEDGER_LOCK = threading.Lock()
 
 
 def _sync_config_ledger(
-    read_jsonl_fn: Callable[[Path], List[Dict[str, Any]]],
+    read_jsonl_fn: Callable[[Path], list[dict[str, Any]]],
     checkpoints_dir: Path,
-) -> Tuple[List[Dict[str, Any]], Dict[str, Any], str]:
+) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
     """Ensures `checkpoints/config_ledger.jsonl` reflects active `trading_params.py`."""
     ledger_path = checkpoints_dir / "config_ledger.jsonl"
     cur_snap = _build_canonical_config_snapshot()
@@ -398,7 +400,7 @@ def _sync_config_ledger(
             try:
                 append_jsonl_locked(ledger_path, new_entry)
                 entries = list(entries) + [new_entry]
-            except Exception as exc:
+            except (OSError, TypeError, ValueError) as exc:
                 log.debug("Could not append config_ledger entry: %s", exc)
                 entries = list(entries) + [new_entry]
 
@@ -419,7 +421,7 @@ def _clean_filter_key(tag: str) -> str:
     return str(tag or "").replace("GHOST:", "").replace("FILTER:", "").strip()
 
 
-def _ghost_dedup_key(g: Dict[str, Any]) -> str:
+def _ghost_dedup_key(g: dict[str, Any]) -> str:
     ev_ts = str(g.get("bar_ts") or "") or str(g.get("entry_ts") or "")[:16]
     return (
         f"{g.get('symbol') or ''}|{ev_ts}|"
@@ -428,11 +430,11 @@ def _ghost_dedup_key(g: Dict[str, Any]) -> str:
 
 
 def _bootstrap_expectancy(
-    values: List[float],
+    values: list[float],
     *,
     n_boot: int = BOOTSTRAP_DRAWS,
     seed: int = BOOTSTRAP_SEED,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Deterministic bootstrap distribution of sample mean expectancy (stdlib random).
 
     Returns 5th/50th/95th percentile mean and % of bootstrap draws strictly > 0.
@@ -457,7 +459,7 @@ def _bootstrap_expectancy(
     rng = random.Random(seed)
     inv_n = 1.0 / n
     draws = max(1, int(n_boot))
-    means: List[float] = []
+    means: list[float] = []
     pos_cnt = 0
     for _ in range(draws):
         m_val = sum(rng.choices(vals, k=n)) * inv_n
@@ -476,9 +478,9 @@ def _bootstrap_expectancy(
 
 
 def _eval_filter_toggle_metrics(
-    items: List[Dict[str, Any]],
+    items: list[dict[str, Any]],
     mode: str,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Evaluates toggling a single filter (LIVE->SHADOW or SHADOW->LIVE) on ghost rows."""
     n = len(items)
     if n == 0:
@@ -508,9 +510,9 @@ def _eval_filter_toggle_metrics(
     sign_mult = 1.0 if mode == "LIVE" else -1.0
     impact_inr = tot_net * sign_mult
 
-    by_day: Dict[str, float] = defaultdict(float)
-    by_sym: Dict[str, float] = defaultdict(float)
-    signed_rs: List[float] = []
+    by_day: dict[str, float] = defaultdict(float)
+    by_sym: dict[str, float] = defaultdict(float)
+    signed_rs: list[float] = []
     for x in items:
         d = str(x.get("exit_ts") or x.get("entry_ts") or "")[:10]
         s = str(x.get("symbol") or "").upper()
@@ -544,12 +546,12 @@ def _eval_filter_toggle_metrics(
 
 
 def _build_filter_analysis(
-    raw_ghosts: List[Dict[str, Any]],
+    raw_ghosts: list[dict[str, Any]],
     sym: str,
     prof_key: str,
     lane: str,
-    active_filters: Dict[str, str],
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    active_filters: dict[str, str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Returns (per_filter_rows, mix_match_combos, redundant_pairs)."""
     lane_ghosts = [
         g for g in raw_ghosts
@@ -558,8 +560,8 @@ def _build_filter_analysis(
     ]
     sym_ghosts = [g for g in lane_ghosts if str(g.get("symbol") or "").upper() == sym]
 
-    by_f_lane: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    by_f_sym: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    by_f_lane: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_f_sym: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for g in lane_ghosts:
         fk = _clean_filter_key(str(g.get("tag") or ""))
         if fk:
@@ -570,8 +572,8 @@ def _build_filter_analysis(
             by_f_sym[fk].append(g)
 
     all_keys = sorted(set(active_filters.keys()) | set(by_f_lane.keys()))
-    filter_rows: List[Dict[str, Any]] = []
-    single_impacts: Dict[str, float] = {}
+    filter_rows: list[dict[str, Any]] = []
+    single_impacts: dict[str, float] = {}
 
     for fk in all_keys:
         mode = active_filters.get(fk, "OFF")
@@ -676,8 +678,8 @@ def _build_filter_analysis(
 
     # Pairwise Mix-and-Match Combinations (depth 2, deduplicated on trade event key)
     candidates = [r for r in filter_rows if (not r["is_legacy"]) and r["mode"] in ("LIVE", "SHADOW") and r["lane_n"] >= 5]
-    combos: List[Dict[str, Any]] = []
-    redundant_pairs: List[Dict[str, Any]] = []
+    combos: list[dict[str, Any]] = []
+    redundant_pairs: list[dict[str, Any]] = []
 
     for a, b in combinations(candidates, 2):
         fa, fb = a["key"], b["key"]
@@ -702,7 +704,7 @@ def _build_filter_analysis(
         # Deduplicated combined toggle impact
         sign_a = 1.0 if a["mode"] == "LIVE" else -1.0
         sign_b = 1.0 if b["mode"] == "LIVE" else -1.0
-        combined_events: Dict[str, Tuple[str, str, float, float]] = {}
+        combined_events: dict[str, tuple[str, str, float, float]] = {}
         for k_ev, rec in keys_a.items():
             d = str(rec.get("exit_ts") or rec.get("entry_ts") or "")[:10]
             s = str(rec.get("symbol") or "").upper()
@@ -726,8 +728,8 @@ def _build_filter_analysis(
         if avg_imp_r < FILTER_MIN_ABS_R:
             continue
 
-        by_day: Dict[str, float] = defaultdict(float)
-        by_sym: Dict[str, float] = defaultdict(float)
+        by_day: dict[str, float] = defaultdict(float)
+        by_sym: dict[str, float] = defaultdict(float)
         for d, s, imp, _ in combined_events.values():
             if d:
                 by_day[d] += imp
@@ -767,7 +769,7 @@ def _build_filter_analysis(
     return filter_rows, combos[:5], redundant_pairs[:4]
 
 
-def _compute_maturity(epoch_stats: Dict[str, Any]) -> Tuple[str, str, bool, str]:
+def _compute_maturity(epoch_stats: dict[str, Any]) -> tuple[str, str, bool, str]:
     """Returns (badge_label, tone, gate_unlocked, reason)."""
     n = epoch_stats["n"]
     pf = epoch_stats["pf"]
@@ -801,8 +803,8 @@ def _compute_maturity(epoch_stats: Dict[str, Any]) -> Tuple[str, str, bool, str]
     )
 
 
-def _format_diff_summary(diffs: List[Dict[str, Any]], sym: str, prof_key: str) -> str:
-    parts: List[str] = []
+def _format_diff_summary(diffs: list[dict[str, Any]], sym: str, prof_key: str) -> str:
+    parts: list[str] = []
     for d in diffs:
         sc = str(d.get("scope") or "")
         if sc not in ("ALL", sym, prof_key):
@@ -815,11 +817,11 @@ def _format_diff_summary(diffs: List[Dict[str, Any]], sym: str, prof_key: str) -
 
 
 def _build_change_history(
-    ledger: List[Dict[str, Any]],
-    sym_trades: List[Dict[str, Any]],
+    ledger: list[dict[str, Any]],
+    sym_trades: list[dict[str, Any]],
     sym: str,
     prof_key: str,
-) -> Tuple[List[Dict[str, Any]], str]:
+) -> tuple[list[dict[str, Any]], str]:
     """Builds Before-vs-After epoch history for `sym`; returns (rows, current_epoch_ts)."""
     relevant = [
         e for e in ledger
@@ -871,7 +873,7 @@ def _build_change_history(
         }
         return [row], f"cp:{latest_cp}"
 
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for idx, entry in enumerate(relevant):
         start_ts = str(entry.get("ts") or "")
         end_ts = str(relevant[idx + 1].get("ts") or "") if idx + 1 < len(relevant) else "9999-99-99"
@@ -923,12 +925,12 @@ def _build_change_history(
 
 
 def build_instrument_lab_payload(
-    read_jsonl_fn: Callable[[Path], List[Dict[str, Any]]],
+    read_jsonl_fn: Callable[[Path], list[dict[str, Any]]],
     rdir: Path,
     *,
     symbol: str = "CRUDEOIL",
-    checkpoints_dir: Optional[Path] = None,
-) -> Dict[str, Any]:
+    checkpoints_dir: Path | None = None,
+) -> dict[str, Any]:
     cp_dir = checkpoints_dir or cfg.CHECKPOINTS_DIR
     ledger, cur_snap, cur_hash = _sync_config_ledger(read_jsonl_fn, cp_dir)
 
@@ -947,13 +949,13 @@ def build_instrument_lab_payload(
     if sel_sym not in valid_syms:
         sel_sym = "CRUDEOIL"
 
-    trades_by_sym: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    trades_by_lane: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    trades_by_sym: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    trades_by_lane: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for t in all_norm:
         trades_by_sym[t["symbol"].upper()].append(t)
         trades_by_lane[t["lane"].upper()].append(t)
 
-    def _epoch_trades_for(sym_k: str) -> List[Dict[str, Any]]:
+    def _epoch_trades_for(sym_k: str) -> list[dict[str, Any]]:
         s_trades = trades_by_sym.get(sym_k, [])
         rel = [e for e in ledger if sym_k in (e.get("affected_symbols") or []) or not e.get("affected_symbols")]
         if len(rel) <= 1:
@@ -964,7 +966,7 @@ def build_instrument_lab_payload(
 
     # Build 10-instrument left-rail roster
     paused_set = {str(x).upper() for x in getattr(cfg, "PAUSED_SYMBOLS", ())}
-    roster: List[Dict[str, Any]] = []
+    roster: list[dict[str, Any]] = []
     for s, pk, ln in instruments:
         s_all = trades_by_sym.get(s, [])
         s_ep = _epoch_trades_for(s)
@@ -1021,7 +1023,7 @@ def build_instrument_lab_payload(
     prof_start, prof_end = clock.effective_entry_window(prof, clock.now_ist(), symbol=None)
     sym_wins = getattr(cfg, "SYMBOL_ENTRY_WINDOWS", {}) or {}
     has_custom_window = sel_sym in sym_wins
-    ladder_rungs: List[Tuple[float, str]] = []
+    ladder_rungs: list[tuple[float, str]] = []
     if float(prof.rung03_arm_r) > 0:
         ladder_rungs.append((float(prof.rung03_arm_r), f"R0.3({prof.rung03_arm_r:.2f}R)"))
     ladder_rungs.append((float(prof.rung1_arm_r), f"R1({prof.rung1_arm_r:.2f}R)"))
@@ -1064,8 +1066,8 @@ def build_instrument_lab_payload(
     }
 
     # Setup Matrix (all valid lane setups + any historical setup traded on this symbol)
-    by_setup_all: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    by_setup_ep: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    by_setup_all: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_setup_ep: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for t in sym_all:
         by_setup_all[t["setup"]].append(t)
     for t in sym_ep:
@@ -1073,8 +1075,8 @@ def build_instrument_lab_payload(
     valid_lane_set = set(u_setups)
     all_setup_names = list(dict.fromkeys(u_setups + sorted(by_setup_all.keys())))
 
-    setup_rows: List[Dict[str, Any]] = []
-    auto_recommendations: List[Dict[str, Any]] = []
+    setup_rows: list[dict[str, Any]] = []
+    auto_recommendations: list[dict[str, Any]] = []
 
     for sname in all_setup_names:
         is_enabled = sname in active_setups
@@ -1158,9 +1160,9 @@ def build_instrument_lab_payload(
             )
 
     # Hourly Timing Buckets (Symbol vs Lane)
-    by_hr_sym: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    by_hr_lane: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    hr_labels: Dict[str, str] = {}
+    by_hr_sym: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_hr_lane: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    hr_labels: dict[str, str] = {}
     for t in sym_all:
         hid, hlbl = _hour_bucket_for_ts(t["entry_ts"] or t["exit_ts"])
         hr_labels[hid] = hlbl
@@ -1170,7 +1172,7 @@ def build_instrument_lab_payload(
         hr_labels[hid] = hlbl
         by_hr_lane[hid].append(t)
 
-    timing_rows: List[Dict[str, Any]] = []
+    timing_rows: list[dict[str, Any]] = []
     for hid in sorted(by_hr_sym.keys()):
         hs = _aggregate_group(by_hr_sym[hid])
         hl = _aggregate_group(by_hr_lane.get(hid, []))
@@ -1206,7 +1208,7 @@ def build_instrument_lab_payload(
         b["variant"]: b
         for b in _build_shadow_bakeoff(lane_all, variant_keys=variant_keys)
     }
-    exit_rows: List[Dict[str, Any]] = []
+    exit_rows: list[dict[str, Any]] = []
     for sb in sym_bakeoff:
         lb = lane_bakeoff_map.get(sb["variant"]) or {}
         is_leg = bool(sb.get("is_legacy", False))
@@ -1292,7 +1294,7 @@ def build_instrument_lab_payload(
 
 def _find_top_level_assign(
     tree: ast.Module, name: str
-) -> Tuple[int, int, ast.AST, Optional[str]]:
+) -> tuple[int, int, ast.AST, str | None]:
     """Finds a top-level `NAME: Ann = val` or `NAME = val` node in `trading_params.py`."""
     for node in tree.body:
         if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
@@ -1309,7 +1311,7 @@ def _find_top_level_assign(
     raise KeyError(f"Constant '{name}' not found in trading_params.py")
 
 
-def _fmt_str_tuple(items: Tuple[str, ...]) -> str:
+def _fmt_str_tuple(items: tuple[str, ...]) -> str:
     if not items:
         return "()"
     if len(items) == 1:
@@ -1317,7 +1319,7 @@ def _fmt_str_tuple(items: Tuple[str, ...]) -> str:
     return "(" + ", ".join(json.dumps(x) for x in items) + ")"
 
 
-def _format_params_block(name: str, value: Any, ann: Optional[str]) -> str:
+def _format_params_block(name: str, value: Any, ann: str | None) -> str:
     header = f"{name}: {ann} = " if ann else f"{name} = "
     if name == "PAUSED_SYMBOLS":
         items = tuple(str(x).upper() for x in value)
@@ -1373,12 +1375,12 @@ def _valid_hhmm(val: Any) -> int:
 
 def apply_instrument_lab_action(
     action: str,
-    payload: Dict[str, Any],
+    payload: dict[str, Any],
     *,
-    params_path: Optional[Path] = None,
-    checkpoints_dir: Optional[Path] = None,
+    params_path: Path | None = None,
+    checkpoints_dir: Path | None = None,
     reload_live: bool = True,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Applies a validated live edit from Instrument Lab to `trading_params.py`.
 
     Creates a timestamped backup in `checkpoints/params_history/`, validates
@@ -1406,7 +1408,7 @@ def apply_instrument_lab_action(
         try:
             orig_src = target_path.read_text(encoding="utf-8")
             tree = ast.parse(orig_src, filename=str(target_path))
-        except Exception as exc:
+        except (OSError, SyntaxError, ValueError) as exc:
             return {"ok": False, "error": f"Could not read trading_params.py: {exc}"}
 
         const_name = ""
@@ -1543,7 +1545,7 @@ def apply_instrument_lab_action(
                 lineno, end_lineno, val_node, ann = _find_top_level_assign(tree, const_name)
                 cur_map = {k: dict(v) for k, v in ast.literal_eval(val_node).items()}
                 prof_fmap = cur_map.setdefault(prof_key, {})
-                parts: List[str] = []
+                parts: list[str] = []
                 for ch in changes:
                     if not isinstance(ch, dict):
                         return {"ok": False, "error": "Invalid filter change entry."}
@@ -1561,7 +1563,7 @@ def apply_instrument_lab_action(
             else:
                 return {"ok": False, "error": f"Unsupported action: {act}"}
 
-        except Exception as exc:
+        except (KeyError, ValueError, TypeError, SyntaxError) as exc:
             return {"ok": False, "error": str(exc)}
 
         # Splice formatted block into source and verify syntax before writing
@@ -1586,18 +1588,18 @@ def apply_instrument_lab_action(
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp_path, target_path)
-        except Exception as exc:
+        except OSError as exc:
             return {"ok": False, "error": f"Failed writing trading_params.py: {exc}"}
 
         if reload_live:
             try:
                 cfg.reload_params()
                 cfg.validate_config()
-            except Exception as exc:
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError, SyntaxError, ImportError) as exc:
                 try:
                     shutil.copy2(backup_path, target_path)
                     cfg.reload_params()
-                except Exception as rb_exc:
+                except (OSError, RuntimeError, ValueError, ImportError) as rb_exc:
                     log.warning("Rollback failed after config validation error: %s", rb_exc)
                 return {"ok": False, "error": f"Config validation failed (rolled back): {exc}"}
 

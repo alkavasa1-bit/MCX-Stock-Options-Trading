@@ -8,12 +8,13 @@ or changing any parameter is always a 1-file edit with zero duplicate re-exports
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-import importlib
+import importlib.util
+import itertools
 import os
-from pathlib import Path
 import threading
-from typing import Any, Dict, Optional, Tuple
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 import trading_params as tp
 
@@ -117,7 +118,7 @@ class AssetProfile:
     max_abs_spread: float
     min_depth_lots_mult: int
     min_day_vol_lots: int
-    delta_bounds: Tuple[float, float]
+    delta_bounds: tuple[float, float]
     sl_atr_mult: float
     max_opt_risk_pct: float
     opt_stop_confirm_ticks: int
@@ -130,13 +131,13 @@ class AssetProfile:
     max_lots_cap: int
     max_concurrent: int
     min_opt_risk_pct: float = 0.025
-    allowed_setups: Tuple[str, ...] = ()
+    allowed_setups: tuple[str, ...] = ()
     evaporating_bid_ratio: float = 0.40
     max_opt_ltt_age_sec: float = 60.0
     rung03_arm_r: float = 0.30
     rung03_floor_r: float = -0.30
     post_rung2_trail_r: float = 0.35
-    extra_rungs: Tuple[Tuple[float, float], ...] = ()
+    extra_rungs: tuple[tuple[float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -167,7 +168,7 @@ class MicroSymbolProfile:
     max_fee_drag_pct_1r: float = 12.0
     require_cvd_180s_ready: bool = True
     eval_interval_sec: float = 2.0
-    allowed_micro_setups: Tuple[str, ...] = (
+    allowed_micro_setups: tuple[str, ...] = (
         "MICRO_LEVEL_IGNITION",
         "MICRO_SWEEP_REVERSAL",
     )
@@ -176,14 +177,14 @@ class MicroSymbolProfile:
 _VALID_MICRO_SETUPS = frozenset({"MICRO_LEVEL_IGNITION", "MICRO_SWEEP_REVERSAL"})
 
 
-def _build_profiles(params_mod: Any = tp) -> Dict[str, AssetProfile]:
+def _build_profiles(params_mod: Any = tp) -> dict[str, AssetProfile]:
     return {
         name: AssetProfile(**vals) for name, vals in params_mod.PROFILE_CONFIGS.items()
     }
 
 
 PARAMS_LOCK = threading.RLock()
-PROFILES: Dict[str, AssetProfile] = _build_profiles(tp)
+PROFILES: dict[str, AssetProfile] = _build_profiles(tp)
 
 
 def get_symbol_profile(symbol: str, fallback_key: str = "") -> AssetProfile:
@@ -227,7 +228,7 @@ def get_micro_profile(symbol: str) -> MicroSymbolProfile:
 
 def reload_params() -> None:
     """Validates candidate `trading_params.py` in isolation before mutating live `tp`/`PROFILES`."""
-    import importlib.util
+    global PROFILES
 
     with PARAMS_LOCK:
         tp_file = getattr(tp, "__file__", None)
@@ -242,8 +243,7 @@ def reload_params() -> None:
         new_profiles = _build_profiles(candidate)
         validate_config(profiles=new_profiles, params_mod=candidate)
         importlib.reload(tp)
-        PROFILES.clear()
-        PROFILES.update(new_profiles)
+        PROFILES = new_profiles
 
 
 def __getattr__(name: str) -> Any:
@@ -261,11 +261,12 @@ def filter_action(name: str, profile_key: str = "") -> str:
     override support.
     """
     pkey = str(profile_key or "").upper()
-    if pkey:
-        override = tp.FILTER_ACTION_BY_PROFILE.get(pkey, {}).get(name)
-        if override is not None:
-            return str(override).upper()
-    return str(tp.FILTER_ACTION.get(name, "OFF")).upper()
+    with PARAMS_LOCK:
+        if pkey:
+            override = tp.FILTER_ACTION_BY_PROFILE.get(pkey, {}).get(name)
+            if override is not None:
+                return str(override).upper()
+        return str(tp.FILTER_ACTION.get(name, "OFF")).upper()
 
 
 class ConfigValidationError(ValueError):
@@ -286,10 +287,69 @@ def _validate_filter_actions(pm: Any) -> None:
                 )
 
 
+def _validate_shadow_variants(variants: dict[str, dict[str, object]]) -> None:
+    for vname, vspec in variants.items():
+        if not isinstance(vspec, dict):
+            raise ConfigValidationError(f"SHADOW_VARIANTS[{vname}] must be a dict")
+        if str(vspec.get("mode", "")).upper() != "INR_STEP_LADDER":
+            continue
+        ladders = vspec.get("ladders")
+        if not isinstance(ladders, dict) or not ladders:
+            raise ConfigValidationError(
+                f"SHADOW_VARIANTS[{vname}].ladders must be a non-empty dict"
+            )
+        for lkey, lspec in ladders.items():
+            if not isinstance(lspec, dict):
+                raise ConfigValidationError(
+                    f"SHADOW_VARIANTS[{vname}].ladders[{lkey}] must be a dict"
+                )
+            try:
+                init_sl = float(lspec["init_sl_inr"])
+                step_inc = float(lspec["step_inc_inr"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ConfigValidationError(
+                    f"SHADOW_VARIANTS[{vname}].ladders[{lkey}] invalid init_sl_inr/step_inc_inr"
+                ) from exc
+            if init_sl >= 0.0:
+                raise ConfigValidationError(
+                    f"SHADOW_VARIANTS[{vname}].ladders[{lkey}].init_sl_inr must be < 0, got {init_sl}"
+                )
+            if step_inc <= 0.0:
+                raise ConfigValidationError(
+                    f"SHADOW_VARIANTS[{vname}].ladders[{lkey}].step_inc_inr must be > 0, got {step_inc}"
+                )
+            steps = lspec.get("steps")
+            if not isinstance(steps, (tuple, list)) or not steps:
+                raise ConfigValidationError(
+                    f"SHADOW_VARIANTS[{vname}].ladders[{lkey}].steps must be non-empty"
+                )
+            prev_arm: float | None = None
+            prev_floor: float | None = None
+            for step in steps:
+                if not isinstance(step, (tuple, list)) or len(step) != 2:
+                    raise ConfigValidationError(
+                        f"SHADOW_VARIANTS[{vname}].ladders[{lkey}] step must be (arm_inr, floor_inr), got {step!r}"
+                    )
+                arm_inr, floor_inr = float(step[0]), float(step[1])
+                if arm_inr <= 0.0 or not (init_sl < floor_inr < arm_inr):
+                    raise ConfigValidationError(
+                        f"SHADOW_VARIANTS[{vname}].ladders[{lkey}] invalid step ({arm_inr}, {floor_inr})"
+                    )
+                if prev_arm is not None and arm_inr <= prev_arm:
+                    raise ConfigValidationError(
+                        f"SHADOW_VARIANTS[{vname}].ladders[{lkey}] step arms must be strictly increasing"
+                    )
+                if prev_floor is not None and floor_inr < prev_floor:
+                    raise ConfigValidationError(
+                        f"SHADOW_VARIANTS[{vname}].ladders[{lkey}] step floors must be non-decreasing"
+                    )
+                prev_arm, prev_floor = arm_inr, floor_inr
+
+
 def _validate_global_params(
     pm: Any,
     port: int,
-    variants: Dict[str, Dict[str, object]],
+    variants: dict[str, dict[str, object]],
     check_env_exists: bool,
 ) -> None:
     if not bool(getattr(pm, "PAPER_ONLY_MODE", False)):
@@ -306,6 +366,7 @@ def _validate_global_params(
         )
     if "V0_BASELINE" not in variants:
         raise ConfigValidationError("SHADOW_VARIANTS must include V0_BASELINE")
+    _validate_shadow_variants(variants)
     if check_env_exists and not ENV_FILE_PATH.is_file():
         raise ConfigValidationError(f"Read-only .env file missing: {ENV_FILE_PATH}")
     _validate_filter_actions(pm)
@@ -421,7 +482,7 @@ def _validate_profile_exits(name: str, p: AssetProfile) -> None:
             f"{name}: invalid post_rung2_trail_r={p.post_rung2_trail_r}"
         )
     seen_arms: set[float] = set()
-    parsed_extra: list[Tuple[float, float]] = []
+    parsed_extra: list[tuple[float, float]] = []
     for item in p.extra_rungs or ():
         if not isinstance(item, (tuple, list)) or len(item) != 2:
             raise ConfigValidationError(
@@ -461,7 +522,7 @@ def _validate_profile_exits(name: str, p: AssetProfile) -> None:
             )
         parsed_extra.append((arm_r, fl_r))
     parsed_extra.sort(key=lambda pair: pair[0])
-    for prev_pair, cur_pair in zip(parsed_extra, parsed_extra[1:]):
+    for prev_pair, cur_pair in itertools.pairwise(parsed_extra):
         if cur_pair[1] < prev_pair[1]:
             raise ConfigValidationError(
                 f"{name}: extra_rungs floors must be non-decreasing by arm_r: {prev_pair} -> {cur_pair}"
@@ -491,9 +552,9 @@ def _validate_profile_bounds(name: str, p: AssetProfile) -> None:
 
 
 def validate_config(
-    profiles: Optional[Dict[str, AssetProfile]] = None,
-    dashboard_port: Optional[int] = None,
-    shadow_variants: Optional[Dict[str, Dict[str, object]]] = None,
+    profiles: dict[str, AssetProfile] | None = None,
+    dashboard_port: int | None = None,
+    shadow_variants: dict[str, dict[str, object]] | None = None,
     check_env_exists: bool = False,
     params_mod: Any = None,
 ) -> None:
@@ -573,7 +634,7 @@ def validate_config(
 
 
 def _validate_symbol_and_micro_profiles(
-    pm: Any, profs: Dict[str, AssetProfile], known_syms: set[str]
+    pm: Any, profs: dict[str, AssetProfile], known_syms: set[str]
 ) -> None:
     from dataclasses import replace as dc_replace
 
@@ -608,11 +669,14 @@ def _validate_symbol_and_micro_profiles(
                     f"MICRO_SYMBOL_PROFILES[{sym}] must be a dict"
                 )
             win = cfg_d.get("entry_window")
-            if win is not None:
-                if not isinstance(win, (tuple, list)) or len(win) != 2 or int(win[0]) >= int(win[1]):
-                    raise ConfigValidationError(
-                        f"MICRO_SYMBOL_PROFILES[{sym}].entry_window must be (start < end), got {win!r}"
-                    )
+            if win is not None and (
+                not isinstance(win, (tuple, list))
+                or len(win) != 2
+                or int(win[0]) >= int(win[1])
+            ):
+                raise ConfigValidationError(
+                    f"MICRO_SYMBOL_PROFILES[{sym}].entry_window must be (start < end), got {win!r}"
+                )
             fee_cap = float(cfg_d.get("max_fee_drag_pct_1r", 12.0))
             if not (1.0 <= fee_cap <= 100.0):
                 raise ConfigValidationError(

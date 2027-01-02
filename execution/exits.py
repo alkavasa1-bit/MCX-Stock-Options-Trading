@@ -8,7 +8,7 @@ import cycles).
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from core import config as cfg
 from core import models as m
@@ -52,17 +52,17 @@ def evaluate_ofi_profit_lock(
     entry_fill: float,
     peak_bid: float,
     opt_risk_pts: float,
-    opt_ofi_z: Optional[float],
-    top3_flow_ratio: Optional[float],
+    opt_ofi_z: float | None,
+    top3_flow_ratio: float | None,
     evap_ratio: float,
     cur_sl: float,
     tick_size: float,
     *,
-    arm_r: Optional[float] = None,
+    arm_r: float | None = None,
     ofi_thresh: float = -0.50,
     trail_r: float = 0.25,
     ofi_ready: bool = True,
-) -> Optional[float]:
+) -> float | None:
     """Pure profit-lock helper: returns a tightened SL price when MFE >= arm_r and live
     option orderbook flow turns hostile (negative OFI z-score + thin top-3 bid/ask ratio).
     """
@@ -114,8 +114,8 @@ def is_meaningful_new_peak(
 
 
 def confirmed_peak(
-    prev_live_bid: Optional[float], cur_bid: float
-) -> Tuple[float, float]:
+    prev_live_bid: float | None, cur_bid: float
+) -> tuple[float, float]:
     """2-tick confirmed peak (lower of two consecutive live readings) so a 1-tick
     stacked/pulled bid never prematurely arms a profit-lock floor.
 
@@ -143,9 +143,7 @@ def is_micro_stub_glitch(
         return bool(underlying_stale and live_bid <= cfg.MICRO_STUB_ABS_PX)
     if live_bid <= cfg.MICRO_STUB_ABS_PX:
         return True
-    if entry_fill > 15.0 and live_bid < cfg.MICRO_STUB_ENTRY_FRAC * entry_fill:
-        return True
-    return False
+    return bool(entry_fill > 15.0 and live_bid < cfg.MICRO_STUB_ENTRY_FRAC * entry_fill)
 
 
 def is_catastrophic_opt_breach(
@@ -231,9 +229,9 @@ def evaluate_classic_three_rung(
     cur_sl: float,
     active_rung: int,
     *,
-    target_bid: Optional[float] = None,
+    target_bid: float | None = None,
     units: int = 0,
-) -> Tuple[str, float, int, Optional[str]]:
+) -> tuple[str, float, int, str | None]:
     """Retail all-lots-together monotonic R-ladder:
     R0.3 Loss Shield -> optional bridged extra_rungs (e.g. R0.55 BE, R1.15, R1.30)
     -> R1 Floor -> R2 Floor + optional pure R-multiple Gear-1 trail -> R3 target.
@@ -254,7 +252,7 @@ def evaluate_classic_three_rung(
     r03_fl = float(getattr(profile, "rung03_floor_r", -0.30))
     trail_r = float(getattr(profile, "post_rung2_trail_r", 0.0))
     raw_extra = getattr(profile, "extra_rungs", ()) or ()
-    sorted_extra: List[Tuple[float, float]] = []
+    sorted_extra: list[tuple[float, float]] = []
     for item in raw_extra:
         try:
             arm_r, fl_r = float(item[0]), float(item[1])
@@ -273,16 +271,14 @@ def evaluate_classic_three_rung(
         if r03_fl < 0.0:
             cand03 = max(tick_size, round_to_tick(entry_fill + r03_fl * opt_risk_pts, tick_size))
             if peak_bid >= cand03 + tick_size:
-                if cand03 > new_sl:
-                    new_sl = cand03
+                new_sl = max(new_sl, cand03)
                 r03_armed = True
         else:
             r03_cushion = max(2.0 * tick_size, 0.10 * opt_risk_pts)
             lock03 = max(min_green_lock_pts, r03_fl * opt_risk_pts)
             if peak_bid >= entry_fill + max(min_green_lock_pts + r03_cushion, lock03 + tick_size):
                 cand03 = round_to_tick(entry_fill + lock03, tick_size)
-                if cand03 > new_sl:
-                    new_sl = cand03
+                new_sl = max(new_sl, cand03)
                 extra_be_armed = True
 
     # Rung 1: Base profit lock (do not gate on new_rung < 1 so pre-R1 extra rungs
@@ -291,8 +287,7 @@ def evaluate_classic_three_rung(
         lock_pts = max(min_green_lock_pts, profile.rung1_floor_r * opt_risk_pts)
         if peak_bid >= entry_fill + lock_pts + tick_size:
             cand1 = round_to_tick(entry_fill + lock_pts, tick_size)
-            if cand1 > new_sl:
-                new_sl = cand1
+            new_sl = max(new_sl, cand1)
             new_rung = max(new_rung, 1)
 
     # Rung 2: Runner lock + pure R-multiple Gear-1 trail (0.35R -> 0.20R >= 2.0R -> 0.15R >= 3.0R MFE)
@@ -314,8 +309,7 @@ def evaluate_classic_three_rung(
                 trail_dist = eff_trail_r * opt_risk_pts
                 trail_cand = round_to_tick(peak_bid - trail_dist, tick_size)
                 cand2 = max(cand2, trail_cand)
-            if cand2 > new_sl:
-                new_sl = cand2
+            new_sl = max(new_sl, cand2)
             new_rung = max(new_rung, 2)
 
     # Intermediate bridged rungs (monotonic ratchet; positive floors lock strictly
@@ -327,14 +321,12 @@ def evaluate_classic_three_rung(
             lock_ex = max(min_green_lock_pts, fl_r * opt_risk_pts)
             if peak_bid >= entry_fill + lock_ex + tick_size:
                 cand_ex = round_to_tick(entry_fill + lock_ex, tick_size)
-                if cand_ex > new_sl:
-                    new_sl = cand_ex
+                new_sl = max(new_sl, cand_ex)
                 extra_be_armed = True
         else:
             cand_ex = max(tick_size, round_to_tick(entry_fill + fl_r * opt_risk_pts, tick_size))
             if peak_bid >= cand_ex + tick_size:
-                if cand_ex > new_sl:
-                    new_sl = cand_ex
+                new_sl = max(new_sl, cand_ex)
                 r03_armed = True
 
     if new_rung >= 2:
@@ -368,7 +360,7 @@ def describe_exit_milestones(
     pos: m.Position,
     profile: cfg.AssetProfile,
     be_buf_pts: float,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Builds exact SSOT 4-stage exit milestones with hit state and net-after-charges
     locked INR for UI display.
     """
@@ -376,7 +368,7 @@ def describe_exit_milestones(
     rk = pos.opt_risk_pts
     units = pos.total_units
     tick = pos.tick_size
-    items: List[Dict[str, object]] = []
+    items: list[dict[str, object]] = []
 
     def _net_locked(floor_px: float) -> float:
         if floor_px <= 0 or units <= 0:
@@ -415,7 +407,7 @@ def describe_exit_milestones(
     r1_fl = round_to_tick(ep + r1_lock, tick)
     r2_fl = round_to_tick(ep + r2_lock, tick)
     r3_fl = round_down_to_tick(ep + max(min_green_lock, r3_target * rk), tick) if r3_target > 0.0 else 0.0
-    hit_map: Dict[str, bool] = {
+    hit_map: dict[str, bool] = {
         "R0.3": (
             is_profit_locked(pos)
             or pos.exit_stage in ("RUNG_03", "RUNG_05", "RUNG_1", "RUNG_2", "RUNG_3")
@@ -425,7 +417,7 @@ def describe_exit_milestones(
         "R2": int(pos.active_rung) >= 2,
         "R3": int(pos.active_rung) >= 3 or pos.exit_stage == "RUNG_3",
     }
-    specs: List[Tuple[str, str, float, float, float]] = []
+    specs: list[tuple[str, str, float, float, float]] = []
     if r03_arm > 0.0:
         specs.append(("R0.3", r03_lbl, r03_arm, s03_trg, r03_fl))
     specs.append(("R1", "Rung 1 Floor", profile.rung1_arm_r, s1_trg, r1_fl))
@@ -556,9 +548,9 @@ def evaluate_mcx_shadow_exits(
     live_bid: float,
     now: Any,
     *,
-    opt_micro: Optional[Any] = None,
-    live_iv: Optional[float] = None,
-) -> Dict[str, Dict[str, Any]]:
+    opt_micro: Any | None = None,
+    live_iv: float | None = None,
+) -> dict[str, dict[str, Any]]:
     """MCX-only read-only SHADOW counterfactual exit evaluator (Pillar 1).
 
     Records first-trigger snapshots into pos.entry_telemetry["mcx_shadow_exits"]
@@ -585,7 +577,7 @@ def evaluate_mcx_shadow_exits(
         raw_entry_iv = getattr(pos, "entry_iv", None)
     entry_iv = float(raw_entry_iv) if (raw_entry_iv is not None and float(raw_entry_iv) > 0.0) else None
 
-    cur_iv: Optional[float] = None
+    cur_iv: float | None = None
     if live_iv is not None and float(live_iv) > 0.0:
         cur_iv = float(live_iv)
     elif opt_micro is not None:
@@ -593,9 +585,9 @@ def evaluate_mcx_shadow_exits(
         if m_iv is not None and float(m_iv) > 0.0:
             cur_iv = float(m_iv)
 
-    iv_drop_pp: Optional[float] = None
-    iv_drop_pct: Optional[float] = None
-    triggered_rules: List[str] = []
+    iv_drop_pp: float | None = None
+    iv_drop_pct: float | None = None
+    triggered_rules: list[str] = []
 
     if entry_iv is not None and cur_iv is not None and cur_iv < entry_iv:
         scale = 100.0 if entry_iv <= 1.0 else 1.0
@@ -604,15 +596,15 @@ def evaluate_mcx_shadow_exits(
         for pp_tier in getattr(cfg, "MCX_SHADOW_IV_CRUSH_PP_TIERS", (0.50, 1.00)):
             if iv_drop_pp >= float(pp_tier):
                 triggered_rules.append(
-                    f"SHADOW_IV_CRUSH_{int(round(float(pp_tier) * 10)):02d}PP"
+                    f"SHADOW_IV_CRUSH_{round(float(pp_tier) * 10):02d}PP"
                 )
         for pct_tier in getattr(cfg, "MCX_SHADOW_IV_CRUSH_PCT_TIERS", (2.0, 3.0)):
             if iv_drop_pct >= float(pct_tier):
                 triggered_rules.append(
-                    f"SHADOW_IV_CRUSH_{int(round(float(pct_tier)))}PCT"
+                    f"SHADOW_IV_CRUSH_{round(float(pct_tier))}PCT"
                 )
 
-    ofi_z: Optional[float] = None
+    ofi_z: float | None = None
     if opt_micro is not None and bool(getattr(opt_micro, "ofi_ready", False)):
         ofi_z = float(getattr(opt_micro, "ofi_z", 0.0))
         ofi_thresh = float(getattr(cfg, "MCX_SHADOW_FLOW_OFI_Z", -1.50))
@@ -624,11 +616,11 @@ def evaluate_mcx_shadow_exits(
 
     ts_iso = now.isoformat() if hasattr(now, "isoformat") else str(now)
     bars_held = int(getattr(pos, "bars_held", 0))
-    newly_triggered: Dict[str, Dict[str, Any]] = {}
+    newly_triggered: dict[str, dict[str, Any]] = {}
     for rule_name in triggered_rules:
         if rule_name in existing:
             continue
-        snap_rec: Dict[str, Any] = {
+        snap_rec: dict[str, Any] = {
             "trigger_ts": ts_iso,
             "trigger_bid": round(float(live_bid), 4),
             "mfe_r": round(mfe_r, 4),
@@ -652,9 +644,9 @@ def evaluate_shadow_ofi_profit_lock(
     live_bid: float,
     now: Any,
     *,
-    opt_micro: Optional[Any],
+    opt_micro: Any | None,
     profile: cfg.AssetProfile,
-    arm_r: Optional[float] = None,
+    arm_r: float | None = None,
 ) -> bool:
     """Read-only shadow counterfactual logger for EXIT_OFI_PROFIT_LOCK across all 10
     instruments. Records the first trigger into pos.entry_telemetry["shadow_ofi_lock"]

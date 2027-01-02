@@ -5,21 +5,42 @@ protection & health telemetry (v4.7).
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
 import importlib.util
 import json
 import logging
-from pathlib import Path
 import secrets
 import socket
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 import urllib.error
+from collections.abc import Callable, Iterable
+from datetime import datetime
+from pathlib import Path
+from typing import Any
 
-from core.clock import IST, now_ist, seconds_until_token_expiry
+_ProtobufDecodeError: type[Exception]
+try:
+    from google.protobuf.message import DecodeError as _ProtobufDecodeError
+except ImportError:  # pragma: no cover
+
+    class _FallbackProtobufDecodeError(Exception):
+        pass
+
+    _ProtobufDecodeError = _FallbackProtobufDecodeError
+
+_WebSocketError: type[Exception]
+try:
+    from websockets.exceptions import WebSocketException as _WebSocketError
+except ImportError:  # pragma: no cover
+
+    class _FallbackWebSocketError(Exception):
+        pass
+
+    _WebSocketError = _FallbackWebSocketError
+
 from core import config as cfg
-from core.io_utils import https_request, https_urlopen
 from core import models as m
+from core.clock import IST, now_ist, seconds_until_token_expiry
+from core.io_utils import https_request, https_urlopen
 
 log = logging.getLogger("expansion.v3_feed")
 
@@ -32,7 +53,7 @@ class TokenExpiredError(RuntimeError):
     """
 
 
-def read_access_token_with_type(env_path: Optional[Path] = None) -> Tuple[str, str]:
+def read_access_token_with_type(env_path: Path | None = None) -> tuple[str, str]:
     """Strictly read-only token reader from .env returning (token, token_type).
     Prefers 1-year UPSTOX_ANALYTICS_TOKEN (ANALYTICS), falls back to UPSTOX_ACCESS_TOKEN (ACCESS).
     """
@@ -56,7 +77,7 @@ def read_access_token_with_type(env_path: Optional[Path] = None) -> Tuple[str, s
     )
 
 
-def read_access_token_readonly(env_path: Optional[Path] = None) -> str:
+def read_access_token_readonly(env_path: Path | None = None) -> str:
     """Strictly read-only token reader from .env. Prefers 1-year UPSTOX_ANALYTICS_TOKEN,
     falls back to UPSTOX_ACCESS_TOKEN.
     """
@@ -94,11 +115,11 @@ class UpstoxV3FeedClient:
     def __init__(
         self,
         tick_queue: asyncio.Queue,
-        env_path: Optional[Path] = None,
-        on_alert: Optional[Callable[[str, str, str], None]] = None,
-        priority_keys_fn: Optional[Callable[[], Set[str]]] = None,
-        on_market_info: Optional[Callable[[Dict[str, str], datetime], None]] = None,
-        on_keys_dropped: Optional[Callable[[List[str]], None]] = None,
+        env_path: Path | None = None,
+        on_alert: Callable[[str, str, str], None] | None = None,
+        priority_keys_fn: Callable[[], set[str]] | None = None,
+        on_market_info: Callable[[dict[str, str], datetime], None] | None = None,
+        on_keys_dropped: Callable[[list[str]], None] | None = None,
     ) -> None:
         self.tick_queue = tick_queue
         self.env_path = env_path or cfg.ENV_FILE_PATH
@@ -107,30 +128,30 @@ class UpstoxV3FeedClient:
         self._on_market_info = on_market_info
         self._on_keys_dropped = on_keys_dropped
         self._pb2 = _load_pb2_readonly()
-        self._subscribed: Set[str] = set()
-        self._needs_snapshot_keys: Set[str] = set()
+        self._subscribed: set[str] = set()
+        self._needs_snapshot_keys: set[str] = set()
         self._max_subscriptions: int = int(cfg.MAX_WS_SUBSCRIPTIONS)
-        self._previous: Dict[str, m.Quote] = {}
+        self._previous: dict[str, m.Quote] = {}
         self._stop_event = asyncio.Event()
-        self._send_lock: Optional[asyncio.Lock] = None
+        self._send_lock: asyncio.Lock | None = None
         self._ws = None
         self.connected: bool = False
         self.state: str = "DISCONNECTED"
         self.token_expired: bool = False
         self.token_type: str = ""
-        self.is_plus_plan: Optional[bool] = None
+        self.is_plus_plan: bool | None = None
         self.last_error: str = ""
-        self.last_tick_ts: Optional[datetime] = None
-        self.last_disconnect_ts: Optional[datetime] = None
+        self.last_tick_ts: datetime | None = None
+        self.last_disconnect_ts: datetime | None = None
         self.reconnect_count: int = 0
         self.dropped_ticks: int = 0
         self.out_of_order_frames: int = 0
         self.deduped_quotes: int = 0
-        self.segment_status: Dict[str, str] = {}
-        self.cas_market_status: Dict[str, Dict[str, Any]] = {}
-        self.pre_open_session_status: Dict[str, Dict[str, Any]] = {}
-        self.expiring_index_status: Dict[str, Dict[str, Any]] = {}
-        self.last_market_info_ts: Optional[datetime] = None
+        self.segment_status: dict[str, str] = {}
+        self.cas_market_status: dict[str, dict[str, Any]] = {}
+        self.pre_open_session_status: dict[str, dict[str, Any]] = {}
+        self.expiring_index_status: dict[str, dict[str, Any]] = {}
+        self.last_market_info_ts: datetime | None = None
         self._last_queue_alert_mono: float = 0.0
         self._last_token_alert_mono: float = 0.0
 
@@ -141,7 +162,7 @@ class UpstoxV3FeedClient:
         if self._on_alert is not None:
             try:
                 self._on_alert(title, message, level)
-            except Exception as exc:
+            except (RuntimeError, ValueError, TypeError, OSError, KeyError) as exc:
                 log.debug("Feed alert callback failed: %s", exc)
 
     def _authorize_ws_url(self) -> str:
@@ -159,7 +180,7 @@ class UpstoxV3FeedClient:
                 claims = json.loads(base64.urlsafe_b64decode(parts[1] + pad))
                 if "isPlusPlan" in claims:
                     self.is_plus_plan = bool(claims["isPlusPlan"])
-        except Exception as exc:
+        except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
             log.debug("Could not decode JWT plan claim: %s", exc)
         req = https_request(
             WS_AUTH_URL,
@@ -183,7 +204,7 @@ class UpstoxV3FeedClient:
             finally:
                 exc.close()
         raw_data = payload.get("data") if isinstance(payload, dict) else None
-        data_obj: Dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+        data_obj: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
         uri = data_obj.get("authorized_redirect_uri")
         if not uri:
             raise RuntimeError(
@@ -218,16 +239,16 @@ class UpstoxV3FeedClient:
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
             if hasattr(socket, "TCP_KEEPCNT"):
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
-        except Exception as exc:
+        except (OSError, AttributeError, ValueError) as exc:
             log.debug("TCP keepalive tuning skipped: %s", exc)
 
     async def _send_method_batches(
-        self, ws, method: str, keys: List[str], mode: Optional[str], prefix: str
+        self, ws, method: str, keys: list[str], mode: str | None, prefix: str
     ) -> None:
         async with self._get_send_lock():
             for idx in range(0, len(keys), 50):
                 batch = keys[idx : idx + 50]
-                data: Dict[str, Any] = {"instrumentKeys": batch}
+                data: dict[str, Any] = {"instrumentKeys": batch}
                 if mode is not None:
                     data["mode"] = mode
                 msg = {
@@ -248,7 +269,7 @@ class UpstoxV3FeedClient:
         if not new_keys:
             return
         overflow = len(self._subscribed) + len(new_keys) - self._max_subscriptions
-        dropped_keys: List[str] = []
+        dropped_keys: list[str] = []
         if overflow > 0:
             priority_keys = (
                 self._priority_keys_fn() if self._priority_keys_fn is not None else set()
@@ -281,7 +302,7 @@ class UpstoxV3FeedClient:
         if dropped_keys and self._on_keys_dropped is not None:
             try:
                 self._on_keys_dropped(dropped_keys)
-            except Exception as exc:
+            except (RuntimeError, ValueError, TypeError, OSError, KeyError) as exc:
                 log.debug("on_keys_dropped callback failed: %s", exc)
         if not new_keys:
             return
@@ -290,7 +311,7 @@ class UpstoxV3FeedClient:
         if ws is not None and self.connected:
             try:
                 await self._send_method_batches(ws, "sub", new_keys, mode, "exp_sub")
-            except Exception as exc:
+            except (_WebSocketError, OSError, RuntimeError, TimeoutError) as exc:
                 log.debug(
                     "Deferred live subscribe for %d keys during WS transition (%s)",
                     len(new_keys),
@@ -314,17 +335,17 @@ class UpstoxV3FeedClient:
                 await self._send_method_batches(
                     ws, "unsub", drop_keys, None, "exp_unsub"
                 )
-            except Exception as exc:
+            except (_WebSocketError, OSError, RuntimeError, TimeoutError) as exc:
                 log.debug("Unsubscribe frame failed during WS transition (%s)", exc)
         return len(drop_keys)
 
     def diagnostics(
-        self, now: Optional[datetime] = None, *, include_keys: bool = False
-    ) -> Dict[str, Any]:
+        self, now: datetime | None = None, *, include_keys: bool = False
+    ) -> dict[str, Any]:
         """Structured Upstox feed & token telemetry for System Ops dashboard."""
         qmax = int(getattr(self.tick_queue, "maxsize", 0) or 0)
         qsize = int(self.tick_queue.qsize())
-        out: Dict[str, Any] = {
+        out: dict[str, Any] = {
             "connected": self.connected,
             "state": self.state,
             "token_expired": self.token_expired,
@@ -363,13 +384,13 @@ class UpstoxV3FeedClient:
         changed = False
         raw_seg = getattr(mi, "segmentStatus", None)
         if raw_seg:
-            parsed: Dict[str, str] = {}
+            parsed: dict[str, str] = {}
             enum_cls = getattr(self._pb2, "MarketStatus", None)
             for seg, status_val in raw_seg.items():
                 if enum_cls is not None:
                     try:
                         status_name = enum_cls.Name(int(status_val))
-                    except Exception:
+                    except (ValueError, TypeError, AttributeError):
                         status_name = str(status_val)
                 else:
                     status_name = str(status_val)
@@ -399,10 +420,10 @@ class UpstoxV3FeedClient:
             if self._on_market_info is not None:
                 try:
                     self._on_market_info(dict(self.segment_status), frame_ts)
-                except Exception as exc:
+                except (RuntimeError, ValueError, TypeError, OSError, KeyError) as exc:
                     log.debug("marketInfo callback failed: %s", exc)
 
-    def decode_protobuf_frame(self, raw_bytes: bytes) -> List[m.Quote]:
+    def decode_protobuf_frame(self, raw_bytes: bytes) -> list[m.Quote]:
         """Decodes binary Upstox V3 FeedResponse into normalized Quote objects (drops
         out-of-order ticks) and captures WS marketInfo.segmentStatus updates.
         """
@@ -411,21 +432,26 @@ class UpstoxV3FeedClient:
         feed_resp = self._pb2.FeedResponse()
         try:
             feed_resp.ParseFromString(raw_bytes)
-        except Exception as exc:
+        except (_ProtobufDecodeError, ValueError, TypeError, RuntimeError) as exc:
             log.warning("Failed to decode protobuf frame: %s", exc)
             return []
-        frame_ts = (
-            datetime.fromtimestamp(feed_resp.currentTs / 1000, IST)
-            if feed_resp.currentTs
-            else now_ist()
-        )
+        if feed_resp.currentTs:
+            try:
+                frame_ts = datetime.fromtimestamp(feed_resp.currentTs / 1000, IST)
+            except (OverflowError, OSError, ValueError):
+                frame_ts = now_ist()
+        else:
+            frame_ts = now_ist()
         self._update_market_info(feed_resp, frame_ts)
-        quotes: List[m.Quote] = []
+        quotes: list[m.Quote] = []
 
         is_snapshot = feed_resp.type == self._pb2.initial_feed
-        if (not is_snapshot) and feed_resp.feeds:
-            if self.last_tick_ts is None or frame_ts > self.last_tick_ts:
-                self.last_tick_ts = frame_ts
+        if (
+            (not is_snapshot)
+            and feed_resp.feeds
+            and (self.last_tick_ts is None or frame_ts > self.last_tick_ts)
+        ):
+            self.last_tick_ts = frame_ts
         for ikey, feed in feed_resp.feeds.items():
             quote = self._decode_single_feed(ikey, feed, frame_ts, is_snapshot)
             if quote is not None:
@@ -433,33 +459,32 @@ class UpstoxV3FeedClient:
         return quotes
 
     @staticmethod
-    def _extract_session_ohl(full_obj: Any, frame_ts: datetime) -> Tuple[float, float, float]:
+    def _extract_session_ohl(full_obj: Any, frame_ts: datetime) -> tuple[float, float, float]:
         if full_obj is None:
             return 0.0, 0.0, 0.0
         for candle in full_obj.marketOHLC.ohlc:
-            if (
-                candle.interval == "1d"
-                and candle.open > 0
-                and candle.ts > 0
-                and datetime.fromtimestamp(candle.ts / 1000, IST).date()
-                == frame_ts.date()
-            ):
-                return (
-                    float(candle.open),
-                    float(getattr(candle, "high", 0.0) or 0.0),
-                    float(getattr(candle, "low", 0.0) or 0.0),
-                )
+            if candle.interval == "1d" and candle.open > 0 and candle.ts > 0:
+                try:
+                    candle_date = datetime.fromtimestamp(candle.ts / 1000, IST).date()
+                except (OverflowError, OSError, ValueError):
+                    continue
+                if candle_date == frame_ts.date():
+                    return (
+                        float(candle.open),
+                        float(getattr(candle, "high", 0.0) or 0.0),
+                        float(getattr(candle, "low", 0.0) or 0.0),
+                    )
         return 0.0, 0.0, 0.0
 
     @staticmethod
     def _extract_greeks(
         holder: Any,
-    ) -> Tuple[
-        Optional[float],
-        Optional[float],
-        Optional[float],
-        Optional[float],
-        Optional[float],
+    ) -> tuple[
+        float | None,
+        float | None,
+        float | None,
+        float | None,
+        float | None,
     ]:
         if not holder.HasField("optionGreeks"):
             return None, None, None, None, None
@@ -475,17 +500,17 @@ class UpstoxV3FeedClient:
         )
 
     @staticmethod
-    def _extract_optional_double_wrapper(obj: Any, attr: str) -> Optional[float]:
+    def _extract_optional_double_wrapper(obj: Any, attr: str) -> float | None:
         if obj is None or not hasattr(obj, "HasField"):
             return None
         try:
             if obj.HasField(attr):
                 return float(getattr(obj, attr).value)
-        except Exception:
+        except (AttributeError, TypeError, ValueError):
             return None
         return None
 
-    def _extract_full_feed_fields(self, ff: Any, frame_ts: datetime) -> Dict[str, Any]:
+    def _extract_full_feed_fields(self, ff: Any, frame_ts: datetime) -> dict[str, Any]:
         ff_union = ff.WhichOneof("FullFeedUnion") if hasattr(ff, "WhichOneof") else None
         mff = (
             ff.marketFF
@@ -555,9 +580,9 @@ class UpstoxV3FeedClient:
     @staticmethod
     def _extract_market_depth(
         mff: Any,
-    ) -> Tuple[List[m.DepthLevel], List[m.DepthLevel]]:
-        bids: List[m.DepthLevel] = []
-        asks: List[m.DepthLevel] = []
+    ) -> tuple[list[m.DepthLevel], list[m.DepthLevel]]:
+        bids: list[m.DepthLevel] = []
+        asks: list[m.DepthLevel] = []
         if mff.HasField("marketLevel"):
             for q in mff.marketLevel.bidAskQuote[:5]:
                 if q.bidP > 0 and q.bidQ > 0:
@@ -566,11 +591,11 @@ class UpstoxV3FeedClient:
                     asks.append(m.DepthLevel(float(q.askP), int(q.askQ)))
         return bids, asks
 
-    def _extract_first_level_fields(self, flg: Any) -> Dict[str, Any]:
+    def _extract_first_level_fields(self, flg: Any) -> dict[str, Any]:
         raw_iv = float(getattr(flg, "iv", 0.0) or 0.0)
         delta, gamma, theta, vega, rho = self._extract_greeks(flg)
-        bids: List[m.DepthLevel] = []
-        asks: List[m.DepthLevel] = []
+        bids: list[m.DepthLevel] = []
+        asks: list[m.DepthLevel] = []
         if flg.HasField("firstDepth"):
             fd = flg.firstDepth
             if fd.bidP > 0 and fd.bidQ > 0:
@@ -598,9 +623,9 @@ class UpstoxV3FeedClient:
 
     def _decode_single_feed(
         self, ikey: str, feed: Any, frame_ts: datetime, is_snapshot: bool
-    ) -> Optional[m.Quote]:
+    ) -> m.Quote | None:
         union = feed.WhichOneof("FeedUnion") if hasattr(feed, "WhichOneof") else None
-        fields: Dict[str, Any]
+        fields: dict[str, Any]
         if union == "fullFeed" or (
             union is None and hasattr(feed, "fullFeed") and feed.HasField("fullFeed")
         ):
@@ -641,8 +666,8 @@ class UpstoxV3FeedClient:
             if prev.cp > 0:
                 cp = prev.cp
 
-        bids: List[m.DepthLevel] = fields.get("bids", [])
-        asks: List[m.DepthLevel] = fields.get("asks", [])
+        bids: list[m.DepthLevel] = fields.get("bids", [])
+        asks: list[m.DepthLevel] = fields.get("asks", [])
         quote = m.Quote(
             instrument_key=ikey,
             ts=frame_ts,
@@ -692,17 +717,18 @@ class UpstoxV3FeedClient:
         """
         qmax = int(getattr(self.tick_queue, "maxsize", 0) or 0)
         now_m = time.monotonic()
-        if qmax > 0 and self.tick_queue.qsize() >= int(
-            qmax * float(cfg.FEED_QUEUE_WARN_FRAC)
+        if (
+            qmax > 0
+            and self.tick_queue.qsize() >= int(qmax * float(cfg.FEED_QUEUE_WARN_FRAC))
+            and (now_m - self._last_queue_alert_mono) >= 60.0
         ):
-            if (now_m - self._last_queue_alert_mono) >= 60.0:
-                self._last_queue_alert_mono = now_m
-                msg = (
-                    f"Tick queue pressure high ({self.tick_queue.qsize()}/{qmax}, "
-                    f"dropped={self.dropped_ticks})."
-                )
-                log.warning(msg)
-                self._emit_alert("Feed Queue Pressure", msg, "WARNING")
+            self._last_queue_alert_mono = now_m
+            msg = (
+                f"Tick queue pressure high ({self.tick_queue.qsize()}/{qmax}, "
+                f"dropped={self.dropped_ticks})."
+            )
+            log.warning(msg)
+            self._emit_alert("Feed Queue Pressure", msg, "WARNING")
 
         if not self.tick_queue.full():
             self.tick_queue.put_nowait(quote)
@@ -717,7 +743,7 @@ class UpstoxV3FeedClient:
             try:
                 self.tick_queue.get_nowait()
                 self.tick_queue.put_nowait(quote)
-            except Exception as exc:
+            except (asyncio.QueueEmpty, asyncio.QueueFull) as exc:
                 log.debug("Priority queue shed failed: %s", exc)
         self.dropped_ticks += 1
         if (now_m - self._last_queue_alert_mono) >= 60.0:
@@ -732,7 +758,7 @@ class UpstoxV3FeedClient:
         is_market_open_fn: Callable[[], bool],
         backoff: float,
         hard_silent_sec: float,
-    ) -> Tuple[float, float]:
+    ) -> tuple[float, float]:
         self._enable_tcp_keepalive(ws)
         self._ws = ws
         self.connected = True
@@ -755,10 +781,10 @@ class UpstoxV3FeedClient:
                 raw = await asyncio.wait_for(
                     ws.recv(), timeout=cfg.WATCHDOG_REST_SILENT_SEC
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 silent_for = time.monotonic() - last_frame_mono
                 if silent_for >= hard_silent_sec:
-                    raise asyncio.TimeoutError(
+                    raise TimeoutError(
                         f"No WS frames for {silent_for:.0f}s"
                     ) from None
                 pong_waiter = await ws.ping()
@@ -799,7 +825,7 @@ class UpstoxV3FeedClient:
             self._last_token_alert_mono = now_m
             token_key = (
                 "UPSTOX_ANALYTICS_TOKEN"
-                if self.token_type == "ANALYTICS"  # noqa: S105
+                if self.token_type == "ANALYTICS"
                 else "UPSTOX_ACCESS_TOKEN"
             )
             self._emit_alert(
@@ -847,14 +873,21 @@ class UpstoxV3FeedClient:
             except TokenExpiredError as exc:
                 token_backoff = True
                 self._handle_token_expired(exc)
-            except asyncio.TimeoutError as exc:
+            except TimeoutError as exc:
                 self.last_error = str(exc) or "silent/ping timeout"
                 log.warning(
                     "V3 WS health probe failed (%s); reconnecting in %.1fs",
                     self.last_error,
                     backoff,
                 )
-            except Exception as exc:
+            except (
+                _WebSocketError,
+                OSError,
+                RuntimeError,
+                ValueError,
+                urllib.error.URLError,
+                json.JSONDecodeError,
+            ) as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 log.warning("V3 WS disconnected (%s); retrying in %.1fs", exc, backoff)
             finally:

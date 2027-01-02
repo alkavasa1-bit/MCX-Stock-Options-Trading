@@ -7,17 +7,18 @@ indicator snapshots on the hot path.
 
 from __future__ import annotations
 
-from collections import defaultdict
-from dataclasses import dataclass
 import gzip
 import json
 import logging
-from pathlib import Path
 import queue
 import re
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 from core import config as cfg
 from core import models as m
@@ -35,7 +36,7 @@ def serialize_quote_compact(
     quote: m.Quote, *, trade_qty: int = 0, symbol: str = ""
 ) -> str:
     """Compact short-key JSON line preserving all decoded depth levels and Greeks."""
-    rec: Dict[str, Any] = {
+    rec: dict[str, Any] = {
         "t": quote.ts.isoformat(),
         "k": quote.instrument_key,
         "p": quote.ltp,
@@ -85,13 +86,13 @@ class TickRecorder:
 
     def __init__(
         self,
-        base_dir: Optional[Path] = None,
+        base_dir: Path | None = None,
         *,
         max_queue_size: int = 10_000,
         flush_interval_sec: float = 60.0,
         max_total_gb: float = 5.0,
         enabled: bool = True,
-        on_alert: Optional[Callable[[str, str, str], None]] = None,
+        on_alert: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self.base_dir = Path(base_dir) if base_dir is not None else (cfg.DATA_DIR / "ticks")
         self.max_queue_size = max(16, int(max_queue_size))
@@ -100,18 +101,19 @@ class TickRecorder:
         self.enabled = bool(enabled)
         self._on_alert = on_alert
 
-        self._q: queue.Queue[Optional[_TickItem]] = queue.Queue(maxsize=self.max_queue_size)
+        self._q: queue.Queue[_TickItem | None] = queue.Queue(maxsize=self.max_queue_size)
         self._stop_event = threading.Event()
         self._flush_req = threading.Event()
         self._flush_done = threading.Event()
-        self._thread: Optional[threading.Thread] = None
+        self._flush_lock = threading.Lock()
+        self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._closed = False
         self._disk_capped = False
         self._disk_alert_sent = False
         self._last_flush_mono = time.monotonic()
         self._flushes_since_disk_check = 0
-        self._last_day: Optional[str] = None
+        self._last_day: str | None = None
 
         self.recorded_count: int = 0
         self.dropped_count: int = 0
@@ -151,7 +153,8 @@ class TickRecorder:
             self._q.put_nowait(item)
             return True
         except queue.Full:
-            self.dropped_count += 1
+            with self._lock:
+                self.dropped_count += 1
             return False
 
     def _check_disk_cap(self) -> bool:
@@ -180,13 +183,13 @@ class TickRecorder:
                 if self._on_alert is not None:
                     try:
                         self._on_alert("Tick Recorder Disk Cap", msg, "WARNING")
-                    except Exception as exc:
+                    except (RuntimeError, OSError, ValueError, TypeError) as exc:
                         log.debug("TickRecorder alert callback failed: %s", exc)
             return True
         return False
 
     def _flush_buffers(
-        self, buffers: Dict[Tuple[str, str], List[str]]
+        self, buffers: dict[tuple[str, str], list[str]]
     ) -> None:
         if not buffers:
             return
@@ -210,23 +213,29 @@ class TickRecorder:
                 target_dir.mkdir(parents=True, exist_ok=True)
                 with gzip.open(target_path, "ab", compresslevel=6) as gz:
                     gz.write(payload)
-                self.bytes_written += len(payload)
-                self.recorded_count += len(lines)
-                self.flushed_batches += 1
-            except Exception as exc:
-                self.last_error = f"{type(exc).__name__}: {exc}"
+                with self._lock:
+                    self.bytes_written += len(payload)
+                    self.recorded_count += len(lines)
+                    self.flushed_batches += 1
+            except (OSError, ValueError) as exc:
+                with self._lock:
+                    self.last_error = f"{type(exc).__name__}: {exc}"
                 log.warning("TickRecorder flush failed for %s: %s", target_path, exc)
         buffers.clear()
         self._last_flush_mono = time.monotonic()
 
     def _writer_loop(self) -> None:
-        buffers: Dict[Tuple[str, str], List[str]] = defaultdict(list)
+        buffers: dict[tuple[str, str], list[str]] = defaultdict(list)
         try:
             self._check_disk_cap()
             while True:
                 timeout = min(
-                    1.0,
-                    max(0.1, self.flush_interval_sec - (time.monotonic() - self._last_flush_mono)),
+                    0.25,
+                    max(
+                        0.05,
+                        self.flush_interval_sec
+                        - (time.monotonic() - self._last_flush_mono),
+                    ),
                 )
                 try:
                     item = self._q.get(timeout=timeout)
@@ -262,9 +271,10 @@ class TickRecorder:
                         item.quote, trade_qty=item.trade_qty, symbol=item.symbol
                     )
                     buffers[(day_iso, bucket)].append(line)
-                except Exception as exc:
-                    self.last_error = f"{type(exc).__name__}: {exc}"
-                    self.dropped_count += 1
+                except (TypeError, ValueError, AttributeError) as exc:
+                    with self._lock:
+                        self.last_error = f"{type(exc).__name__}: {exc}"
+                        self.dropped_count += 1
 
                 total_buf = sum(len(v) for v in buffers.values())
                 if (
@@ -282,13 +292,14 @@ class TickRecorder:
             self._flush_done.set()
 
     def flush(self) -> None:
-        """Signals writer to drain queued items and flush RAM buffers to disk (tests/EOD)."""
-        thread = self._thread
-        if thread is None or not thread.is_alive():
-            return
-        self._flush_done.clear()
-        self._flush_req.set()
-        self._flush_done.wait(timeout=2.0)
+        """Signals writer to drain queued items and flush RAM buffers to disk."""
+        with self._flush_lock:
+            thread = self._thread
+            if thread is None or not thread.is_alive():
+                return
+            self._flush_done.clear()
+            self._flush_req.set()
+            self._flush_done.wait(timeout=2.0)
 
     def close(self, timeout: float = 5.0) -> None:
         with self._lock:
@@ -303,22 +314,24 @@ class TickRecorder:
             except queue.Full:
                 try:
                     self._q.get_nowait()
-                    self.dropped_count += 1
+                    with self._lock:
+                        self.dropped_count += 1
                     self._q.put_nowait(None)
                 except (queue.Empty, queue.Full) as exc:
                     log.warning("TickRecorder close sentinel enqueue failed: %s", exc)
             thread.join(timeout=max(0.1, float(timeout)))
 
-    def diagnostics(self) -> Dict[str, Any]:
-        return {
-            "enabled": self.enabled,
-            "disk_capped": self._disk_capped,
-            "queue_size": int(self._q.qsize()),
-            "queue_maxsize": self.max_queue_size,
-            "recorded_count": self.recorded_count,
-            "dropped_count": self.dropped_count,
-            "flushed_batches": self.flushed_batches,
-            "bytes_written": self.bytes_written,
-            "last_error": self.last_error,
-            "base_dir": str(self.base_dir),
-        }
+    def diagnostics(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "enabled": self.enabled,
+                "disk_capped": self._disk_capped,
+                "queue_size": int(self._q.qsize()),
+                "queue_maxsize": self.max_queue_size,
+                "recorded_count": self.recorded_count,
+                "dropped_count": self.dropped_count,
+                "flushed_batches": self.flushed_batches,
+                "bytes_written": self.bytes_written,
+                "last_error": self.last_error,
+                "base_dir": str(self.base_dir),
+            }

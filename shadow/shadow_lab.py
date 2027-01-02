@@ -10,18 +10,19 @@ Zero impact on the primary paper book; zero live broker calls.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
-from datetime import date, datetime
 import json
 import logging
-from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 import uuid
+from collections.abc import Iterator
+from dataclasses import asdict, dataclass
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
 
 from core import clock
 from core import config as cfg
-from core.io_utils import append_jsonl_locked, atomic_write_json, read_jsonl
 from core import models as m
+from core.io_utils import append_jsonl_locked, atomic_write_json, read_jsonl
 from core.pricing import (
     book_price,
     compute_opt_risk_pts,
@@ -75,8 +76,8 @@ class ShadowPosition:
     bars_since_peak: int = 0
     sl_breach_ticks: int = 0
     u_sl_breach_ticks: int = 0
-    entry_iv: Optional[float] = None
-    entry_vega: Optional[float] = None
+    entry_iv: float | None = None
+    entry_vega: float | None = None
     detail: str = ""
     pending_exit_reason: str = ""
     last_5m_eval_bucket_iso: str = ""
@@ -98,7 +99,7 @@ class ShadowStrategyLab:
 
     def __init__(
         self,
-        reports_dir: Optional[Path] = None,
+        reports_dir: Path | None = None,
         *,
         ghosts_filename: str = "shadow_ghosts.jsonl",
         state_filename: str = "open_shadows.json",
@@ -106,10 +107,10 @@ class ShadowStrategyLab:
         self.reports_dir = reports_dir or cfg.REPORTS_DIR
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         self._ghosts_file = self.reports_dir / str(ghosts_filename)
-        self.open_shadows: Dict[str, ShadowPosition] = {}
-        self._day: Optional[date] = None
-        self._daily_counts: Dict[Tuple[str, str], int] = {}
-        self._seen_signals: Set[str] = set()
+        self.open_shadows: dict[str, ShadowPosition] = {}
+        self._day: date | None = None
+        self._daily_counts: dict[tuple[str, str], int] = {}
+        self._seen_signals: set[str] = set()
         self._state_file = self.reports_dir / str(state_filename)
         if self._state_file.is_file():
             self._restore_state()
@@ -121,7 +122,7 @@ class ShadowStrategyLab:
             try:
                 tag, symbol, n = item
                 self._daily_counts[(str(tag), str(symbol))] = int(n)
-            except Exception as exc:
+            except (TypeError, ValueError) as exc:
                 log.debug("Skipping malformed shadow count entry %r: %s", item, exc)
 
     def _restore_positions(self, positions: Any) -> None:
@@ -150,8 +151,10 @@ class ShadowStrategyLab:
                 rec.setdefault("setup_reason", "")
                 rec.setdefault("lots", 1)
                 sp = ShadowPosition(**rec)
+                if sp.opt_risk_pts <= 0:
+                    raise ValueError(f"non-positive opt_risk_pts={sp.opt_risk_pts}")
                 self.open_shadows[sp.shadow_id] = sp
-            except Exception as exc:
+            except (KeyError, TypeError, ValueError) as exc:
                 log.warning(
                     "Skipping corrupt shadow position record %s: %s",
                     row.get("shadow_id"),
@@ -161,7 +164,7 @@ class ShadowStrategyLab:
     def _restore_state(self) -> None:
         try:
             state = json.loads(self._state_file.read_text(encoding="utf-8"))
-        except Exception as exc:
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
             log.warning(
                 "Corrupt open_shadows.json (%s); starting with empty shadow state", exc
             )
@@ -174,7 +177,7 @@ class ShadowStrategyLab:
         try:
             raw_day = state.get("day")
             self._day = date.fromisoformat(raw_day) if raw_day else None
-        except Exception as exc:
+        except (TypeError, ValueError) as exc:
             log.warning("Invalid day in open_shadows.json (%s); resetting day", exc)
             self._day = None
         seen = state.get("seen")
@@ -217,10 +220,10 @@ class ShadowStrategyLab:
         quote: m.Quote,
         now: datetime,
         detail: str = "",
-        fallback_delta: Optional[float] = None,
-        bar_ts: Optional[datetime] = None,
+        fallback_delta: float | None = None,
+        bar_ts: datetime | None = None,
         setup_reason: str = "",
-    ) -> Optional[ShadowPosition]:
+    ) -> ShadowPosition | None:
         self._roll_day(now.date())
         profile = cfg.get_symbol_profile(symbol, profile_key)
         if self._has_open(tag, symbol):
@@ -320,8 +323,8 @@ class ShadowStrategyLab:
         now: datetime,
         *,
         detail: str = "",
-        fallback_delta: Optional[float] = None,
-    ) -> Optional[ShadowPosition]:
+        fallback_delta: float | None = None,
+    ) -> ShadowPosition | None:
         """Tracks a frozen parallel-shadow entry from strategy/micro_engine.py."""
         tag = f"MICRO:{setup_name}:{side.value}"
         return self._spawn_shadow(
@@ -354,9 +357,9 @@ class ShadowStrategyLab:
         quote: m.Quote,
         now: datetime,
         *,
-        fallback_delta: Optional[float] = None,
+        fallback_delta: float | None = None,
         setup_reason: str = "",
-    ) -> Optional[ShadowPosition]:
+    ) -> ShadowPosition | None:
         """Pillar B: Tracks a live-tick Ghost trade whenever a primary setup is blocked
         by a LIVE filter or risk gate.
         """
@@ -394,8 +397,8 @@ class ShadowStrategyLab:
         exit_reason: str,
         now: datetime,
         *,
-        exit_mark_source: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        exit_mark_source: str | None = None,
+    ) -> dict[str, Any]:
         pos = self.open_shadows[shadow_id]
         tick = pos.contract.tick_size
         slip_ticks = (
@@ -417,7 +420,7 @@ class ShadowStrategyLab:
         net = round(gross - total_chg, 2)
         net_r = round(net / max(1.0, pos.opt_risk_pts * units), 4)
 
-        rec: Dict[str, Any] = {
+        rec: dict[str, Any] = {
             "shadow_id": pos.shadow_id,
             "category": pos.category,
             "tag": pos.tag,
@@ -464,8 +467,8 @@ class ShadowStrategyLab:
         live_bid: float,
         be_buf: float,
         *,
-        target_bid: Optional[float] = None,
-    ) -> Optional[str]:
+        target_bid: float | None = None,
+    ) -> str | None:
         stg, new_sl, new_rng, r3_exit = exits.evaluate_classic_three_rung(
             pos.entry_fill,
             pos.peak_bid,
@@ -493,7 +496,7 @@ class ShadowStrategyLab:
         underlying_ltp: float,
         *,
         count_underlying_breach: bool = True,
-    ) -> Optional[str]:
+    ) -> str | None:
         u_breached = underlying_ltp > 0 and (
             (pos.contract.side == m.Side.CE and underlying_ltp <= pos.underlying_sl)
             or (pos.contract.side == m.Side.PE and underlying_ltp >= pos.underlying_sl)
@@ -549,10 +552,10 @@ class ShadowStrategyLab:
         live_bid: float,
         underlying_ltp: float,
         now: datetime,
-        opt_micro: Optional[Any],
+        opt_micro: Any | None,
         *,
         count_underlying_breach: bool = True,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> dict[str, Any] | None:
         if pos.pending_exit_reason:
             return self._close_shadow(sid, live_bid, pos.pending_exit_reason, now)
         profile = cfg.get_symbol_profile(pos.symbol, pos.profile_key)
@@ -625,16 +628,16 @@ class ShadowStrategyLab:
         underlying_ltp: float,
         now: datetime,
         *,
-        opt_micro: Optional[Any] = None,
-        shadow_id: Optional[str] = None,
+        opt_micro: Any | None = None,
+        shadow_id: str | None = None,
         count_underlying_breach: bool = True,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """Updates all open shadow positions watching instrument_key with full
         PositionManager exit parity.
         """
         if live_bid <= 0:
             return []
-        closed_recs: List[Dict[str, Any]] = []
+        closed_recs: list[dict[str, Any]] = []
         for sid, pos in list(self.open_shadows.items()):
             if shadow_id is not None and sid != shadow_id:
                 continue
@@ -659,16 +662,16 @@ class ShadowStrategyLab:
         underlying_ltp: float,
         md: MarketDataStore,
         now: datetime,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """Evaluates underlying SL breaches on live underlying ticks (parity with primary desk)."""
         if underlying_ltp <= 0 or not self.open_shadows:
             return []
-        closed_recs: List[Dict[str, Any]] = []
+        closed_recs: list[dict[str, Any]] = []
         for sid, pos in list(self.open_shadows.items()):
             if pos.symbol != symbol:
                 continue
             q = md.latest_quote(pos.contract.instrument_key)
-            fresh_px: Optional[float] = None
+            fresh_px: float | None = None
             if q and q.is_fresh(now, effective_quote_max_age(q)):
                 sized_px = book_price(
                     q, pos.contract, m.OrderSide.SELL, pos.lots, is_exit=True
@@ -713,13 +716,13 @@ class ShadowStrategyLab:
         live_bid: float,
         now: datetime,
         *,
-        live_iv: Optional[float] = None,
-        shadow_id: Optional[str] = None,
+        live_iv: float | None = None,
+        shadow_id: str | None = None,
         holding_trend: bool = False,
-        u_ofi_z: Optional[float] = None,
-    ) -> List[Dict[str, Any]]:
+        u_ofi_z: float | None = None,
+    ) -> list[dict[str, Any]]:
         del live_iv, u_ofi_z
-        closed_recs: List[Dict[str, Any]] = []
+        closed_recs: list[dict[str, Any]] = []
         if live_bid < 0:
             return closed_recs
         dead_max_bars = int(getattr(cfg, "DEAD_TRADE_MAX_BARS", 6))
@@ -762,7 +765,7 @@ class ShadowStrategyLab:
                 if is_summer
                 else profile.eod_flatten_hhmm_winter
             )
-            exit_reason: Optional[str] = None
+            exit_reason: str | None = None
             if pos.entry_ts.date() < now.date() or hm >= eod_hm:
                 exit_reason = "EXIT_EOD"
             elif clock.is_eia_flatten_window(
@@ -793,7 +796,7 @@ class ShadowStrategyLab:
         reason: str,
         md: MarketDataStore,
         now: datetime,
-        lane_filter: Optional[m.Lane] = None,
+        lane_filter: m.Lane | None = None,
         *,
         force_mark: bool = False,
     ) -> int:
@@ -807,7 +810,7 @@ class ShadowStrategyLab:
                 if q and q.is_fresh(now, effective_quote_max_age(q))
                 else None
             )
-            mark_src: Optional[str] = None
+            mark_src: str | None = None
             if px is None:
                 if force_mark and pos.last_live_bid > 0:
                     px = pos.last_live_bid
@@ -823,8 +826,8 @@ class ShadowStrategyLab:
 
 def _summarize_jsonl_by_tag(
     path: Path, lane_filter: str = "", *, exit_day: str = ""
-) -> Dict[str, Dict[str, Any]]:
-    buckets: Dict[str, List[Dict[str, Any]]] = {}
+) -> dict[str, dict[str, Any]]:
+    buckets: dict[str, list[dict[str, Any]]] = {}
     lf = lane_filter.strip().upper()
     for rec in read_jsonl(
         path,
@@ -842,7 +845,7 @@ def _summarize_jsonl_by_tag(
         buckets.setdefault(str(rec.get("tag", "UNKNOWN")), []).append(rec)
     if not buckets:
         return {}
-    out: Dict[str, Dict[str, Any]] = {}
+    out: dict[str, dict[str, Any]] = {}
     for tag, rows in sorted(buckets.items()):
         n = len(rows)
         wins = sum(1 for r in rows if float(r.get("net_pnl_inr", 0.0)) > 0)
@@ -875,8 +878,8 @@ def _summarize_jsonl_by_tag(
 
 
 def summarize_shadow_ghosts(
-    reports_dir: Optional[Path] = None, lane_filter: str = "", *, exit_day: str = ""
-) -> Dict[str, Dict[str, Any]]:
+    reports_dir: Path | None = None, lane_filter: str = "", *, exit_day: str = ""
+) -> dict[str, dict[str, Any]]:
     rdir = reports_dir or cfg.REPORTS_DIR
     return _summarize_jsonl_by_tag(
         rdir / "shadow_ghosts.jsonl", lane_filter=lane_filter, exit_day=exit_day

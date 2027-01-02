@@ -5,23 +5,25 @@ Paper Data Collection — Fixed Lots, No Daily PnL Locks, Automatic Provenance).
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta
 import fcntl
 import json
 import logging
 import os
-from pathlib import Path
 import shlex
 import signal
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import urllib.parse
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any
 
 from core import clock
 from core import config as cfg
+from core import models as m
 from core.io_utils import (
     append_jsonl_locked,
     atomic_write_json,
@@ -29,18 +31,10 @@ from core.io_utils import (
     default_radar_row,
     default_ticker_row,
     https_request,
-    run_dashboard_server,
     https_urlopen,
+    run_dashboard_server,
     spawn_detached_process,
 )
-from core import models as m
-from dashboard.analytics import (
-    ensure_latest_quant_brief,
-    generate_daily_quant_brief,
-    get_performance_summary,
-    load_closed_trades,
-)
-from dashboard.paper_dashboard import create_app
 from core.pricing import (
     book_price,
     book_price_with_depth,
@@ -52,6 +46,13 @@ from core.provenance import (
     provenance_fields,
     write_session_manifest,
 )
+from dashboard.analytics import (
+    ensure_latest_quant_brief,
+    generate_daily_quant_brief,
+    get_performance_summary,
+    load_closed_trades,
+)
+from dashboard.paper_dashboard import create_app
 from execution import exits
 from execution.execution_engine import ExecutionEngine
 from execution.position_manager import PositionManager
@@ -105,7 +106,7 @@ def _read_optional_telegram_creds() -> tuple[str, str]:
                     tok = v
                 elif k == "TELEGRAM_CHAT_ID" and not cid:
                     cid = v
-        except Exception as exc:
+        except OSError as exc:
             log.debug("Optional Telegram env read skipped: %s", exc)
     return tok, cid
 
@@ -114,7 +115,7 @@ def send_desktop_alert(
     title: str,
     message: str,
     level: str = "WARNING",
-    reports_dir: Optional[Path] = None,
+    reports_dir: Path | None = None,
     notify_os: bool = True,
 ) -> Path:
     """Persists a structured alert to daemon_alerts.jsonl and fires macOS Notification +
@@ -131,7 +132,7 @@ def send_desktop_alert(
     }
     try:
         append_jsonl_locked(alert_path, rec)
-    except Exception as exc:
+    except (OSError, TypeError, ValueError) as exc:
         log.warning("Failed writing daemon_alerts.jsonl: %s", exc)
 
     if notify_os and sys.platform == "darwin":
@@ -147,7 +148,7 @@ def send_desktop_alert(
                 'name "Glass"'
             )
             spawn_detached_process(["/usr/bin/osascript", "-e", script])
-        except Exception as exc:
+        except OSError as exc:
             log.debug("macOS notification skipped: %s", exc)
 
     if notify_os:
@@ -169,7 +170,7 @@ def send_desktop_alert(
                     )
                     with https_urlopen(req, timeout=5) as _:
                         pass
-                except Exception as exc:
+                except (OSError, ValueError, RuntimeError) as exc:
                     log.debug("Telegram alert skipped: %s", exc)
 
             threading.Thread(target=_send_tg, name="tg_alert", daemon=True).start()
@@ -180,7 +181,7 @@ def send_desktop_alert(
 class SingletonLock:
     def __init__(self, lock_path: Path) -> None:
         self._path = lock_path
-        self._fh: Optional[Any] = None
+        self._fh: Any | None = None
 
     def acquire(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -201,13 +202,13 @@ class SingletonLock:
             try:
                 fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
                 self._fh.close()
-            except Exception as exc:
+            except OSError as exc:
                 log.debug("SingletonLock release warning: %s", exc)
             self._fh = None
 
 
 def is_trading_day(
-    now: Optional[datetime] = None, resolver: Optional[InstrumentResolver] = None
+    now: datetime | None = None, resolver: InstrumentResolver | None = None
 ) -> bool:
     """Returns False on weekends or when BOTH NSE_FO and MCX_FO are on holiday."""
     dt = now or clock.now_ist()
@@ -222,7 +223,7 @@ def is_trading_day(
     return True
 
 
-def is_any_market_open(now: Optional[datetime] = None) -> bool:
+def is_any_market_open(now: datetime | None = None) -> bool:
     """Returns True during NSE (09:00-15:45 CAS 2.0) or MCX (09:00-23:30 summer /
     23:55 winter) Mon-Fri IST windows.
     """
@@ -235,7 +236,7 @@ def is_any_market_open(now: Optional[datetime] = None) -> bool:
 
 def _fetch_v3_candles(
     instrument_key: str, unit: str, interval: str, days_back: int = 5
-) -> List[m.Bar]:
+) -> list[m.Bar]:
     """Delegates Upstox V3 candle seeding to feed.candle_fetcher.fetch_v3_candles."""
     def _on_alert(title: str, msg: str, lvl: str) -> None:
         send_desktop_alert(title, msg, level=lvl)
@@ -259,15 +260,15 @@ class ExpansionDaemon:
         cfg.CACHE_DIR.mkdir(parents=True, exist_ok=True)
         cfg.REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
-        self._caffeinate_proc: Optional[asyncio.subprocess.Process] = None
+        self._caffeinate_proc: asyncio.subprocess.Process | None = None
         self.tick_queue: asyncio.Queue = asyncio.Queue(maxsize=50_000)
         self.resolver = InstrumentResolver()
         self.md = MarketDataStore()
         self.risk = RiskManager()
         self.broker_api = UpstoxBrokerAPI()
         self._brokerage_lock = threading.Lock()
-        self._brokerage_cache: Dict[Tuple[str, str, int, float], float] = {}
-        self._brokerage_inflight: Set[Tuple[str, str, int, float]] = set()
+        self._brokerage_cache: dict[tuple[str, str, int, float], float] = {}
+        self._brokerage_inflight: set[tuple[str, str, int, float]] = set()
         self._brokerage_forbidden: bool = False
         self._brokerage_backoff_until_mono: float = 0.0
         self.execution = ExecutionEngine(brokerage_fn=self._get_brokerage_charges)
@@ -291,53 +292,53 @@ class ExpansionDaemon:
             broker_api=self.broker_api,
         )
 
-        self._underlying_map: Dict[
+        self._underlying_map: dict[
             str, tuple[str, str]
         ] = {}  # key -> (profile_key, symbol)
-        self._symbol_to_ukey: Dict[str, str] = {}
-        self._symbol_to_futkey: Dict[str, str] = {}
-        self._subscribed_keys: Set[str] = set()
-        self._opt_key_meta: Dict[str, Tuple[str, float]] = {}
-        self._last_presub_mono: Dict[str, float] = {}
-        self._last_presub_spot: Dict[str, float] = {}
-        self._broker_market_telemetry: Dict[str, Any] = {
+        self._symbol_to_ukey: dict[str, str] = {}
+        self._symbol_to_futkey: dict[str, str] = {}
+        self._subscribed_keys: set[str] = set()
+        self._opt_key_meta: dict[str, tuple[str, float]] = {}
+        self._last_presub_mono: dict[str, float] = {}
+        self._last_presub_spot: dict[str, float] = {}
+        self._broker_market_telemetry: dict[str, Any] = {
             "date": None,
             "timings": None,
             "live_market_windows": {},
             "status": {"NSE": None, "MCX": None},
             "last_checked_ts": None,
         }
-        self._live_market_windows_day: Optional[str] = None
-        self._live_market_windows: Dict[str, Tuple[int, int]] = {}
-        self._last_5m_eval_bucket: Dict[
+        self._live_market_windows_day: str | None = None
+        self._live_market_windows: dict[str, tuple[int, int]] = {}
+        self._last_5m_eval_bucket: dict[
             str, datetime
         ] = {}  # trade_id/shadow_id -> last 5m bucket evaluated
-        self._bootstrap_day: Optional[str] = None
+        self._bootstrap_day: str | None = None
         self._bootstrap_needs_retry: bool = False
         self._bootstrap_preopen_waiting: bool = False
         self._bootstrap_last_attempt_mono: float = 0.0
         self._bootstrap_retry_count: int = 0
-        self._seeded_candle_cache_day: Optional[str] = None
-        self._seeded_candle_cache: Dict[tuple[str, str, str, int], List[m.Bar]] = {}
-        self._broker_market_rest_403_day: Optional[str] = None
-        self._nse_shadow_flattened_day: Optional[str] = None
-        self._mcx_shadow_flattened_day: Optional[str] = None
-        self._eod_summary_written_day: Optional[str] = None
+        self._seeded_candle_cache_day: str | None = None
+        self._seeded_candle_cache: dict[tuple[str, str, str, int], list[m.Bar]] = {}
+        self._broker_market_rest_403_day: str | None = None
+        self._nse_shadow_flattened_day: str | None = None
+        self._mcx_shadow_flattened_day: str | None = None
+        self._eod_summary_written_day: str | None = None
         self._stop_event = asyncio.Event()
-        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._restart_requested: bool = False
         self._stop_reason: str = ""
         self._feed_alert_sent: bool = False
         self._bootstrapping: bool = False
         self._state_lock = threading.RLock()
-        self._dashboard_notify: Optional[Callable[[], None]] = None
+        self._dashboard_notify: Callable[[], None] | None = None
         self._last_ui_notify_m: float = 0.0
 
         # 30s Feed-Down Circuit Breaker State
         self.feed_paused: bool = False
         self.feed_paused_reason: str = ""
-        self._feed_down_since: Optional[datetime] = None
-        self._error_alert_last_ts: Dict[tuple[str, str], float] = {}
+        self._feed_down_since: datetime | None = None
+        self._error_alert_last_ts: dict[tuple[str, str], float] = {}
         self.dropped_stale_ticks: int = 0
         self.bar_close_late_count: int = 0
         self.bar_close_late_post_reconnect: int = 0
@@ -351,7 +352,7 @@ class ExpansionDaemon:
             on_keys_dropped=self._on_ws_keys_dropped,
         )
 
-    def _on_ws_keys_dropped(self, dropped_keys: List[str]) -> None:
+    def _on_ws_keys_dropped(self, dropped_keys: list[str]) -> None:
         """Keeps daemon._subscribed_keys synced when WS sheds keys at MAX_WS_SUBSCRIPTIONS."""
         if not dropped_keys:
             return
@@ -377,12 +378,12 @@ class ExpansionDaemon:
     def _emit_feed_alert(title: str, msg: str, lvl: str) -> None:
         send_desktop_alert(title, msg, level=lvl)
 
-    def _priority_instrument_keys(self) -> Set[str]:
+    def _priority_instrument_keys(self) -> set[str]:
         """Returns contract keys of all currently open primary and shadow positions so
         their ticks are never dropped.
         """
         with self._state_lock:
-            keys: Set[str] = set()
+            keys: set[str] = set()
             for p in list(self.positions.open_positions.values()):
                 keys.add(p.contract.instrument_key)
             for sp in list(self.shadow_lab.open_shadows.values()):
@@ -392,7 +393,7 @@ class ExpansionDaemon:
             keys.update(self.shadow.active_contract_keys())
             return keys
 
-    def toggle_lane_pause(self, lane_key: str, paused: bool) -> Dict[str, Any]:
+    def toggle_lane_pause(self, lane_key: str, paused: bool) -> dict[str, Any]:
         """Soft-pauses or resumes new entries for a specific lane while keeping open
         positions managed.
         """
@@ -406,7 +407,7 @@ class ExpansionDaemon:
 
     def manual_flatten_position(
         self, trade_id: str, reason: str = "EXIT_MANUAL"
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Manually closes a single open paper position from the dashboard."""
         now = clock.now_ist()
         with self._state_lock:
@@ -421,7 +422,7 @@ class ExpansionDaemon:
             "pending": still_open,
         }
 
-    def manual_flatten_all(self, reason: str = "EXIT_MANUAL_ALL") -> Dict[str, Any]:
+    def manual_flatten_all(self, reason: str = "EXIT_MANUAL_ALL") -> dict[str, Any]:
         """Emergency paper flatten of all open primary positions."""
         now = clock.now_ist()
         closed_cnt = 0
@@ -461,7 +462,7 @@ class ExpansionDaemon:
         send_desktop_alert(title, message, level=level)
         return True
 
-    def update_feed_pause_guard(self, now: Optional[datetime] = None) -> bool:
+    def update_feed_pause_guard(self, now: datetime | None = None) -> bool:
         """30-second feed-down auto-pause / auto-resume circuit breaker."""
         dt = now or clock.now_ist()
         with self._state_lock:
@@ -494,25 +495,24 @@ class ExpansionDaemon:
                     and self.feed.last_tick_ts is not None
                     and tick_age > cfg.FEED_PAUSE_SEC
                 )
-                if down_sec >= cfg.FEED_PAUSE_SEC or stale_while_connected:
-                    if not self.feed_paused:
-                        self.feed_paused = True
-                        self.feed_paused_reason = (
-                            f"WS_DISCONNECTED ({down_sec:.0f}s)"
-                            if not self.feed.connected
-                            else f"FEED_STALE ({tick_age:.0f}s)"
+                if (down_sec >= cfg.FEED_PAUSE_SEC or stale_while_connected) and not self.feed_paused:
+                    self.feed_paused = True
+                    self.feed_paused_reason = (
+                        f"WS_DISCONNECTED ({down_sec:.0f}s)"
+                        if not self.feed.connected
+                        else f"FEED_STALE ({tick_age:.0f}s)"
+                    )
+                    log.warning(
+                        "FEED CIRCUIT BREAKER ARMED: %s — pausing new entries",
+                        self.feed_paused_reason,
+                    )
+                    if not self._feed_alert_sent:
+                        self._feed_alert_sent = True
+                        send_desktop_alert(
+                            "MCX Paper Feed Paused",
+                            f"Circuit breaker armed: {self.feed_paused_reason}",
+                            level="WARNING",
                         )
-                        log.warning(
-                            "FEED CIRCUIT BREAKER ARMED: %s — pausing new entries",
-                            self.feed_paused_reason,
-                        )
-                        if not self._feed_alert_sent:
-                            self._feed_alert_sent = True
-                            send_desktop_alert(
-                                "MCX Paper Feed Paused",
-                                f"Circuit breaker armed: {self.feed_paused_reason}",
-                                level="WARNING",
-                            )
             else:
                 if self.feed_paused:
                     log.info(
@@ -534,7 +534,7 @@ class ExpansionDaemon:
                 self._feed_down_since = None
             return self.feed_paused
 
-    def write_daily_summary(self, now: Optional[datetime] = None) -> Path:
+    def write_daily_summary(self, now: datetime | None = None) -> Path:
         """Writes an end-of-day JSON snapshot of primary paper KPIs + 3-pillar Shadow
         Lab
         totals.
@@ -558,11 +558,11 @@ class ExpansionDaemon:
         try:
             brief_path = generate_daily_quant_brief(cfg.REPORTS_DIR, day, now=dt)
             log.info("Published nightly Quant Brief: %s", brief_path.name)
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
             log.warning("Nightly Quant Brief generation warning (%s): %s", day, exc)
         return out_path
 
-    def _ws_exchange_statuses(self) -> Dict[str, Optional[Any]]:
+    def _ws_exchange_statuses(self) -> dict[str, Any | None]:
         seg = getattr(self.feed, "segment_status", None) or {}
         nse_st = seg.get("NSE_FO") or seg.get("NSE_EQ")
         mcx_st = seg.get("MCX_FO")
@@ -576,7 +576,7 @@ class ExpansionDaemon:
         }
 
     def _on_ws_market_info(
-        self, segment_status: Dict[str, str], frame_ts: datetime
+        self, segment_status: dict[str, str], frame_ts: datetime
     ) -> None:
         ws_statuses = self._ws_exchange_statuses()
         with self._state_lock:
@@ -588,16 +588,16 @@ class ExpansionDaemon:
             self._broker_market_telemetry = cur
 
     def _refresh_broker_market_telemetry(
-        self, now: Optional[datetime] = None
-    ) -> Dict[str, Any]:
+        self, now: datetime | None = None
+    ) -> dict[str, Any]:
         """Refreshes live Upstox market timings & exchange status (read-only; returns
         None on error, zero fabrication). Circuit-breaks REST market endpoints for the
         session on first HTTP 403 and falls back to WS marketInfo.segmentStatus.
         """
         dt = now or clock.now_ist()
         today_iso = dt.date().isoformat()
-        timings: Optional[Any] = None
-        statuses: Dict[str, Optional[Any]] = self._ws_exchange_statuses()
+        timings: Any | None = None
+        statuses: dict[str, Any | None] = self._ws_exchange_statuses()
         rest_blocked = self._broker_market_rest_403_day == today_iso
         if not rest_blocked:
             try:
@@ -611,7 +611,7 @@ class ExpansionDaemon:
                     exc,
                     today_iso,
                 )
-            except Exception as exc:
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
                 log.warning(
                     "Upstox market timings fetch failed (%s); leaving None", exc
                 )
@@ -631,7 +631,7 @@ class ExpansionDaemon:
                         today_iso,
                     )
                     break
-                except Exception as exc:
+                except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
                     log.warning(
                         "Upstox market status(%s) fetch failed (%s); leaving None",
                         exch,
@@ -654,7 +654,7 @@ class ExpansionDaemon:
 
     def _effective_session_window(
         self, day: date, exchange: str
-    ) -> Optional[Tuple[int, int]]:
+    ) -> tuple[int, int] | None:
         """Prefers live Upstox /v2/market/timings/{date} window for `day`, falling back
         to holiday partial-session window (and static defaults when both are None).
         """
@@ -663,7 +663,7 @@ class ExpansionDaemon:
             return self._live_market_windows[ex]
         return self.resolver.session_window_for(day, ex)
 
-    def _recover_quotes_v3_snapshot(self, instrument_keys: List[str]) -> int:
+    def _recover_quotes_v3_snapshot(self, instrument_keys: list[str]) -> int:
         """Seeds initial/reconnect snapshot quotes via Upstox V3 /market-quote/quotes
         (batches of 500, runs off `_state_lock`) for keys lacking a fresh WS quote.
         """
@@ -673,7 +673,7 @@ class ExpansionDaemon:
             resp = self.broker_api.get_full_quotes_v3(
                 instrument_keys, max_attempts=1, timeout_sec=5.0
             )
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
             log.debug("V3 quote snapshot recovery skipped (%s)", exc)
             return 0
         data = resp.get("data") if isinstance(resp, dict) else None
@@ -692,7 +692,8 @@ class ExpansionDaemon:
                 existing = self.md.latest_quote(ikey)
                 if existing is not None and existing.is_fresh(now_dt, cfg.MAX_FEED_AGE_SEC):
                     continue
-                depth = item.get("depth") if isinstance(item.get("depth"), dict) else {}
+                raw_depth = item.get("depth")
+                depth: dict[str, Any] = raw_depth if isinstance(raw_depth, dict) else {}
                 bids = tuple(
                     m.DepthLevel(float(lv["price"]), int(lv["quantity"]), int(lv.get("orders") or 0))
                     for lv in (depth.get("buy") or [])[:5]
@@ -703,7 +704,8 @@ class ExpansionDaemon:
                     for lv in (depth.get("sell") or [])[:5]
                     if isinstance(lv, dict) and float(lv.get("price") or 0.0) > 0 and int(lv.get("quantity") or 0) > 0
                 )
-                ohlc = item.get("ohlc") if isinstance(item.get("ohlc"), dict) else {}
+                raw_ohlc = item.get("ohlc")
+                ohlc: dict[str, Any] = raw_ohlc if isinstance(raw_ohlc, dict) else {}
                 q = m.Quote(
                     instrument_key=ikey,
                     ts=now_dt,
@@ -733,7 +735,7 @@ class ExpansionDaemon:
 
     def _get_brokerage_charges(
         self, contract: m.Contract, side: str, lots: int, price: float
-    ) -> Optional[float]:
+    ) -> float | None:
         """Returns cached Upstox v2 /charges/brokerage total without blocking `_state_lock`.
         On cache miss, dispatches a deduped background thread refresh so callers immediately
         fall back to local statutory math and avoid stalling the event loop or Flask threads.
@@ -793,7 +795,7 @@ class ExpansionDaemon:
                 log.warning(
                     "Upstox /v2/charges/brokerage returned HTTP 403; disabling live brokerage lookups for session"
                 )
-            except Exception as exc:
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
                 with self._brokerage_lock:
                     self._brokerage_backoff_until_mono = time.monotonic() + 60.0
                 log.debug(
@@ -810,7 +812,7 @@ class ExpansionDaemon:
         ).start()
         return None
 
-    def build_dashboard_state(self) -> Dict[str, Any]:
+    def build_dashboard_state(self) -> dict[str, Any]:
         with self._state_lock:
             return self._build_dashboard_state_unlocked()
 
@@ -820,7 +822,7 @@ class ExpansionDaemon:
         prof: cfg.AssetProfile,
         ref_px: float,
         now_ist: datetime,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> dict[str, Any] | None:
         """Raw CE/PE band positioning for the dashboard's display-only Call/Put
         tape read. Reads the already-subscribed ATM±3 band — never subscribes,
         calls REST, or feeds strategy/decisions. None when band/quotes absent.
@@ -852,7 +854,7 @@ class ExpansionDaemon:
             )
             block["expiry"] = exp.isoformat()
             return block
-        except Exception as exc:  # UI telemetry must never break the state build
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, ZeroDivisionError) as exc:  # UI telemetry must never break the state build
             log.debug("option positioning block failed for %s: %s", sym, exc)
             return None
 
@@ -865,10 +867,10 @@ class ExpansionDaemon:
         now_ist: datetime,
         market_closed: bool,
         *,
-        open_pos_side: Optional[str] = None,
-        lane_info: Optional[Dict[str, Any]] = None,
-        vwap_dist_atr: Optional[float] = None,
-    ) -> Tuple[str, int]:
+        open_pos_side: str | None = None,
+        lane_info: dict[str, Any] | None = None,
+        vwap_dist_atr: float | None = None,
+    ) -> tuple[str, int]:
         if market_closed:
             return "Market closed", 4
         if open_pos_side:
@@ -907,7 +909,7 @@ class ExpansionDaemon:
             return "Ready (bearish)", 1
         return "Watching setup", 2
 
-    def _build_dashboard_state_unlocked(self) -> Dict[str, Any]:
+    def _build_dashboard_state_unlocked(self) -> dict[str, Any]:
         now_ist = clock.now_ist()
         open_list = []
         for p in list(self.positions.open_positions.values()):
@@ -1104,9 +1106,9 @@ class ExpansionDaemon:
             and not should_auto_shutdown(now_ist)
         )
 
-        tickers: List[Dict[str, Any]] = []
-        radar: List[Dict[str, Any]] = []
-        mcx_tickers: Dict[str, Dict[str, Any]] = {}
+        tickers: list[dict[str, Any]] = []
+        radar: list[dict[str, Any]] = []
+        mcx_tickers: dict[str, dict[str, Any]] = {}
 
         n_snap = self.md.snapshot(cfg.NIFTY_SPOT_KEY, 15)
         n_q = self.md.latest_quote(cfg.NIFTY_SPOT_KEY)
@@ -1522,19 +1524,19 @@ class ExpansionDaemon:
         with self._state_lock:
             try:
                 self.positions.persist_open_positions()
-            except Exception as exc:
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
                 log.warning("Open position persist before restart failed: %s", exc)
             try:
                 self.shadow_lab.persist_state()
-            except Exception as exc:
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
                 log.warning("Shadow state persist before restart failed: %s", exc)
             try:
                 self.micro_shadow_lab.persist_state()
-            except Exception as exc:
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
                 log.warning("Micro shadow state persist before restart failed: %s", exc)
             try:
                 self.shadow.persist_state()
-            except Exception as exc:
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
                 log.warning(
                     "Pending exit variant persist before restart failed: %s", exc
                 )
@@ -1580,7 +1582,7 @@ class ExpansionDaemon:
         if not trades_file.is_file():
             return 0
         prev_paused = set(getattr(self.risk, "_manual_lane_paused", set()))
-        records: List[Dict[str, Any]] = []
+        records: list[dict[str, Any]] = []
         for line in trades_file.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
@@ -1588,7 +1590,7 @@ class ExpansionDaemon:
                 rec = json.loads(line)
                 if isinstance(rec, dict):
                     records.append(rec)
-            except Exception as exc:
+            except (json.JSONDecodeError, ValueError, TypeError) as exc:
                 log.warning(
                     "Skipping malformed trades.jsonl row during risk restore: %s", exc
                 )
@@ -1606,23 +1608,23 @@ class ExpansionDaemon:
     def _collect_bootstrap_targets(
         self, today: date, nse_open: bool, mcx_open: bool
     ) -> tuple[
-        Dict[str, tuple[str, str]],
-        Dict[str, str],
-        Dict[str, str],
-        List[str],
-        List[tuple[str, str]],
-        List[tuple[str, str, str, cfg.AssetProfile]],
-        List[tuple[str, str, str, int]],
+        dict[str, tuple[str, str]],
+        dict[str, str],
+        dict[str, str],
+        list[str],
+        list[tuple[str, str]],
+        list[tuple[str, str, str, cfg.AssetProfile]],
+        list[tuple[str, str, str, int]],
     ]:
-        new_underlying_map: Dict[str, tuple[str, str]] = {}
-        new_symbol_to_ukey: Dict[str, str] = {}
-        new_symbol_to_futkey: Dict[str, str] = {}
-        sub_keys: List[str] = [cfg.NIFTY_SPOT_KEY]
+        new_underlying_map: dict[str, tuple[str, str]] = {}
+        new_symbol_to_ukey: dict[str, str] = {}
+        new_symbol_to_futkey: dict[str, str] = {}
+        sub_keys: list[str] = [cfg.NIFTY_SPOT_KEY]
         stock_prof = cfg.get_symbol_profile("", "NSE_STOCK")
         stf = stock_prof.signal_timeframe_min
-        stock_entries: List[tuple[str, str]] = []
-        mcx_entries: List[tuple[str, str, str, cfg.AssetProfile]] = []
-        fetch_specs: List[tuple[str, str, str, int]] = [
+        stock_entries: list[tuple[str, str]] = []
+        mcx_entries: list[tuple[str, str, str, cfg.AssetProfile]] = []
+        fetch_specs: list[tuple[str, str, str, int]] = [
             (cfg.NIFTY_SPOT_KEY, "minutes", "15", 7)
         ]
 
@@ -1676,9 +1678,9 @@ class ExpansionDaemon:
 
     @staticmethod
     def _fetch_candle_cache(
-        fetch_specs: List[tuple[str, str, str, int]],
-    ) -> Dict[tuple[str, str, str, int], List[m.Bar]]:
-        candle_cache: Dict[tuple[str, str, str, int], List[m.Bar]] = {}
+        fetch_specs: list[tuple[str, str, str, int]],
+    ) -> dict[tuple[str, str, str, int], list[m.Bar]]:
+        candle_cache: dict[tuple[str, str, str, int], list[m.Bar]] = {}
         with ThreadPoolExecutor(max_workers=4) as pool:
             fut_map = {
                 pool.submit(_fetch_v3_candles, *spec): spec for spec in fetch_specs
@@ -1686,13 +1688,13 @@ class ExpansionDaemon:
             for fut_item, spec in fut_map.items():
                 try:
                     candle_cache[spec] = fut_item.result()
-                except Exception as exc:
+                except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
                     log.warning("Parallel candle seed failed (%s): %s", spec, exc)
                     candle_cache[spec] = []
         return candle_cache
 
     def _set_prev_day_levels_from_bars(
-        self, key: str, bars: List[m.Bar], today: date
+        self, key: str, bars: list[m.Bar], today: date
     ) -> None:
         prev_bars = [b for b in bars if b.ts.date() < today]
         if not prev_bars:
@@ -1709,9 +1711,9 @@ class ExpansionDaemon:
 
     def _seed_stock_series(
         self,
-        stock_entries: List[tuple[str, str]],
+        stock_entries: list[tuple[str, str]],
         stock_prof: cfg.AssetProfile,
-        candle_cache: Dict[tuple[str, str, str, int], List[m.Bar]],
+        candle_cache: dict[tuple[str, str, str, int], list[m.Bar]],
         today: date,
         now_ist: datetime,
     ) -> None:
@@ -1735,8 +1737,8 @@ class ExpansionDaemon:
 
     def _seed_mcx_series(
         self,
-        mcx_entries: List[tuple[str, str, str, cfg.AssetProfile]],
-        candle_cache: Dict[tuple[str, str, str, int], List[m.Bar]],
+        mcx_entries: list[tuple[str, str, str, cfg.AssetProfile]],
+        candle_cache: dict[tuple[str, str, str, int], list[m.Bar]],
         today: date,
         now_ist: datetime,
     ) -> None:
@@ -1776,7 +1778,7 @@ class ExpansionDaemon:
                 self._set_prev_day_levels_from_bars(fkey, mbars, today)
 
     def _seed_option_bands_and_open_keys(
-        self, sub_keys: List[str], today: date, today_iso: str, now_ist: datetime
+        self, sub_keys: list[str], today: date, today_iso: str, now_ist: datetime
     ) -> None:
         for ukey, (prof_key, sym) in list(self._underlying_map.items()):
             prof = cfg.get_symbol_profile(sym, prof_key)
@@ -1819,10 +1821,9 @@ class ExpansionDaemon:
         self.shadow.flatten_all(
             "EXIT_EOD", self.md, now_ist, before_day=today_iso, force_mark=True
         )
-        for pv_key in self.shadow.active_contract_keys():
-            sub_keys.append(pv_key)
+        sub_keys.extend(self.shadow.active_contract_keys())
 
-    def _bootstrap_instruments_and_candles(self) -> tuple[List[str], List[str]]:
+    def _bootstrap_instruments_and_candles(self) -> tuple[list[str], list[str]]:
         """Refreshes BOD master, candles, and returns
         (new_sub_keys, stale_unsub_keys).
         """
@@ -1862,7 +1863,7 @@ class ExpansionDaemon:
         missing_specs = [
             spec for spec in fetch_specs if not self._seeded_candle_cache.get(spec)
         ]
-        fresh_cache: Dict[tuple[str, str, str, int], List[m.Bar]] = {}
+        fresh_cache: dict[tuple[str, str, str, int], list[m.Bar]] = {}
         if missing_specs:
             fresh_cache = self._fetch_candle_cache(missing_specs)
             for spec, bars in fresh_cache.items():
@@ -2047,7 +2048,7 @@ class ExpansionDaemon:
         if self._dashboard_notify is not None:
             try:
                 self._dashboard_notify()
-            except Exception as exc:
+            except (OSError, RuntimeError, ValueError, TypeError) as exc:
                 log.debug("Dashboard notify failed after close: %s", exc)
         log.info(
             "CLOSED %s %s (%s | %s) net=Rs%.2f (%.2fR)",
@@ -2061,7 +2062,7 @@ class ExpansionDaemon:
 
     def _underlying_trend_context(
         self, symbol: str, profile_key: str, side: m.Side, now: datetime
-    ) -> Tuple[bool, Optional[float]]:
+    ) -> tuple[bool, float | None]:
         u_key = self._symbol_to_ukey.get(symbol, "")
         if not u_key:
             return False, None
@@ -2250,11 +2251,10 @@ class ExpansionDaemon:
                     ),
                 )
                 rsn = pos.pending_exit_reason
-                if not rsn and tick_rsn:
-                    if sized_bid is not None and sized_bid > 0:
-                        rsn = tick_rsn
-                    elif tick_rsn != "EXIT_RUNG3_TARGET":
-                        rsn = tick_rsn
+                if not rsn and tick_rsn and (
+                    (sized_bid is not None and sized_bid > 0) or tick_rsn != "EXIT_RUNG3_TARGET"
+                ):
+                    rsn = tick_rsn
                 if rsn:
                     self._execute_exit(tid, rsn, now)
             elif u_key and quote.instrument_key == u_key and quote.ltp > 0:
@@ -2338,8 +2338,8 @@ class ExpansionDaemon:
         self,
         quote: m.Quote,
         now: datetime,
-        sub_to_add: List[str],
-        sub_to_drop: Optional[List[str]] = None,
+        sub_to_add: list[str],
+        sub_to_drop: list[str] | None = None,
         *,
         cooldown_sec: float = 30.0,
         move_pct_thresh: float = 0.003,
@@ -2383,7 +2383,7 @@ class ExpansionDaemon:
         self._last_presub_mono[u_sym] = now_m
         self._last_presub_spot[u_sym] = float(quote.ltp)
 
-        keep_keys: Set[str] = set()
+        keep_keys: set[str] = set()
         for opt_side in (m.Side.CE, m.Side.PE):
             for oc in self.resolver.resolve_strike_band(
                 u_sym, quote.ltp, opt_side, u_exp, width=evict_width
@@ -2397,7 +2397,7 @@ class ExpansionDaemon:
             for k, meta in list(self._opt_key_meta.items())
             if meta[0] == u_sym and k in self._subscribed_keys
         ]
-        evicted_keys: List[str] = []
+        evicted_keys: list[str] = []
         for k, _strike in sym_opt_keys:
             if k not in priority_keys and k not in keep_keys:
                 evicted_keys.append(k)
@@ -2406,7 +2406,7 @@ class ExpansionDaemon:
             for k, strike in sym_opt_keys
             if k not in evicted_keys and k not in priority_keys
         ]
-        target_new: List[m.Contract] = []
+        target_new: list[m.Contract] = []
         for opt_side in (m.Side.CE, m.Side.PE):
             for oc in self.resolver.resolve_strike_band(
                 u_sym, quote.ltp, opt_side, u_exp, width=3
@@ -2456,7 +2456,7 @@ class ExpansionDaemon:
         prof: cfg.AssetProfile,
         ref_close: float,
         now: datetime,
-        sub_to_add: List[str],
+        sub_to_add: list[str],
     ) -> None:
         exp = (
             self.resolver.resolve_aligned_expiry(
@@ -2483,7 +2483,7 @@ class ExpansionDaemon:
         prof: cfg.AssetProfile,
         lots: int,
         now: datetime,
-        sub_to_add: List[str],
+        sub_to_add: list[str],
         *,
         fill_mode: str = "IMMEDIATE",
     ) -> bool:
@@ -2520,7 +2520,7 @@ class ExpansionDaemon:
                 lane=sig.lane.value,
                 opt_risk_pts=sig.opt_risk_pts,
             )
-        entry_snap: Optional[Dict[str, Any]] = None
+        entry_snap: dict[str, Any] | None = None
         if isinstance(sig.entry_telemetry, dict):
             snap_raw = sig.entry_telemetry.get("entry_params_snapshot")
             if isinstance(snap_raw, dict):
@@ -2558,7 +2558,7 @@ class ExpansionDaemon:
                 )
             )
             return False
-        extra_tel: Dict[str, Any] = {
+        extra_tel: dict[str, Any] = {
             "fill_mode": fill_mode,
             "thin_depth_fill": bool(thin_depth_fill),
             "depth_coverage_pct": round(float(depth_coverage_pct), 2),
@@ -2571,7 +2571,7 @@ class ExpansionDaemon:
         if self._dashboard_notify is not None:
             try:
                 self._dashboard_notify()
-            except Exception as exc:
+            except (OSError, RuntimeError, ValueError, TypeError) as exc:
                 log.debug("Dashboard notify failed after entry: %s", exc)
         log.info(
             "OPENED PAPER %s %s %s @ %.2f (%s)",
@@ -2584,7 +2584,7 @@ class ExpansionDaemon:
         return True
 
     def _handle_closed_underlying_bar(
-        self, bar: m.Bar, now: datetime, sub_to_add: List[str]
+        self, bar: m.Bar, now: datetime, sub_to_add: list[str]
     ) -> None:
         prof_key, sym = self._underlying_map[bar.instrument_key]
         prof = cfg.get_symbol_profile(sym, prof_key)
@@ -2640,7 +2640,7 @@ class ExpansionDaemon:
             )
             return
 
-        ev, sig, verdict = self.strategy.evaluate_bar_close(
+        _ev, sig, verdict = self.strategy.evaluate_bar_close(
             profile_key=prof_key,
             symbol=sym,
             underlying_key=bar.instrument_key,
@@ -2667,8 +2667,8 @@ class ExpansionDaemon:
                 quote: m.Quote = await self.tick_queue.get()
                 now = clock.now_ist()
                 self.update_feed_pause_guard(now)
-                sub_to_add: List[str] = []
-                sub_to_drop: List[str] = []
+                sub_to_add: list[str] = []
+                sub_to_drop: list[str] = []
 
                 with self._state_lock:
                     if quote.is_snapshot:
@@ -2724,7 +2724,7 @@ class ExpansionDaemon:
                                 now,
                                 fut_key=self._symbol_to_futkey.get(m_sym),
                             )
-                        except Exception as exc:
+                        except (ValueError, TypeError, KeyError, AttributeError, ZeroDivisionError, RuntimeError) as exc:
                             log.debug("MicroEngine shadow evaluation error: %s", exc)
                     self._presubscribe_drifting_strikes(
                         quote, now, sub_to_add, sub_to_drop
@@ -2750,7 +2750,7 @@ class ExpansionDaemon:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                log.exception("Tick router error (continuing): %s", exc)
+                log.exception("Tick router error (continuing)")
                 self._send_throttled_error_alert(
                     "MCX Tick Router Error",
                     f"{type(exc).__name__}: {exc}",
@@ -2782,13 +2782,13 @@ class ExpansionDaemon:
             return
         try:
             await asyncio.to_thread(self.resolver.refresh_holidays_from_upstox)
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
             log.warning("Holiday refresh warning: %s", exc)
         if not is_trading_day(now, self.resolver):
             return
         try:
             write_session_manifest(cfg.REPORTS_DIR, now=now)
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
             log.warning("Rollover session manifest warning: %s", exc)
         try:
             backfilled = ensure_latest_quant_brief(
@@ -2796,7 +2796,7 @@ class ExpansionDaemon:
             )
             if backfilled is not None:
                 log.info("Backfilled missing Quant Brief on rollover: %s", backfilled.name)
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
             log.warning("Rollover Quant Brief backfill warning: %s", exc)
         log.info(
             "Trading day %s active; refreshing BOD master, candles, and subscriptions",
@@ -2811,7 +2811,7 @@ class ExpansionDaemon:
                 await self.feed.unsubscribe(stale_keys)
             await self.feed.subscribe(sub_keys, mode="full")
             await asyncio.to_thread(self._recover_quotes_v3_snapshot, sub_keys)
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, TimeoutError) as exc:
             log.error("Daily rollover bootstrap failed: %s", exc)
         finally:
             self._bootstrapping = False
@@ -2960,12 +2960,12 @@ class ExpansionDaemon:
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
-            except Exception as exc:
+            except OSError as exc:
                 log.debug("caffeinate spawn skipped: %s", exc)
         elif not market_active and running and proc is not None:
             try:
                 proc.terminate()
-            except Exception as exc:
+            except OSError as exc:
                 log.debug("caffeinate terminate skipped: %s", exc)
             self._caffeinate_proc = None
 
@@ -2983,7 +2983,7 @@ class ExpansionDaemon:
                     and is_any_market_open(now)
                     and not should_auto_shutdown(now)
                 )
-                sub_to_add: List[str] = []
+                sub_to_add: list[str] = []
                 with self._state_lock:
                     if market_active:
                         flushed_bars = self.md.flush_completed_bars(
@@ -3014,7 +3014,7 @@ class ExpansionDaemon:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                log.exception("Clock watchdog error (continuing): %s", exc)
+                log.exception("Clock watchdog error (continuing)")
                 self._send_throttled_error_alert(
                     "MCX Watchdog Error", f"{type(exc).__name__}: {exc}", level="ERROR"
                 )
@@ -3046,7 +3046,7 @@ class ExpansionDaemon:
             self._restore_risk_from_trades_ledger(now.date().isoformat())
         try:
             write_session_manifest(cfg.REPORTS_DIR, now=now)
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
             log.warning("Startup session manifest warning: %s", exc)
         try:
             backfilled = ensure_latest_quant_brief(
@@ -3054,13 +3054,13 @@ class ExpansionDaemon:
             )
             if backfilled is not None:
                 log.info("Backfilled missing Quant Brief on startup: %s", backfilled.name)
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
             log.warning("Startup Quant Brief backfill warning: %s", exc)
         self._start_dashboard_thread()
 
         try:
             await asyncio.to_thread(self.resolver.refresh_holidays_from_upstox)
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
             log.warning("Initial holiday refresh warning: %s", exc)
 
         if (
@@ -3075,7 +3075,7 @@ class ExpansionDaemon:
                 )
                 await self.feed.subscribe(sub_keys, mode="full")
                 await asyncio.to_thread(self._recover_quotes_v3_snapshot, sub_keys)
-            except Exception as exc:
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError, TimeoutError) as exc:
                 with self._state_lock:
                     self._bootstrap_needs_retry = True
                     self._bootstrap_last_attempt_mono = time.monotonic()
@@ -3176,7 +3176,7 @@ def main() -> None:
         loop.run_until_complete(daemon.run())
     except BaseException as exc:
         if not (isinstance(exc, SystemExit) and exc.code in (0, None)):
-            log.exception("Expansion daemon crashed with unhandled exception: %s", exc)
+            log.exception("Expansion daemon crashed with unhandled exception")
             send_desktop_alert(
                 "MCX Paper Daemon CRASHED",
                 f"{type(exc).__name__}: {exc}",
@@ -3186,7 +3186,7 @@ def main() -> None:
     finally:
         try:
             loop.close()
-        except Exception as exc:
+        except (OSError, RuntimeError) as exc:
             log.debug("Event loop close warning: %s", exc)
         lock.release()
         if daemon._restart_requested:

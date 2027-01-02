@@ -18,18 +18,19 @@ Fixes the V5.0 draft's statistical traps:
 from __future__ import annotations
 
 import argparse
-from bisect import bisect_left
-from collections import defaultdict
-from datetime import datetime
 import gzip
 import json
 import logging
 import math
-from pathlib import Path
 import random
 import statistics
 import sys
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from bisect import bisect_left
+from collections import defaultdict
+from collections.abc import Callable, Iterable
+from datetime import datetime
+from pathlib import Path
+from typing import Any
 
 from core import clock
 from core import config as cfg
@@ -45,7 +46,7 @@ MIN_BOOT_PROB_POS_DEFAULT = 80.0
 BOOTSTRAP_DRAWS_DEFAULT = 5000
 BOOTSTRAP_SEED_DEFAULT = 42
 
-MICRO_FEATURES: Tuple[str, ...] = (
+MICRO_FEATURES: tuple[str, ...] = (
     "opt_ofi_z",
     "opt_ofi_180s",
     "opt_tape_delta_15s",
@@ -59,14 +60,14 @@ MICRO_FEATURES: Tuple[str, ...] = (
     "fee_drag_pct_1r",
 )
 
-CONTEXT_FEATURES: Tuple[str, ...] = (
+CONTEXT_FEATURES: tuple[str, ...] = (
     "ctx_er_13",
     "ctx_adx14",
     "ctx_vwap_dist_atr",
 )
 
 
-def _sf(val: Any, default: Optional[float] = None) -> Optional[float]:
+def _sf(val: Any, default: float | None = None) -> float | None:
     if val is None or isinstance(val, bool):
         return default
     try:
@@ -76,7 +77,7 @@ def _sf(val: Any, default: Optional[float] = None) -> Optional[float]:
         return default
 
 
-def _parse_detail(raw_detail: Any) -> Dict[str, Any]:
+def _parse_detail(raw_detail: Any) -> dict[str, Any]:
     if isinstance(raw_detail, dict):
         return dict(raw_detail)
     if not isinstance(raw_detail, str) or not raw_detail.strip():
@@ -88,7 +89,7 @@ def _parse_detail(raw_detail: Any) -> Dict[str, Any]:
         return {}
 
 
-def _average_ranks(values: List[float]) -> List[float]:
+def _average_ranks(values: list[float]) -> list[float]:
     """Assigns 1-based average ranks with exact tie handling."""
     n = len(values)
     order = sorted(range(n), key=lambda i: values[i])
@@ -105,7 +106,7 @@ def _average_ranks(values: List[float]) -> List[float]:
     return ranks
 
 
-def spearman_rank_ic(xs: List[float], ys: List[float]) -> Optional[float]:
+def spearman_rank_ic(xs: list[float], ys: list[float]) -> float | None:
     """Pure-stdlib Spearman rank correlation with tie handling; None if degenerate."""
     if len(xs) != len(ys) or len(xs) < 5:
         return None
@@ -127,7 +128,7 @@ def bootstrap_expectancy(
     *,
     n_boot: int = BOOTSTRAP_DRAWS_DEFAULT,
     seed: int = BOOTSTRAP_SEED_DEFAULT,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Deterministic percentile bootstrap over finite trade R-multiples."""
     vals = [
         float(x)
@@ -164,7 +165,7 @@ def bootstrap_expectancy(
     rng = random.Random(seed)
     inv_n = 1.0 / n
     draws = max(1, int(n_boot))
-    means: List[float] = []
+    means: list[float] = []
     pos_cnt = 0
     for _ in range(draws):
         m_val = sum(rng.choices(vals, k=n)) * inv_n
@@ -174,7 +175,7 @@ def bootstrap_expectancy(
     means.sort()
 
     def _pct(p: float) -> float:
-        idx = min(draws - 1, max(0, int(round((p / 100.0) * (draws - 1)))))
+        idx = min(draws - 1, max(0, round((p / 100.0) * (draws - 1))))
         return round(means[idx], 4)
 
     return {
@@ -189,7 +190,7 @@ def bootstrap_expectancy(
     }
 
 
-def _infer_tick_size(rec: Dict[str, Any]) -> float:
+def _infer_tick_size(rec: dict[str, Any]) -> float:
     raw = _sf(rec.get("tick_size"))
     if raw is not None and raw > 0.0:
         return raw
@@ -197,7 +198,7 @@ def _infer_tick_size(rec: Dict[str, Any]) -> float:
     return 0.10 if sym == "CRUDEOIL" else 0.05
 
 
-def _infer_total_units(rec: Dict[str, Any]) -> int:
+def _infer_total_units(rec: dict[str, Any]) -> int:
     lots = max(1, int(_sf(rec.get("lots"), 1.0) or 1))
     lot_size = int(_sf(rec.get("lot_size"), 0.0) or 0)
     if lot_size > 0:
@@ -216,7 +217,7 @@ def _infer_total_units(rec: Dict[str, Any]) -> int:
     return lots
 
 
-def _normalize_row(raw: Dict[str, Any], *, source: str = "MICRO") -> Optional[Dict[str, Any]]:
+def _normalize_row(raw: dict[str, Any], *, source: str = "MICRO") -> dict[str, Any] | None:
     net_r = _sf(raw.get("net_r"))
     net_pnl = _sf(raw.get("net_pnl_inr"))
     if net_r is None or net_pnl is None:
@@ -227,7 +228,8 @@ def _normalize_row(raw: Dict[str, Any], *, source: str = "MICRO") -> Optional[Di
     exit_ts = str(raw.get("exit_ts") or raw.get("exit_time") or entry_ts)
     day_iso = (exit_ts or entry_ts)[:10]
     detail = _parse_detail(raw.get("detail"))
-    entry_telem = raw.get("entry_telemetry") if isinstance(raw.get("entry_telemetry"), dict) else {}
+    raw_telem = raw.get("entry_telemetry")
+    entry_telem: dict[str, Any] = raw_telem if isinstance(raw_telem, dict) else {}
     features = {**entry_telem, **detail}
     exit_rsn = str(raw.get("exit_reason") or "")
     setup = str(raw.get("setup_reason") or raw.get("tag") or "UNKNOWN")
@@ -273,13 +275,13 @@ def load_normalized_records(
     path: Path,
     *,
     source: str = "MICRO",
-    since: Optional[str] = None,
-    until: Optional[str] = None,
-    checkpoint: Optional[str] = None,
-) -> List[Dict[str, Any]]:
+    since: str | None = None,
+    until: str | None = None,
+    checkpoint: str | None = None,
+) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
-    out: List[Dict[str, Any]] = []
+    out: list[dict[str, Any]] = []
     for raw in read_jsonl(path, dict_only=True):
         if raw.get("exit_mark_source") == "STALE_LAST_KNOWN":
             continue
@@ -297,7 +299,7 @@ def load_normalized_records(
     return out
 
 
-def _extra_slippage_inr(row: Dict[str, Any], mult: float) -> float:
+def _extra_slippage_inr(row: dict[str, Any], mult: float) -> float:
     """Incremental slippage beyond 1 entry + 2 SL / 1 target exit tick already baked in."""
     if mult <= 1.0:
         return 0.0
@@ -311,12 +313,12 @@ def _extra_slippage_inr(row: Dict[str, Any], mult: float) -> float:
 
 def _load_tick_ask_index(
     ticks_dir: Path, day_iso: str, symbol: str
-) -> Dict[str, Tuple[List[float], List[float]]]:
+) -> dict[str, tuple[list[float], list[float]]]:
     """Loads and sorts non-snapshot ask quotes once per (day_iso, symbol) archive."""
     fp = ticks_dir / day_iso / f"{symbol}.jsonl.gz"
     if not fp.is_file():
         return {}
-    buckets: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
+    buckets: dict[str, list[tuple[float, float]]] = defaultdict(list)
     try:
         with gzip.open(fp, "rt", encoding="utf-8") as gz:
             for line in gz:
@@ -332,10 +334,10 @@ def _load_tick_ask_index(
                     continue
                 dt = clock.to_ist(datetime.fromisoformat(ts_raw))
                 buckets[k].append((dt.timestamp(), ask))
-    except Exception as exc:
+    except (OSError, gzip.BadGzipFile, json.JSONDecodeError, ValueError, TypeError) as exc:
         log.debug("Failed reading tick archive %s: %s", fp, exc)
         return {}
-    index: Dict[str, Tuple[List[float], List[float]]] = {}
+    index: dict[str, tuple[list[float], list[float]]] = {}
     for k, pts in buckets.items():
         pts.sort(key=lambda item: item[0])
         index[k] = ([p[0] for p in pts], [p[1] for p in pts])
@@ -350,10 +352,8 @@ def lookup_tick_ask_after(
     target_ts: datetime,
     *,
     max_window_sec: float = 60.0,
-    _index_cache: Optional[
-        Dict[Tuple[str, str], Dict[str, Tuple[List[float], List[float]]]]
-    ] = None,
-) -> Optional[float]:
+    _index_cache: dict[tuple[str, str], dict[str, tuple[list[float], list[float]]]] | None = None,
+) -> float | None:
     """Looks up first non-snapshot ask quote >= target_ts within max_window_sec."""
     if not contract_key:
         return None
@@ -376,12 +376,12 @@ def lookup_tick_ask_after(
 
 
 def compute_delay_stress(
-    rows: List[Dict[str, Any]],
+    rows: list[dict[str, Any]],
     ticks_dir: Path,
     *,
     delay_sec: float = 15.0,
     max_window_sec: float = 60.0,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Evaluates real recorded-tick fill delay (+15s) with matching entry slippage;
     never fabricates missing ticks.
     """
@@ -396,7 +396,7 @@ def compute_delay_stress(
     matched = 0
     total_delta = 0.0
     entry_slip_ticks = max(0, int(getattr(cfg, "PAPER_SLIPPAGE_TICKS_ENTRY", 1)))
-    idx_cache: Dict[Tuple[str, str], Dict[str, Tuple[List[float], List[float]]]] = {}
+    idx_cache: dict[tuple[str, str], dict[str, tuple[list[float], list[float]]]] = {}
     for r in rows:
         if not r["entry_ts"] or not r["contract_key"]:
             continue
@@ -441,15 +441,15 @@ def compute_delay_stress(
 
 
 def compute_feature_rank_ics(
-    rows: List[Dict[str, Any]],
+    rows: list[dict[str, Any]],
     features: Iterable[str] = MICRO_FEATURES + CONTEXT_FEATURES,
-) -> Dict[str, Dict[str, Any]]:
+) -> dict[str, dict[str, Any]]:
     """Computes full-sample Spearman rank-IC and chronological half-split sign stability."""
     ordered = sorted(rows, key=lambda r: (r["exit_ts"], r["entry_ts"], r["id"]))
     mid = len(ordered) // 2
-    out: Dict[str, Dict[str, Any]] = {}
+    out: dict[str, dict[str, Any]] = {}
     for fname in features:
-        pairs: List[Tuple[float, float, int]] = []
+        pairs: list[tuple[float, float, int]] = []
         for idx, r in enumerate(ordered):
             fv = _sf(r["features"].get(fname))
             if fv is not None:
@@ -462,7 +462,7 @@ def compute_feature_rank_ics(
         h2 = [p for p in pairs if p[2] == 1]
         h1_ic = spearman_rank_ic([p[0] for p in h1], [p[1] for p in h1]) if len(h1) >= 5 else None
         h2_ic = spearman_rank_ic([p[0] for p in h2], [p[1] for p in h2]) if len(h2) >= 5 else None
-        stable: Optional[bool] = None
+        stable: bool | None = None
         if h1_ic is not None and h2_ic is not None and h1_ic != 0.0 and h2_ic != 0.0:
             stable = (h1_ic > 0.0) == (h2_ic > 0.0)
         out[fname] = {
@@ -475,9 +475,9 @@ def compute_feature_rank_ics(
     return out
 
 
-def compute_er13_regimes(rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+def compute_er13_regimes(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Breaks down MicroEngine performance across read-only ctx_er_13 regimes."""
-    buckets: Dict[str, List[Dict[str, Any]]] = {
+    buckets: dict[str, list[dict[str, Any]]] = {
         "chop_lt_025": [],
         "mid_025_040": [],
         "trend_ge_040": [],
@@ -493,7 +493,7 @@ def compute_er13_regimes(rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]
             buckets["mid_025_040"].append(r)
         else:
             buckets["trend_ge_040"].append(r)
-    out: Dict[str, Dict[str, Any]] = {}
+    out: dict[str, dict[str, Any]] = {}
     for key, grp in buckets.items():
         if not grp:
             out[key] = {"n": 0, "net_pnl_inr": 0.0, "mean_r": 0.0}
@@ -508,17 +508,17 @@ def compute_er13_regimes(rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]
 
 def evaluate_group(
     group_name: str,
-    rows: List[Dict[str, Any]],
+    rows: list[dict[str, Any]],
     *,
     min_n: int,
     max_fee_drag_pct: float = MAX_FEE_DRAG_PCT_DEFAULT,
     max_top1_share_pct: float = MAX_TOP1_SHARE_PCT_DEFAULT,
     min_boot_prob_pos: float = MIN_BOOT_PROB_POS_DEFAULT,
     slippage_mult: float = 1.5,
-    ticks_dir: Optional[Path] = None,
+    ticks_dir: Path | None = None,
     delay_sec: float = 15.0,
     replay_ticks: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Evaluates one slice against the full V5.1 Hostile Kill Matrix."""
     ordered = sorted(rows, key=lambda r: (r["exit_ts"], r["entry_ts"], r["id"]))
     n = len(ordered)
@@ -563,9 +563,9 @@ def evaluate_group(
     )
 
     # Chronological half-split sign stability
-    h1_mean_r: Optional[float] = None
-    h2_mean_r: Optional[float] = None
-    half_split_pass: Optional[bool] = None
+    h1_mean_r: float | None = None
+    h2_mean_r: float | None = None
+    half_split_pass: bool | None = None
     if n >= 10:
         mid = n // 2
         h1_mean_r = round(sum(r["net_r"] for r in ordered[:mid]) / mid, 4)
@@ -579,7 +579,7 @@ def evaluate_group(
         else {"mode": "SKIPPED", "matched": 0, "total": n, "delay_delta_inr": None, "stressed_net_pnl_inr": None}
     )
 
-    kill_reasons: List[str] = []
+    kill_reasons: list[str] = []
     if n >= min_n:
         if net_pnl <= 0.0 or boot["mean_r"] <= 0.0:
             kill_reasons.append("NEGATIVE_EXPECTANCY")
@@ -593,9 +593,12 @@ def evaluate_group(
             kill_reasons.append("OUTLIER_EX_TOP2_NONPOS")
         if half_split_pass is False:
             kill_reasons.append("HALF_SPLIT_UNSTABLE")
-        if delay_info["mode"] == "TICK_REPLAY" and delay_info["stressed_net_pnl_inr"] is not None:
-            if delay_info["stressed_net_pnl_inr"] <= 0.0:
-                kill_reasons.append("DELAY_15S_FLIP")
+        if (
+            delay_info["mode"] == "TICK_REPLAY"
+            and delay_info["stressed_net_pnl_inr"] is not None
+            and delay_info["stressed_net_pnl_inr"] <= 0.0
+        ):
+            kill_reasons.append("DELAY_15S_FLIP")
 
     if n < min_n:
         verdict = "HOLD_INSUFFICIENT_SAMPLE"
@@ -634,21 +637,21 @@ def evaluate_group(
 
 
 def _group_by(
-    rows: List[Dict[str, Any]], key_fn: Callable[[Dict[str, Any]], str]
-) -> Dict[str, List[Dict[str, Any]]]:
-    buckets: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    rows: list[dict[str, Any]], key_fn: Callable[[dict[str, Any]], str]
+) -> dict[str, list[dict[str, Any]]]:
+    buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
         buckets[key_fn(r)].append(r)
     return dict(sorted(buckets.items()))
 
 
 def run_phase3_evaluation(
-    reports_dir: Optional[Path] = None,
+    reports_dir: Path | None = None,
     *,
-    ticks_dir: Optional[Path] = None,
-    since: Optional[str] = None,
-    until: Optional[str] = None,
-    checkpoint: Optional[str] = None,
+    ticks_dir: Path | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    checkpoint: str | None = None,
     lane_min_n: int = LANE_MIN_TRADES_DEFAULT,
     symbol_min_n: int = SYMBOL_MIN_TRADES_DEFAULT,
     slippage_mult: float = 1.5,
@@ -656,7 +659,7 @@ def run_phase3_evaluation(
     replay_ticks: bool = False,
     compare_baseline: bool = False,
     write_ledger: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Runs the full read-only Phase 3 evaluation over `shadow_micro_trades.jsonl`."""
     rdir = Path(reports_dir) if reports_dir is not None else cfg.REPORTS_DIR
     tdir = Path(ticks_dir) if ticks_dir is not None else (cfg.DATA_DIR / "ticks")
@@ -665,7 +668,7 @@ def run_phase3_evaluation(
         micro_path, source="MICRO", since=since, until=until, checkpoint=checkpoint
     )
 
-    def _eval(name: str, grp: List[Dict[str, Any]], min_n: int) -> Dict[str, Any]:
+    def _eval(name: str, grp: list[dict[str, Any]], min_n: int) -> dict[str, Any]:
         return evaluate_group(
             name,
             grp,
@@ -689,7 +692,7 @@ def run_phase3_evaluation(
         for k, grp in _group_by(micro_rows, lambda r: f"{r['symbol']}|{r['setup']}").items()
     }
 
-    report: Dict[str, Any] = {
+    report: dict[str, Any] = {
         "generated_at": clock.now_ist().isoformat(),
         "micro_file": str(micro_path),
         "total_micro_trades": len(micro_rows),
@@ -756,8 +759,8 @@ def run_phase3_evaluation(
     return report
 
 
-def _format_text_report(report: Dict[str, Any]) -> str:
-    lines: List[str] = [
+def _format_text_report(report: dict[str, Any]) -> str:
+    lines: list[str] = [
         f"=== V5.1 Phase 3 Evaluation ({report['generated_at']}) ===",
         f"Source: {report['micro_file']} (n={report['total_micro_trades']})",
         "",
@@ -794,7 +797,7 @@ def _format_text_report(report: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="V5.1 Phase 3 offline shadow evaluator.")
     parser.add_argument("--reports-dir", type=Path, default=None)
     parser.add_argument("--ticks-dir", type=Path, default=None)

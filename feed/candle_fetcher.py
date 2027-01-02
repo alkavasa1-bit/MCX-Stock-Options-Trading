@@ -2,21 +2,22 @@
 
 from __future__ import annotations
 
-from collections import deque
-from datetime import datetime, timedelta
 import json
 import logging
 import secrets
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, List, Optional
 import urllib.error
 import urllib.parse
+from collections import deque
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from typing import Any
 
 from core import clock
 from core import config as cfg
-from core.io_utils import https_request, https_urlopen
 from core import models as m
+from core.io_utils import https_request, https_urlopen
 from feed.v3_feed import read_access_token_readonly
 
 log = logging.getLogger("feed.candle_fetcher")
@@ -37,8 +38,8 @@ class _CandleRateLimiter:
         self._max_per_sec = max(1, int(max_per_sec))
         self._max_per_30m = max(1, int(max_per_30m))
         self._lock = threading.Lock()
-        self._sec_ts: Deque[float] = deque()
-        self._win_ts: Deque[float] = deque()
+        self._sec_ts: deque[float] = deque()
+        self._win_ts: deque[float] = deque()
 
     def acquire(self) -> bool:
         """Waits for per-second pacing if needed. Returns False if 30-min budget is
@@ -71,8 +72,8 @@ def fetch_v3_candles(
     interval: str,
     days_back: int = 5,
     *,
-    on_alert: Optional[Callable[[str, str, str], None]] = None,
-) -> List[m.Bar]:
+    on_alert: Callable[[str, str, str], None] | None = None,
+) -> list[m.Bar]:
     """Read-only Upstox V3 historical + intraday candle seeder with HTTP 429 exponential
     backoff, per-second/30-min rate-limit pacing, and daily-unit intraday skip.
     """
@@ -85,7 +86,7 @@ def fetch_v3_candles(
     ek = urllib.parse.quote(instrument_key, safe="")
     to_dt = clock.today_ist()
     from_dt = to_dt - timedelta(days=days_back)
-    raw_map: Dict[str, List[Any]] = {}
+    raw_map: dict[str, list[Any] | tuple[Any, ...]] = {}
 
     urls = [
         f"https://api.upstox.com/v3/historical-candle/{ek}/{unit}/{interval}/{to_dt.isoformat()}/{from_dt.isoformat()}",
@@ -109,9 +110,9 @@ def fetch_v3_candles(
                 with https_urlopen(req, timeout=15) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 raw_data = data.get("data") if isinstance(data, dict) else None
-                data_obj: Dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+                data_obj: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
                 candles_raw = data_obj.get("candles")
-                candles: List[Any] = (
+                candles: list[Any] = (
                     candles_raw if isinstance(candles_raw, list) else []
                 )
                 for c in candles:
@@ -121,7 +122,13 @@ def fetch_v3_candles(
             except urllib.error.HTTPError as exc:
                 try:
                     if exc.code == 429 and attempt < 2:
+                        raw_ra = exc.headers.get("Retry-After") if exc.headers else None
                         delay = (1.5 * (2**attempt)) + _SYS_RNG.uniform(0.1, 0.6)
+                        if raw_ra:
+                            try:
+                                delay = max(0.5, min(30.0, float(str(raw_ra).strip())))
+                            except (TypeError, ValueError):
+                                pass
                         log.warning(
                             "HTTP 429 rate-limit on candle seed (%s %s); backing off %.1fs",
                             instrument_key,
@@ -153,7 +160,13 @@ def fetch_v3_candles(
                     break
                 finally:
                     exc.close()
-            except Exception as exc:
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                OSError,
+                json.JSONDecodeError,
+                ValueError,
+            ) as exc:
                 log.warning(
                     "Candle seed warning (%s %s): %s", instrument_key, interval, exc
                 )
@@ -171,24 +184,33 @@ def fetch_v3_candles(
             tf_min = 1
     else:
         tf_min = 1440
-    bars: List[m.Bar] = []
+    bars: list[m.Bar] = []
     for k in sorted(raw_map.keys()):
         c = raw_map[k]
         if not isinstance(c, (list, tuple)) or len(c) < 6:
             continue
-        raw_ts = datetime.fromisoformat(str(c[0]))
-        ts = clock.to_ist(raw_ts)
-        bars.append(
-            m.Bar(
-                instrument_key=instrument_key,
-                timeframe_min=tf_min,
-                ts=ts,
-                open=float(c[1]),
-                high=float(c[2]),
-                low=float(c[3]),
-                close=float(c[4]),
-                volume=float(c[5]),
-                oi=float(c[6]) if len(c) > 6 else 0.0,
+        try:
+            raw_ts = datetime.fromisoformat(str(c[0]))
+            ts = clock.to_ist(raw_ts)
+            bars.append(
+                m.Bar(
+                    instrument_key=instrument_key,
+                    timeframe_min=tf_min,
+                    ts=ts,
+                    open=float(c[1]),
+                    high=float(c[2]),
+                    low=float(c[3]),
+                    close=float(c[4]),
+                    volume=float(c[5]),
+                    oi=float(c[6]) if len(c) > 6 and c[6] is not None else 0.0,
+                )
             )
-        )
+        except (TypeError, ValueError) as exc:
+            log.warning(
+                "Skipping malformed candle row for %s (%s): %s",
+                instrument_key,
+                interval,
+                exc,
+            )
+            continue
     return bars
